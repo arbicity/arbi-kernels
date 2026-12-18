@@ -40,16 +40,18 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install numpy pytest ruff nvidia-cuda-runtime-cu12
+          python -m pip install numpy pytest ruff nvidia-cuda-runtime-cu12 nvidia-cuda-nvcc-cu12
 
       - name: Expose CUDA headers for host C++20 policy tests
         run: |
           if [ ! -f /usr/local/cuda/include/cuda_fp16.h ]; then
-            CUDA_INC=$(python -c "import nvidia.cuda_runtime, pathlib; print(pathlib.Path(list(nvidia.cuda_runtime.__path__)[0]) / 'include')")
-            sudo mkdir -p /usr/local/cuda
-            sudo ln -sfn "$CUDA_INC" /usr/local/cuda/include
+            sudo mkdir -p /usr/local/cuda/include
+            CUDA_RT_INC=$(python -c "import nvidia.cuda_runtime, pathlib; print(pathlib.Path(list(nvidia.cuda_runtime.__path__)[0]) / 'include')")
+            CUDA_NVCC_INC=$(python -c "import nvidia.cuda_nvcc, pathlib; print(pathlib.Path(list(nvidia.cuda_nvcc.__path__)[0]) / 'include')")
+            sudo cp -a "$CUDA_RT_INC"/. /usr/local/cuda/include/
+            sudo cp -a "$CUDA_NVCC_INC"/. /usr/local/cuda/include/
           fi
-          ls -la /usr/local/cuda/include/cuda_fp16.h
+          ls -la /usr/local/cuda/include/cuda_fp16.h /usr/local/cuda/include/crt/host_defines.h
 
       - name: Lint and format check (ruff)
         run: |
