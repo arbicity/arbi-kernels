@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=77.0", "setuptools-scm>=8.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arbi-kernels"
+dynamic = ["version"]
+description = "Parameterized ARBI, GGUF, and EXL3 trellis CUDA inference kernels (dense + MoE) for PyTorch, arbi-serve, vLLM, SGLang, and transformers."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Dmitri Evseev (Arbi City)", email = "dmitri.evseev@arbi.city" },
+]
+maintainers = [
+    { name = "Dmitri Evseev (Arbi City)", email = "dmitri.evseev@arbi.city" },
+]
+requires-python = ">=3.10"
+keywords = [
+    "quantization",
+    "trellis",
+    "cuda",
+    "llm-inference",
+    "vllm",
+    "sglang",
+    "transformers",
+    "moe",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Typing :: Typed",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.4",
+]
+
+[project.optional-dependencies]
+vllm = ["vllm>=0.8"]
+sglang = ["sglang>=0.4"]
+transformers = ["transformers>=4.48", "safetensors>=0.4"]
+dev = ["pytest>=8.0", "ruff>=0.8"]
+
+[tool.setuptools.packages.find]
+include = ["arbi_kernels*"]
+
+[tool.setuptools_scm]
+fallback_version = "0.1.0.dev0"
+version_scheme = "guess-next-dev"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

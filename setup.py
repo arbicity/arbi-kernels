@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Arbi City (Dmitri Evseev <dmitri.evseev@arbi.city>)
+"""Setuptools entry point with CUDA arch baking (matching turbo-attn's wheel pattern)."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+
+from setuptools import find_packages, setup
+from setuptools.command.build_py import build_py
+
+ROOT = pathlib.Path(__file__).resolve().parent
+CSRC = ROOT / "csrc"
+DEFAULT_ARCH_LIST = "8.0;8.6;8.9;9.0;12.0+PTX"
+
+
+def _cuda_sources() -> list[str]:
+    """Collect compiled .cu translation units under csrc/ (header-only when empty)."""
+    if not CSRC.is_dir():
+        return []
+    return sorted(str(p.relative_to(ROOT)) for p in CSRC.rglob("*.cu"))
+
+
+def _build_extensions():
+    sources = _cuda_sources()
+    if not sources or os.environ.get("ARBI_KERNELS_CPU_ONLY", "").strip() in ("1", "true", "yes"):
+        return [], {}
+
+    from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+
+    arch_list = os.environ.get("ARBI_CUDA_ARCH_LIST") or os.environ.get(
+        "TORCH_CUDA_ARCH_LIST", DEFAULT_ARCH_LIST
+    )
+    os.environ["TORCH_CUDA_ARCH_LIST"] = arch_list
+
+    ext = CUDAExtension(
+        name="arbi_kernels._C",
+        sources=sources,
+        include_dirs=[str(CSRC)],
+        extra_compile_args={
+            "cxx": ["-O3", "-std=c++20"],
+            "nvcc": [
+                "-O3",
+                "-std=c++20",
+                "--use_fast_math",
+                "--expt-relaxed-constexpr",
+            ],
+        },
+    )
+    return [ext], {"build_ext": BuildExtension.with_options(use_ninja=True)}
+
+
+class _BuildPyWithArchRecord(build_py):
+    """Record the baked CUDA arch list into arbi_kernels/data/build_info.json."""
+
+    def run(self) -> None:
+        super().run()
+        if getattr(self, "editable_mode", False):
+            return
+        arch_list = os.environ.get("ARBI_CUDA_ARCH_LIST") or os.environ.get(
+            "TORCH_CUDA_ARCH_LIST", DEFAULT_ARCH_LIST
+        )
+        out = pathlib.Path(self.build_lib) / "arbi_kernels" / "data" / "build_info.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(
+            json.dumps({"cuda_arch_list": arch_list, "has_cuda_ext": bool(_cuda_sources())}) + "\n",
+            encoding="utf-8",
+        )
+
+
+ext_modules, cmdclass = _build_extensions()
+cmdclass["build_py"] = _BuildPyWithArchRecord
+
+setup(
+    packages=find_packages(include=["arbi_kernels*"]),
+    ext_modules=ext_modules,
+    cmdclass=cmdclass,
+)
