@@ -45,7 +45,7 @@ jobs:
       - name: Expose CUDA headers for host C++20 policy tests
         run: |
           if [ ! -f /usr/local/cuda/include/cuda_fp16.h ]; then
-            CUDA_INC=$(python -c "import nvidia.cuda_runtime, pathlib; print(pathlib.Path(nvidia.cuda_runtime.__file__).parent / 'include')")
+            CUDA_INC=$(python -c "import nvidia.cuda_runtime, pathlib; print(pathlib.Path(list(nvidia.cuda_runtime.__path__)[0]) / 'include')")
             sudo mkdir -p /usr/local/cuda
             sudo ln -sfn "$CUDA_INC" /usr/local/cuda/include
           fi
