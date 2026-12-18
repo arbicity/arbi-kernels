@@ -1,0 +1,362 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Arbi City (Dmitri Evseev <dmitri.evseev@arbi.city>)
+"""Routed MoE forward dispatching to compiled CUDA MoE engines with PyTorch fallback."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn.functional as F
+
+from arbi_kernels._ext import get_cuda_ops
+from arbi_kernels.format import (
+    CODEBOOK_W20LLOYD_TB,
+    dequant_w20lloyd_tb,
+    resolve_codebook_id,
+)
+from arbi_kernels.hooks import DispatchHooks
+
+#: Supported ARBI trellis rates for compiled CUDA MoE kernels.
+MOE_FAST_RATES: frozenset[int] = frozenset({6, 7, 8, 9, 10})
+#: Codebook id in ``arbi_moe_prefill`` for ``w20lloyd-tb`` (``EXL3_I8_CB_ARBI_W20TB``).
+MOE_PREFILL_W20TB_CB = 40
+
+MOE_DECODE_MAX_ROWS = 32
+_DECODE_MAX_SLOTS = 512
+_DECODE_GROUP_COLS = 256
+_DECODE_PART_ROWS = 2
+
+_PREFILL_CLASSES: tuple[tuple[int, int], ...] = ((16, 16), (32, 32), (64, 64), (128, 1 << 30))
+_PREFILL_TILE_SHAPES: dict[int, int] = {16: 98, 32: 94, 64: 85, 128: 111}
+_PREFILL_WALK_PLANNED = -1
+
+_DECODE_SCRATCH_POOL: dict[tuple[str, int, int, int], dict[str, torch.Tensor]] = {}
+_ONES_SUH_POOL: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _ptr_table(tensor: torch.Tensor) -> torch.Tensor:
+    """Build an int64 device pointer table for stacked ``[E, ...]`` expert tensors."""
+    n_exp = int(tensor.shape[0])
+    base = int(tensor.data_ptr())
+    stride_bytes = int(tensor.stride(0)) * int(tensor.element_size())
+    idx = torch.arange(n_exp, dtype=torch.int64, device=tensor.device)
+    return (base + idx * stride_bytes).contiguous()
+
+
+def _ones_suh_ptrs(device: torch.device, k_dim: int, n_experts: int) -> torch.Tensor:
+    key = (str(device), k_dim, n_experts)
+    entry = _ONES_SUH_POOL.get(key)
+    if entry is not None:
+        return entry[1]
+    ones = torch.ones((k_dim,), dtype=torch.float16, device=device)
+    ptrs = torch.full((n_experts,), int(ones.data_ptr()), dtype=torch.int64, device=device)
+    _ONES_SUH_POOL[key] = (ones, ptrs)
+    return ptrs
+
+
+def _decode_scratch(
+    device: torch.device, slots_cap: int, n_mid: int, n_out: int
+) -> dict[str, torch.Tensor]:
+    key = (str(device), slots_cap, n_mid, n_out)
+    sc = _DECODE_SCRATCH_POOL.get(key)
+    if sc is not None:
+        return sc
+    cg_a = (n_mid + _DECODE_GROUP_COLS - 1) // _DECODE_GROUP_COLS
+    cg_b = (n_out + _DECODE_GROUP_COLS - 1) // _DECODE_GROUP_COLS
+    ctr_len = slots_cap * (cg_a + cg_b) + 3 + slots_cap
+    sc = {
+        "part_a": torch.empty(
+            (2, _DECODE_PART_ROWS, slots_cap, n_mid), dtype=torch.float32, device=device
+        ),
+        "act32": torch.empty((slots_cap, n_mid), dtype=torch.float32, device=device),
+        "peak": torch.empty((slots_cap, n_mid // 128), dtype=torch.float32, device=device),
+        "part_b": torch.empty(
+            (_DECODE_PART_ROWS, slots_cap, n_out), dtype=torch.float32, device=device
+        ),
+        "ctr": torch.zeros((ctr_len,), dtype=torch.int32, device=device),
+    }
+    _DECODE_SCRATCH_POOL[key] = sc
+    return sc
+
+
+def _prefill_mt_max(slots: int, n_experts: int, tile: int) -> int:
+    return min(slots, n_experts + (slots // tile))
+
+
+def _prefill_layout_rows(slots: int, n_experts: int) -> int:
+    if slots <= 0:
+        return 0
+    return sum(t * _prefill_mt_max(slots, n_experts, t) for t, _ in _PREFILL_CLASSES)
+
+
+def _split_gate_up(
+    gate_up_main: torch.Tensor, gate_up_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Split concatenated ``[E, 2I//16, K//16, 16*R]`` gate_up into contiguous gate & up."""
+    half_nt = gate_up_main.shape[1] // 2
+    half_n = gate_up_scale.shape[1] // 2
+    g_main = gate_up_main[:, :half_nt].contiguous()
+    u_main = gate_up_main[:, half_nt:].contiguous()
+    g_scale = gate_up_scale[:, :half_n].contiguous()
+    u_scale = gate_up_scale[:, half_n:].contiguous()
+    return g_main, g_scale, u_main, u_scale
+
+
+@torch.no_grad()
+def moe_forward(
+    x: torch.Tensor,
+    gate_up_main: torch.Tensor,
+    gate_up_scale: torch.Tensor,
+    down_main: torch.Tensor,
+    down_scale: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    codebook: int | str = "w20lloyd-tb",
+    dual_had: bool = True,
+    activation: str = "silu",
+    shared: torch.Tensor | None = None,
+    hooks: DispatchHooks | None = None,
+) -> torch.Tensor:
+    """Routed MoE forward (dispatches to CUDA MoE engines when built, else reference fallback)."""
+    if activation not in ("silu", "gelu"):
+        raise ValueError(f"Unsupported activation={activation!r}; expected 'silu' or 'gelu'")
+    cb_id = resolve_codebook_id(codebook)
+
+    m_tokens, hidden = int(x.shape[0]), int(x.shape[1])
+    top_k = int(topk_ids.shape[1])
+    slots = m_tokens * top_k
+    n_exp = int(gate_up_main.shape[0])
+    inter = int(gate_up_scale.shape[1]) // 2
+    n_out = int(down_scale.shape[1])
+    r_gu = int(gate_up_main.shape[-1]) // 16 if gate_up_main.shape[-1] % 16 == 0 else 0
+    r_dn = int(down_main.shape[-1]) // 16 if down_main.shape[-1] % 16 == 0 else 0
+    act_id = 0 if activation == "silu" else 1
+
+    ops = get_cuda_ops() if x.is_cuda and gate_up_main.is_cuda and down_main.is_cuda else None
+    can_cuda = (
+        ops is not None
+        and cb_id == CODEBOOK_W20LLOYD_TB
+        and r_gu in MOE_FAST_RATES
+        and r_dn in MOE_FAST_RATES
+        and hidden % 128 == 0
+        and inter % 128 == 0
+        and n_out % 128 == 0
+        and gate_up_scale.dtype == torch.float16
+        and down_scale.dtype == torch.float16
+        and x.dtype in (torch.bfloat16, torch.float16)
+    )
+
+    # Engine 3: arbi_moe_decode (cooperative decode for M <= 32, slots <= 512)
+    if (
+        can_cuda
+        and 1 <= m_tokens <= MOE_DECODE_MAX_ROWS
+        and slots <= _DECODE_MAX_SLOTS
+        and hasattr(ops, "arbi_moe_decode")
+    ):
+        if hooks is not None:
+            hooks.record_dispatch("arbi_moe_decode")
+            hooks.record_site("arbi_moe", f"trellis_r{r_gu}_r{r_dn}", "fp16_coop2")
+        g_main, g_scale, u_main, u_scale = _split_gate_up(gate_up_main, gate_up_scale)
+        d_main = down_main.contiguous()
+        d_scale = down_scale.contiguous()
+        x_in = x if (x.is_contiguous() and x.stride(0) % 4 == 0) else x.contiguous()
+        sel = topk_ids.reshape(m_tokens, top_k).to(torch.int64).contiguous()
+        rw = topk_weights.reshape(m_tokens, top_k)
+        if rw.dtype not in (torch.bfloat16, torch.float16):
+            rw = rw.to(x.dtype)
+        rw = rw.contiguous()
+        slots_cap = min(_DECODE_MAX_SLOTS, max(slots, MOE_DECODE_MAX_ROWS * top_k))
+        sc = _decode_scratch(x.device, slots_cap, inter, n_out)
+        out_f32 = torch.empty((m_tokens, n_out), dtype=torch.float32, device=x.device)
+        sh_arg = (
+            shared
+            if (shared is not None and shared.dtype in (torch.float32, torch.float16) and shared.is_contiguous())
+            else None
+        )
+        ops.arbi_moe_decode(
+            x_in,
+            sel,
+            rw,
+            -1,
+            -1,
+            hidden,
+            _ptr_table(g_main),
+            _ptr_table(g_scale),
+            _ptr_table(u_main),
+            _ptr_table(u_scale),
+            _ptr_table(d_main),
+            _ptr_table(d_scale),
+            r_gu,
+            r_gu,
+            r_dn,
+            cb_id,
+            dual_had,
+            act_id,
+            True,
+            sc["part_a"],
+            sc["act32"],
+            sc["peak"],
+            sc["part_b"],
+            sc["ctr"],
+            out_f32,
+            sh_arg,
+            None,
+            True,
+            0,
+            0,
+            0.0,
+            0.0,
+            0,
+            0,
+        )
+        if shared is not None and sh_arg is None:
+            out_f32 = out_f32 + shared.float()
+        return out_f32.to(x.dtype)
+
+    # Engine 4: arbi_moe_prefill (grouped INT8 prefill for M > 32, dual_had=True)
+    if (
+        can_cuda
+        and m_tokens > MOE_DECODE_MAX_ROWS
+        and dual_had
+        and hidden <= 8192
+        and inter <= 8192
+        and hasattr(ops, "arbi_moe_prefill")
+        and hasattr(ops, "moe_layout")
+    ):
+        if hooks is not None:
+            hooks.record_dispatch("arbi_moe_prefill")
+            hooks.record_site("arbi_moe", f"trellis_r{r_gu}_r{r_dn}", "i8_grouped")
+        g_main, g_scale, u_main, u_scale = _split_gate_up(gate_up_main, gate_up_scale)
+        d_main = down_main.contiguous()
+        d_scale = down_scale.contiguous()
+        dev = x.device
+        p_max = _prefill_layout_rows(slots, n_exp)
+        idx = topk_ids.reshape(m_tokens, top_k).to(torch.int64).contiguous()
+        tiles = [t for t, _ in _PREFILL_CLASSES]
+        caps = [_prefill_mt_max(slots, n_exp, t) for t in tiles]
+        tile_expert = torch.empty(sum(caps), dtype=torch.int32, device=dev)
+        tile_row0 = torch.empty_like(tile_expert)
+        slot_pos = torch.empty(slots, dtype=torch.int32, device=dev)
+        ops.moe_layout(
+            idx, n_exp, tiles, [m for _, m in _PREFILL_CLASSES], caps, tile_expert, tile_row0, slot_pos
+        )
+        tables = []
+        off = 0
+        for t, cap in zip(tiles, caps, strict=True):
+            tables.append((t, tile_expert[off : off + cap], tile_row0[off : off + cap]))
+            off += cap
+
+        g_w, g_s = _ptr_table(g_main), _ptr_table(g_scale)
+        u_w, u_s = _ptr_table(u_main), _ptr_table(u_scale)
+        d_w, d_s = _ptr_table(d_main), _ptr_table(d_scale)
+        suh_in = _ones_suh_ptrs(dev, hidden, n_exp)
+        suh_dn = _ones_suh_ptrs(dev, inter, n_exp)
+
+        a_in = torch.empty(p_max * hidden, dtype=torch.int8, device=dev)
+        s_in = torch.empty((hidden // 128, p_max), dtype=torch.float32, device=dev)
+        row_range = torch.empty(p_max, dtype=torch.float32, device=dev)
+        ops.moe_prep_in(x.contiguous(), idx, slot_pos, [suh_in], [a_in], [s_in], row_range, False)
+
+        mid_g = torch.empty((p_max, inter), dtype=torch.float16, device=dev)
+        mid_u = torch.empty((p_max, inter), dtype=torch.float16, device=dev)
+        for t, te, tr in tables:
+            ops.arbi_moe_prefill(
+                [a_in, a_in],
+                [s_in, s_in],
+                [mid_g, mid_u],
+                [g_w, u_w],
+                [g_s, u_s],
+                te,
+                tr,
+                t,
+                p_max,
+                hidden,
+                inter,
+                r_gu,
+                MOE_PREFILL_W20TB_CB,
+                1.0,
+                _PREFILL_TILE_SHAPES[t],
+                inter // 16,
+                False,
+                _PREFILL_WALK_PLANNED,
+            )
+        del a_in, s_in
+
+        a_dn = torch.empty(p_max * inter, dtype=torch.int8, device=dev)
+        s_dn = torch.empty((inter // 128, p_max), dtype=torch.float32, device=dev)
+        dn_range = torch.empty(p_max, dtype=torch.float32, device=dev)
+        w_in = topk_weights.reshape(m_tokens, top_k)
+        if w_in.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            w_in = w_in.to(torch.float32)
+        ops.moe_prep_dn(
+            mid_g,
+            mid_u,
+            idx,
+            w_in.contiguous(),
+            slot_pos,
+            suh_dn,
+            a_dn,
+            s_dn,
+            row_range,
+            dn_range,
+            False,
+            act_id,
+            0.0,
+            0.0,
+        )
+        del mid_g, mid_u, row_range
+
+        y = torch.empty((p_max, n_out), dtype=torch.float16, device=dev)
+        for t, te, tr in tables:
+            ops.arbi_moe_prefill(
+                [a_dn],
+                [s_dn],
+                [y],
+                [d_w],
+                [d_s],
+                te,
+                tr,
+                t,
+                p_max,
+                inter,
+                n_out,
+                r_dn,
+                MOE_PREFILL_W20TB_CB,
+                1.0,
+                _PREFILL_TILE_SHAPES[t],
+                n_out // 16,
+                False,
+                _PREFILL_WALK_PLANNED,
+            )
+        out = torch.empty((m_tokens, n_out), dtype=x.dtype, device=dev)
+        sh_c = None if shared is None else shared.to(x.dtype).contiguous()
+        ops.moe_combine(y, slot_pos, dn_range, out, sh_c)
+        return out
+
+    # Verified PyTorch reference fallback (CPU, non-CUDA, or uncompiled extension)
+    if hooks is not None:
+        hooks.record_dispatch("reference_moe")
+        hooks.record_site("arbi_moe", "exact", "f32_ref")
+    if cb_id != CODEBOOK_W20LLOYD_TB:
+        raise NotImplementedError(
+            f"Reference MoE currently implements codebook 3 (w20lloyd-tb), got {codebook!r}"
+        )
+
+    w_gu = dequant_w20lloyd_tb(
+        gate_up_main, gate_up_scale, dual_had=dual_had, dtype=torch.float32
+    )
+    w_dn = dequant_w20lloyd_tb(down_main, down_scale, dual_had=dual_had, dtype=torch.float32)
+
+    act_fn = F.silu if activation == "silu" else F.gelu
+    x_f = x.float()
+    out = torch.zeros((m_tokens, n_out), dtype=torch.float32, device=x.device)
+    for t in range(m_tokens):
+        for k_idx in range(top_k):
+            e = int(topk_ids[t, k_idx].item())
+            w_tok = float(topk_weights[t, k_idx].item())
+            gu = F.linear(x_f[t : t + 1], w_gu[e])
+            mid = act_fn(gu[:, :inter]) * gu[:, inter:]
+            out[t] += w_tok * F.linear(mid, w_dn[e]).squeeze(0)
+    if shared is not None:
+        out = out + shared.float()
+    return out.to(x.dtype)

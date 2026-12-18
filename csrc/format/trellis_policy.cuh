@@ -45,6 +45,7 @@
 #include <stdint.h>
 
 #include "weight_format.cuh"
+#include "trellis_codec.cuh"
 
 namespace arbi::wf {
 
@@ -135,18 +136,6 @@ __host__ __device__ __forceinline__ uint32_t arbi_gauss_wide_pairs(uint32_t s0, 
            | ((uint32_t)(uint8_t)lut[(h1 >> 16) & 0xFFu] << 24);
 }
 
-//: w20lloyd-tb (codebook 3): a 20-bit tail-biting window, one multiply-add, and bytes 3 and 2
-//: index the 256-entry Lloyd-trained table (`W20_MUL = 0x3C51F050u`, `W20_ADD = 0x85EBCA77u`).
-__host__ __device__ __forceinline__ uint32_t arbi_w20_lloyd_pairs(uint32_t s0, uint32_t s1,
-                                                                  const int8_t* __restrict__ lut)
-{
-    const uint32_t h0 = s0 * 0x3C51F050u + 0x85EBCA77u;
-    const uint32_t h1 = s1 * 0x3C51F050u + 0x85EBCA77u;
-    return (uint32_t)(uint8_t)lut[h0 >> 24] | ((uint32_t)(uint8_t)lut[(h0 >> 16) & 0xFFu] << 8)
-           | ((uint32_t)(uint8_t)lut[h1 >> 24] << 16)
-           | ((uint32_t)(uint8_t)lut[(h1 >> 16) & 0xFFu] << 24);
-}
-
 //: The codebook ids `arbi_meta[4]` stores (`format.TRELLIS_CODEBOOK_*`).
 enum ArbiTrellisCodebook : int {
     kArbiCbIh4 = 0,
@@ -173,9 +162,8 @@ struct ArbiTrellisPolicy {
     using Planes = ArbiTrellisPlanes;
     static constexpr int kR = R_;
     static constexpr int kCodebook = CB_;
-    //: State bits: gauss256w is 24 bits, w20lloyd-tb is 20 bits, the others 16.
-    static constexpr int kWindow =
-        CB_ == kArbiCbGauss256W ? 24 : (CB_ == kArbiCbW20LloydTb ? 20 : 16);
+    //: State bits: gauss256w is 24, w20lloyd-tb is 20, the others are 16.
+    static constexpr int kWindow = CB_ == kArbiCbGauss256W ? 24 : (CB_ == kArbiCbW20LloydTb ? 20 : 16);
     static constexpr Operand kOperand = Operand::kInt8;
     static constexpr int kTileWords = 4 * R_;
     static constexpr int kGroupK = 0;
@@ -183,11 +171,11 @@ struct ArbiTrellisPolicy {
     static constexpr bool kRotates = true;
     static constexpr int kTableBytes = CB_ == kArbiCbIh4 ? 0 : 256;
 
-    static constexpr Boundary kBoundary =
-        CB_ == kArbiCbW20LloydTb ? Boundary::kWrap : Boundary::kZeroFill;
+    static constexpr Boundary kBoundary
+        = CB_ == kArbiCbW20LloydTb ? Boundary::kWrap : Boundary::kZeroFill;
 
     //: Step `step`'s state: the kWindow bits ending at stream bit (step + 1) R, from the two words
-    //: the window starts in (`tile_word` reads zeros before the tile).
+    //: the window starts in (`tile_word` applies `kBoundary`: zero-fill or tail-biting wrap).
     template <class WordAt>
     __host__ __device__ __forceinline__ static uint32_t window(WordAt&& word, int step)
     {
@@ -208,13 +196,36 @@ struct ArbiTrellisPolicy {
             const uint32_t s0 = window(word, arbi_trellis_step(lane, h, 0));
             const uint32_t s1 = window(word, arbi_trellis_step(lane, h, 1));
             if constexpr (CB_ == kArbiCbW20LloydTb)
-                v[h] = arbi_w20_lloyd_pairs(s0, s1, lut);
+                v[h] = arbi_w20_pairs(s0, s1, lut);
             else if constexpr (CB_ == kArbiCbGauss256W)
                 v[h] = arbi_gauss_wide_pairs(s0, s1, lut);
             else if constexpr (CB_ == kArbiCbGauss256)
                 v[h] = arbi_gauss_pairs(s0, s1, lut);
             else
                 v[h] = arbi_ih4_pairs(s0, s1);
+        }
+    }
+
+    //: Built-in LUT pointer for codebooks that carry a fixed table (currently w20lloyd-tb).
+    __host__ __device__ static const int8_t* builtin_lut()
+    {
+        if constexpr (CB_ == kArbiCbW20LloydTb) {
+#if defined(__CUDA_ARCH__)
+            return kArbiLloydW20LutDev;
+#else
+            return kArbiLloydW20Lut;
+#endif
+        } else {
+            return nullptr;
+        }
+    }
+
+    __host__ __device__ static void load_builtin_table(void* smem, int tid, int nthreads)
+    {
+        if constexpr (CB_ == kArbiCbW20LloydTb) {
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(builtin_lut());
+            uint32_t* dst = static_cast<uint32_t*>(smem);
+            for (int i = tid; i < kTableBytes / 4; i += nthreads) dst[i] = src[i];
         }
     }
 
@@ -234,8 +245,9 @@ struct ArbiTrellisPolicy {
     __host__ __device__ static void load_table(void* smem, const Planes& p, int tid, int nthreads)
     {
         if constexpr (kTableBytes > 0) {
+            const int8_t* src_lut = p.lut != nullptr ? p.lut : builtin_lut();
             for (int i = tid; i < kTableBytes / 4; i += nthreads)
-                static_cast<uint32_t*>(smem)[i] = reinterpret_cast<const uint32_t*>(p.lut)[i];
+                static_cast<uint32_t*>(smem)[i] = reinterpret_cast<const uint32_t*>(src_lut)[i];
         }
     }
 };
@@ -404,6 +416,7 @@ struct ArbiVq4dPolicy {
 
 static_assert(WeightFormat<ArbiTrellisPolicy<4, 0>> && WeightFormat<ArbiTrellisPolicy<12, 1>>
                   && WeightFormat<ArbiTrellisPolicy<11, 2>> && WeightFormat<ArbiTrellisPolicy<12, 2>>
+                  && WeightFormat<ArbiTrellisPolicy<7, 3>> && WeightFormat<ArbiTrellisPolicy<8, 3>>
                   && WeightFormat<ArbiLutPolicy<kArbiPrmt3b>>
                   && WeightFormat<ArbiLutPolicy<kArbiSb256K32b5>>
                   && WeightFormat<ArbiVq4dPolicy<512>> && WeightFormat<ArbiVq4dPolicy<1024>>,

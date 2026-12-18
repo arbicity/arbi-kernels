@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Arbi City (Dmitri Evseev <dmitri.evseev@arbi.city>)
+//
+// Host dispatch and PyTorch op registration for `arbi_moe_decode`
+// (WeightFormat-parameterized cooperative routed-MoE decode engine).
+
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <cuda_fp16.h>
+#include <torch/library.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <utility>
+
+#include "common/pdl.cuh"
+#include "moe/arbi_moe_decode.cuh"
+
+namespace arbi_kernels::moe {
+namespace {
+
+#define AK_CEIL_DIV(x, size) (((x) + (size) - 1) / (size))
+#define AK_CHECK_DTYPE(t, dt) \
+    TORCH_CHECK((t).dtype() == at::dt, #t " must have dtype " #dt)
+
+inline void gpu_assert(cudaError_t code, const char* file, int line) {
+    if (code != cudaSuccess) {
+        cudaGetLastError();
+        TORCH_CHECK(false, "CUDA error: ", cudaGetErrorString(code), " (", file, ":", line, ")");
+    }
+}
+#define AK_CUDA_CHECK(ans) gpu_assert((ans), __FILE__, __LINE__)
+
+int cached_num_sms(int device) {
+    static std::mutex mtx;
+    static std::map<int, int> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(device);
+    if (it != cache.end()) return it->second;
+    int n = 0;
+    AK_CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, device));
+    cache[device] = n;
+    return n;
+}
+
+void* kernel_a(int R, int cb) {
+    switch (R) {
+        case 6: return arbi_moe_decode_kernel_a_r6(cb);
+        case 7: return arbi_moe_decode_kernel_a_r7(cb);
+        case 8: return arbi_moe_decode_kernel_a_r8(cb);
+        case 9: return arbi_moe_decode_kernel_a_r9(cb);
+        case 10: return arbi_moe_decode_kernel_a_r10(cb);
+        default: return nullptr;
+    }
+}
+
+void* kernel_b(int R, int cb) {
+    switch (R) {
+        case 6: return arbi_moe_decode_kernel_b_r6(cb);
+        case 7: return arbi_moe_decode_kernel_b_r7(cb);
+        case 8: return arbi_moe_decode_kernel_b_r8(cb);
+        case 9: return arbi_moe_decode_kernel_b_r9(cb);
+        case 10: return arbi_moe_decode_kernel_b_r10(cb);
+        default: return nullptr;
+    }
+}
+
+void* kernel_f(int R, int cb) {
+    switch (R) {
+        case 6: return arbi_moe_decode_kernel_f_r6(cb);
+        case 7: return arbi_moe_decode_kernel_f_r7(cb);
+        case 8: return arbi_moe_decode_kernel_f_r8(cb);
+        case 9: return arbi_moe_decode_kernel_f_r9(cb);
+        case 10: return arbi_moe_decode_kernel_f_r10(cb);
+        default: return nullptr;
+    }
+}
+
+int occupancy(void* kernel, int device) {
+    static std::mutex mtx;
+    static std::map<std::pair<void*, int>, int> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto key = std::make_pair(kernel, device);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+    int n = 0;
+    AK_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &n, kernel, arbi_moe_decode_ns::THREADS, arbi_moe_decode_ns::SMEM_BYTES));
+    n = std::max(n, 1);
+    cache[key] = n;
+    return n;
+}
+
+int env_int(const char* name, int dflt) {
+    const char* v = std::getenv(name);
+    return v ? std::atoi(v) : dflt;
+}
+
+struct Plan {
+    int ks_a, ks_b, grid_a, grid_b;
+};
+
+int maxc_b() { return env_int("ARBI_MOE_DECODE_MAXC_B", MOE_COOP2_MAX_DOWN_CHUNKS); }
+
+Plan build_plan(int bsz, int topk, int Hi, int I, int Ho, bool gated, int cap_a, int cap_b,
+                int device, void* ka, void* kb, int ks_a_req, int ks_b_req) {
+    using namespace arbi_moe_decode_ns;
+    const int slots = bsz * topk;
+    const int nproj = gated ? 2 : 1;
+    const int cg_a = AK_CEIL_DIV(I, GCOLS);
+    const int cg_b = AK_CEIL_DIV(Ho, GCOLS);
+    const int sms = cached_num_sms(device);
+    const int fill_pct = env_int("ARBI_MOE_DECODE_FILL", 100);
+    const int fill_a = std::max(1, sms * occupancy(ka, device) * fill_pct / 100);
+    const int fill_b = std::max(1, sms * occupancy(kb, device) * fill_pct / 100);
+    const int ca = Hi / KC;
+    const int cbk = I / KC;
+    const int kcap_a = std::max(1, std::min(ca, cap_a / slots));
+    const int kcap_b = std::max(1, std::min(cbk, cap_b / slots));
+    Plan pl;
+    pl.grid_a = std::min(fill_a, slots * nproj * cg_a * kcap_a);
+    pl.grid_b = std::min(fill_b, slots * cg_b * kcap_b);
+    const int fa = ks_a_req > 0 ? ks_a_req : env_int("ARBI_MOE_DECODE_KSA", 0);
+    const int fb = ks_b_req > 0 ? ks_b_req : env_int("ARBI_MOE_DECODE_KSB", 0);
+    pl.ks_a = fa > 0 ? std::min(fa, kcap_a) : 0;
+    pl.ks_b = fb > 0 ? std::min(fb, kcap_b) : 0;
+    return pl;
+}
+
+bool kernel_waits_cached(void* kernel) {
+    static std::mutex mtx;
+    static std::map<void*, bool> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(kernel);
+    if (it == cache.end()) it = cache.emplace(kernel, ::arbi_pdl::kernel_waits(kernel)).first;
+    return it->second;
+}
+
+void launch_coop(bool pdl, void* kernel, int grid, cudaStream_t stream, const MoeCoop2Params& p) {
+    using namespace arbi_moe_decode_ns;
+    ::arbi_pdl::launch_as(pdl && kernel_waits_cached(kernel),
+                          reinterpret_cast<void (*)(const MoeCoop2Params)>(kernel), dim3(grid),
+                          dim3(THREADS), SMEM_BYTES, stream, p);
+}
+
+void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tensor& rw,
+                     int64_t min_expert, int64_t max_expert, int64_t Hi,
+                     const at::Tensor& g_trellis, const at::Tensor& g_scale,
+                     const at::Tensor& u_trellis, const at::Tensor& u_scale,
+                     const at::Tensor& d_trellis, const at::Tensor& d_scale, int64_t Rg,
+                     int64_t Ru, int64_t Rd, int64_t codebook_id, bool dual_had, int64_t act,
+                     bool gated, at::Tensor part_a, at::Tensor act32, at::Tensor peak,
+                     at::Tensor part_b, at::Tensor ctr, at::Tensor out,
+                     const c10::optional<at::Tensor>& sh_out,
+                     const c10::optional<at::Tensor>& ovf, bool act_auto, int64_t ks_a,
+                     int64_t ks_b, double act_p0, double act_p1, int64_t fill_pct_req,
+                     int64_t two_launch_req) {
+    using namespace arbi_moe_decode_ns;
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int device = x.device().index();
+
+    TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16,
+                "arbi_moe_decode: x must be fp16 or bf16");
+    AK_CHECK_DTYPE(sel, kLong);
+    TORCH_CHECK(rw.scalar_type() == at::kHalf || rw.scalar_type() == at::kBFloat16,
+                "arbi_moe_decode: rw must be fp16 or bf16");
+    TORCH_CHECK(x.dim() == 2 && x.stride(1) == 1 && x.stride(0) % 4 == 0,
+                "arbi_moe_decode: x must be (bsz, H), unit column stride, row stride % 4 == 0");
+    TORCH_CHECK(sel.is_contiguous() && rw.is_contiguous() && sel.sizes() == rw.sizes() &&
+                    sel.dim() == 2 && sel.size(0) == x.size(0),
+                "arbi_moe_decode: sel / rw must be contiguous (bsz, top_k)");
+    for (const at::Tensor* t : {&g_trellis, &g_scale, &u_trellis, &u_scale, &d_trellis, &d_scale}) {
+        TORCH_CHECK(t->scalar_type() == at::kLong && t->is_contiguous(),
+                    "arbi_moe_decode: pointer tables must be contiguous int64");
+    }
+    const int rg = static_cast<int>(Rg);
+    const int ru = static_cast<int>(Ru);
+    const int rd = static_cast<int>(Rd);
+    const int cb = static_cast<int>(codebook_id);
+    TORCH_CHECK(kernel_a(rg, cb) && kernel_a(ru, cb) && kernel_b(rd, cb),
+                "arbi_moe_decode: no kernel for R = ", rg, " / ", ru, " / ", rd, " cb=", cb);
+    TORCH_CHECK(!gated || rg == ru, "arbi_moe_decode: gate and up must share a bit width");
+    for (const at::Tensor* t : {&part_a, &act32, &peak, &part_b}) {
+        TORCH_CHECK(t->scalar_type() == at::kFloat, "arbi_moe_decode: scratch must be fp32");
+    }
+    TORCH_CHECK(out.scalar_type() == at::kFloat || out.scalar_type() == at::kHalf,
+                "arbi_moe_decode: output must be fp32 or fp16");
+    AK_CHECK_DTYPE(ctr, kInt);
+    TORCH_CHECK(part_a.is_contiguous() && act32.is_contiguous() && peak.is_contiguous() &&
+                    part_b.is_contiguous() && ctr.is_contiguous(),
+                "arbi_moe_decode: scratch must be contiguous");
+
+    MoeCoop2Params p = {};
+    p.x = reinterpret_cast<const half*>(x.data_ptr());
+    p.x_stride = static_cast<int>(x.stride(0));
+    p.x_bf16 = x.scalar_type() == at::kBFloat16;
+    p.sel = reinterpret_cast<const int64_t*>(sel.data_ptr());
+    p.rw = reinterpret_cast<const half*>(rw.data_ptr());
+    p.rw_bf16 = rw.scalar_type() == at::kBFloat16;
+    p.bsz = static_cast<int>(x.size(0));
+    p.topk = static_cast<int>(sel.size(1));
+    p.slots = p.bsz * p.topk;
+    p.H = static_cast<int>(x.size(1));
+    p.Hi = static_cast<int>(Hi);
+    p.I = static_cast<int>(act32.size(-1));
+    p.Ho = static_cast<int>(part_b.size(-1));
+    p.H_out = static_cast<int>(out.size(-1));
+    p.min_expert = static_cast<int>(min_expert);
+    p.max_expert = static_cast<int>(max_expert);
+    p.n_local = static_cast<int>(u_trellis.size(0));
+    TORCH_CHECK(p.Hi % KC == 0 && p.I % KC == 0 && p.Ho % KC == 0,
+                "arbi_moe_decode: Hi / I / Ho must be multiples of 128");
+    TORCH_CHECK(p.H % 4 == 0 && p.H <= p.Hi && p.H_out <= p.Ho,
+                "arbi_moe_decode: invalid H / H_out");
+    TORCH_CHECK(p.n_local <= MOE_COOP2_MAX_EXPERTS, "arbi_moe_decode: too many local experts");
+
+    const int slots_cap = static_cast<int>(act32.size(0));
+    TORCH_CHECK(slots_cap <= MOE_COOP2_MAX_SLOTS && p.slots >= 1 && p.slots <= slots_cap,
+                "arbi_moe_decode: step slots exceed scratch");
+    TORCH_CHECK(peak.numel() >= static_cast<int64_t>(slots_cap) * (p.I / KC),
+                "arbi_moe_decode: peak scratch too small");
+    TORCH_CHECK(ctr.numel() >= exl3_moe_coop2_ctr_len_2l(slots_cap, p.I, p.Ho),
+                "arbi_moe_decode: counter scratch too small");
+
+    p.g_words = reinterpret_cast<const int64_t*>(g_trellis.data_ptr());
+    p.g_suh = nullptr;
+    p.g_svh = reinterpret_cast<const int64_t*>(g_scale.data_ptr());
+    p.u_words = reinterpret_cast<const int64_t*>(u_trellis.data_ptr());
+    p.u_suh = nullptr;
+    p.u_svh = reinterpret_cast<const int64_t*>(u_scale.data_ptr());
+    p.d_words = reinterpret_cast<const int64_t*>(d_trellis.data_ptr());
+    p.d_suh = nullptr;
+    p.d_svh = reinterpret_cast<const int64_t*>(d_scale.data_ptr());
+    p.gated = gated;
+    p.act = static_cast<int>(act);
+    p.act_p0 = static_cast<float>(act_p0);
+    p.act_p1 = static_cast<float>(act_p1);
+    p.act_auto = act_auto;
+    p.out_had = dual_had;
+    p.maxc_b = maxc_b();
+
+    const int r_gu = gated ? rg : ru;
+    void* ka = kernel_a(r_gu, cb);
+    void* kb = kernel_b(rd, cb);
+    const int nproj = gated ? 2 : 1;
+    p.cap_a = static_cast<int>(
+        std::min<int64_t>(part_a.numel() / (static_cast<int64_t>(nproj) * p.I), 1 << 20));
+    p.cap_b = static_cast<int>(std::min<int64_t>(part_b.numel() / p.Ho, 1 << 20));
+    TORCH_CHECK(p.cap_a >= p.slots && p.cap_b >= p.slots,
+                "arbi_moe_decode: partial-sum scratch smaller than step slots");
+
+    const Plan pl = build_plan(p.bsz, p.topk, p.Hi, p.I, p.Ho, gated, p.cap_a, p.cap_b, device,
+                               ka, kb, static_cast<int>(ks_a), static_cast<int>(ks_b));
+    p.ks_a = pl.ks_a;
+    p.ks_b = pl.ks_b;
+    p.cg_a = AK_CEIL_DIV(p.I, GCOLS);
+    p.cg_b = AK_CEIL_DIV(p.Ho, GCOLS);
+    p.part_a = part_a.data_ptr<float>();
+    p.act32 = act32.data_ptr<float>();
+    p.peak = peak.data_ptr<float>();
+    p.part_b = part_b.data_ptr<float>();
+    p.ctr_a = ctr.data_ptr<int>();
+    p.ctr_a_len = slots_cap * p.cg_a;
+    p.ctr_b = p.ctr_a + p.ctr_a_len;
+    p.ctr_b_len = slots_cap * p.cg_b;
+    if (out.scalar_type() == at::kHalf) {
+        p.out_half = reinterpret_cast<half*>(out.data_ptr());
+    } else {
+        p.out = out.data_ptr<float>();
+    }
+    p.out_stride = static_cast<int>(out.stride(0));
+
+    if (sh_out.has_value()) {
+        TORCH_CHECK((sh_out->scalar_type() == at::kFloat || sh_out->scalar_type() == at::kHalf) &&
+                        sh_out->is_contiguous() && sh_out->size(-1) == p.H &&
+                        sh_out->numel() >= static_cast<int64_t>(p.bsz) * p.H,
+                    "arbi_moe_decode: shared expert output must be contiguous fp32/fp16 (bsz, H)");
+        if (sh_out->scalar_type() == at::kHalf) {
+            p.sh_out_half = reinterpret_cast<const half*>(sh_out->data_ptr());
+        } else {
+            p.sh_out = sh_out->data_ptr<float>();
+        }
+    }
+    if (ovf.has_value()) {
+        TORCH_CHECK(ovf->scalar_type() == at::kInt && ovf->numel() >= 1 &&
+                        ovf->device() == x.device(),
+                    "arbi_moe_decode: ovf must be an int32 device counter");
+        p.ovf = ovf->data_ptr<int>();
+    }
+
+    const bool full_ctr = ctr.numel() >= exl3_moe_coop2_ctr_len(slots_cap, p.I, p.Ho);
+    const bool fused = r_gu == rd &&
+                       env_int("ARBI_MOE_DECODE_FUSED", two_launch_req ? 0 : 1) != 0 &&
+                       full_ctr && p.cg_a <= 32 && p.out_half == nullptr;
+    if (fused) {
+        void* kf = kernel_f(r_gu, cb);
+        p.fctr = p.ctr_b + p.ctr_b_len;
+        const int fill_pct =
+            env_int("ARBI_MOE_DECODE_FILL", fill_pct_req > 0 ? static_cast<int>(fill_pct_req) : 80);
+        const int fill = std::max(1, cached_num_sms(device) * occupancy(kf, device) * fill_pct / 100);
+        const int ca = p.Hi / KC;
+        const int cbk = p.I / KC;
+        const int max_units =
+            p.slots * nproj * p.cg_a * std::max(1, std::min(ca, p.cap_a / p.slots)) +
+            p.slots * p.cg_b * std::max(1, std::min(cbk, p.cap_b / p.slots));
+        const int grid = std::min(fill, max_units);
+        launch_coop(false, kf, grid, stream, p);
+        return;
+    }
+    launch_coop(false, ka, pl.grid_a, stream, p);
+    launch_coop(false, kb, pl.grid_b, stream, p);
+}
+
+void arbi_moe_decode_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, int64_t, int64_t, int64_t, int64_t, bool, int64_t, bool, at::Tensor,
+    at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&, bool, int64_t, int64_t, double, double, int64_t, int64_t) {}
+
+}  // namespace
+}  // namespace arbi_kernels::moe
+
+TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
+    m.def(
+        "arbi_moe_decode(Tensor x, Tensor sel, Tensor rw, int min_expert, int max_expert, int Hi, "
+        "Tensor g_trellis, Tensor g_scale, Tensor u_trellis, Tensor u_scale, "
+        "Tensor d_trellis, Tensor d_scale, int Rg, int Ru, int Rd, int codebook_id, "
+        "bool dual_had, int act, bool gated, Tensor(a!) part_a, Tensor(b!) act32, "
+        "Tensor(c!) peak, Tensor(d!) part_b, Tensor(e!) ctr, Tensor(f!) out, "
+        "Tensor? sh_out=None, Tensor? ovf=None, bool act_auto=True, int ks_a=0, int ks_b=0, "
+        "float act_p0=0.0, float act_p1=0.0, int fill_pct=0, int two_launch=0) -> ()");
+}
+
+TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
+    m.impl("arbi_moe_decode", &arbi_kernels::moe::arbi_moe_decode);
+}
+
+TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m) {
+    m.impl("arbi_moe_decode", &arbi_kernels::moe::arbi_moe_decode_meta);
+}

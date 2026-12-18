@@ -1,13 +1,13 @@
 # arbi-kernels
 
-Parameterized CUDA inference kernels for **ARBI v4 (`w20lloyd-tb` trellis)**, **GGUF**, and **EXL3** weight formats — powered by four `arbi::wf::WeightFormat`-parameterized engines:
+Universal `WeightFormat`-parameterized CUDA inference kernels for **ARBI v4 (`w20lloyd-tb` trellis)**, **GGUF**, **EXL3**, **AWQ/GPTQ**, **NVFP4/FP4**, and **MXFP8/FP8** — powered by four generalized engines (replacing Marlin and per-format kernel silos):
 
-1. `arbi_dense_decode` — Stream-K decode ring / cold-HBM `__dp4a` GEMV / skinny MMA walk (`M = 1..64`)
-2. `arbi_dense_prefill` — 128×128 & 256×128 DP + Stream-K `m16n8k32.s8` prefill GEMM
-3. `arbi_moe_decode` — Cooperative routed-MoE decode (`trellis_moe_coop2`)
-4. `arbi_moe_prefill` — Grouped MoE prefill GEMM
+1. `arbi_dense_decode` — low-batch (`M = 1..64`) dense tensor-core decode
+2. `arbi_dense_prefill` — high-batch dense Stream-K prefill GEMM
+3. `arbi_moe_decode` — fused routed-MoE decode
+4. `arbi_moe_prefill` — fused grouped routed-MoE prefill GEMM
 
-Zero dependency on `arbi-serve` (only PyTorch + CUDA). Designed to drop cleanly into `arbi-serve`, `vLLM`, `SGLang`, `transformers`, and C++ engines (`llama.cpp`).
+Adding a new weight format requires only a single `WeightFormat` policy header (`csrc/format/<format>_policy.cuh`), with zero new GEMM or MoE kernel bodies. Zero dependency on `arbi-serve` (only PyTorch + CUDA). Designed to drop cleanly into `arbi-serve`, `vLLM`, `SGLang`, `transformers`, and C++ engines (`llama.cpp`).
 
 ## Format Specification
 

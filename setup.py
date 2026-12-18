@@ -16,11 +16,35 @@ CSRC = ROOT / "csrc"
 DEFAULT_ARCH_LIST = "8.0;8.6;8.9;9.0;12.0+PTX"
 
 
+# Explicit sharded compilation units for parallel ninja builds (matching turbo-attn).
+_EXTENSION_SOURCES: tuple[str, ...] = (
+    "csrc/bindings.cpp",
+    # Engine 1: Generalized dense decode (WeightFormat-parameterized tensor-core walk + ring)
+    "csrc/dense/arbi_dense_decode_bind.cu",
+    "csrc/dense/arbi_dense_decode_ring.cu",
+    # Engine 2: Generalized dense prefill + exact dequant
+    "csrc/dense/arbi_dense_prefill.cu",
+    # Engine 3: Generalized routed-MoE decode (sharded per rate R=6..10 + dispatch hub)
+    "csrc/moe/arbi_moe_decode_dispatch.cu",
+    "csrc/moe/arbi_moe_decode_r6.cu",
+    "csrc/moe/arbi_moe_decode_r7.cu",
+    "csrc/moe/arbi_moe_decode_r8.cu",
+    "csrc/moe/arbi_moe_decode_r9.cu",
+    "csrc/moe/arbi_moe_decode_r10.cu",
+    # Engine 4: Generalized grouped-MoE INT8 prefill (prep + sharded per rate R=6..10 + hub)
+    "csrc/moe/arbi_moe_prep.cu",
+    "csrc/moe/arbi_moe_prefill_dispatch.cu",
+    "csrc/moe/arbi_moe_prefill_r6.cu",
+    "csrc/moe/arbi_moe_prefill_r7.cu",
+    "csrc/moe/arbi_moe_prefill_r8.cu",
+    "csrc/moe/arbi_moe_prefill_r9.cu",
+    "csrc/moe/arbi_moe_prefill_r10.cu",
+)
+
+
 def _cuda_sources() -> list[str]:
-    """Collect compiled .cu translation units under csrc/ (header-only when empty)."""
-    if not CSRC.is_dir():
-        return []
-    return sorted(str(p.relative_to(ROOT)) for p in CSRC.rglob("*.cu"))
+    """Return existing CUDA/C++ translation units for ``arbi_kernels._C``."""
+    return [src for src in _EXTENSION_SOURCES if (ROOT / src).is_file()]
 
 
 def _build_extensions():
