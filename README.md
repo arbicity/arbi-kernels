@@ -13,6 +13,12 @@ Adding a new weight format requires only a single `WeightFormat` policy header (
 
 See [`FORMAT_SPEC.md`](FORMAT_SPEC.md) for the complete ARBI v4 on-disk HuggingFace safetensors layout, 20-bit tail-biting trellis (`w20lloyd-tb`), 256-entry Lloyd LUT, `H_128` Sylvester Hadamard rotation, and standalone ~30-line PyTorch reference dequantizer.
 
+## Requirements
+
+- Python `>= 3.12` (prebuilt `cp312-abi3` Stable ABI wheels for Python 3.12+)
+- CUDA `>= 13.0` (`cu130`)
+- PyTorch
+
 ## Quickstart
 
 ```python

@@ -66,8 +66,6 @@ jobs:
       fail-fast: false
       matrix:
         cuda:
-          - tag: cu128
-            image: nvidia/cuda:12.8.1-devel-ubuntu22.04
           - tag: cu130
             image: nvidia/cuda:13.0.3-devel-ubuntu22.04
 
