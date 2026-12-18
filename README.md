@@ -15,6 +15,7 @@ See [`FORMAT_SPEC.md`](FORMAT_SPEC.md) for the complete ARBI v4 on-disk HuggingF
 
 ## Requirements
 
+- Linux x86_64 (Ubuntu `>= 24.04` / glibc `>= 2.39`)
 - Python `>= 3.12` (prebuilt `cp312-abi3` Stable ABI wheels for Python 3.12+)
 - CUDA `>= 13.0` (prebuilt `cu130`, `cu132`, and `cu134` wheels)
 - PyTorch
