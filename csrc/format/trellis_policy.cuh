@@ -176,25 +176,60 @@ struct ArbiTrellisPolicy {
 
     //: Step `step`'s state: the kWindow bits ending at stream bit (step + 1) R, from the two words
     //: the window starts in (`tile_word` applies `kBoundary`: zero-fill or tail-biting wrap).
+    __host__ __device__ __forceinline__ static uint32_t extract_window(uint32_t lo, uint32_t hi,
+                                                                       int shift)
+    {
+        constexpr uint32_t kMask = (1u << kWindow) - 1u;
+#if defined(__CUDA_ARCH__)
+        return __funnelshift_r(lo, hi, shift) & kMask;
+#else
+        const uint64_t x = ((uint64_t)hi << 32) | (uint64_t)lo;
+        return (uint32_t)(x >> shift) & kMask;
+#endif
+    }
+
     template <class WordAt>
     __host__ __device__ __forceinline__ static uint32_t window(WordAt&& word, int step)
     {
         const int bit = (step + 1) * R_ - kWindow;
         const int j = bit >> 5;  // floor: the first steps' windows start before the tile
-        const uint64_t x = ((uint64_t)tile_word<ArbiTrellisPolicy>(word, j + 1) << 32)
-                           | (uint64_t)tile_word<ArbiTrellisPolicy>(word, j);
-        return (uint32_t)(x >> (bit & 31)) & ((1u << kWindow) - 1u);
+        const uint32_t lo = tile_word<ArbiTrellisPolicy>(word, j);
+        const uint32_t hi = tile_word<ArbiTrellisPolicy>(word, j + 1);
+        return extract_window(lo, hi, bit & 31);
+    }
+
+    //: Read a lane's adjacent k-row pair (`step0` and `step0 + 4`), reusing the shared middle word
+    //: when `4 * R_ <= 32` (R <= 8) to cut SMEM tile loads from 4 down to 3 per column half.
+    template <class WordAt>
+    __host__ __device__ __forceinline__ static void window_pair(WordAt&& word, int step0,
+                                                                uint32_t& s0, uint32_t& s1)
+    {
+        if constexpr (R_ <= 8) {
+            const int bit0 = (step0 + 1) * R_ - kWindow;
+            const int bit1 = bit0 + 4 * R_;
+            const int j0 = bit0 >> 5;
+            const int j1 = bit1 >> 5;
+            const uint32_t w0 = tile_word<ArbiTrellisPolicy>(word, j0);
+            const uint32_t w1 = tile_word<ArbiTrellisPolicy>(word, j0 + 1);
+            s0 = extract_window(w0, w1, bit0 & 31);
+            s1 = (j1 == j0)
+                     ? extract_window(w0, w1, bit1 & 31)
+                     : extract_window(w1, tile_word<ArbiTrellisPolicy>(word, j0 + 2), bit1 & 31);
+        } else {
+            s0 = window(word, step0);
+            s1 = window(word, step0 + 4);
+        }
     }
 
     template <class WordAt>
     __host__ __device__ __forceinline__ static void decode_gather(int lane, WordAt&& word,
-                                                                 const void* table, uint32_t (&v)[2])
+                                                                  const void* table, uint32_t (&v)[2])
     {
         const int8_t* lut = static_cast<const int8_t*>(table);
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const uint32_t s0 = window(word, arbi_trellis_step(lane, h, 0));
-            const uint32_t s1 = window(word, arbi_trellis_step(lane, h, 1));
+            uint32_t s0, s1;
+            window_pair(word, arbi_trellis_step(lane, h, 0), s0, s1);
             if constexpr (CB_ == kArbiCbW20LloydTb)
                 v[h] = arbi_w20_pairs(s0, s1, lut);
             else if constexpr (CB_ == kArbiCbGauss256W)
