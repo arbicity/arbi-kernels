@@ -70,6 +70,8 @@ jobs:
             image: nvidia/cuda:13.0.3-devel-ubuntu22.04
           - tag: cu132
             image: nvidia/cuda:13.2.1-cudnn-devel-ubuntu22.04
+          - tag: cu134
+            image: nvidia/cuda:13.4.3-cudnn-devel-ubuntu22.04
 
     steps:
       - name: Ensure git and curl are installed
