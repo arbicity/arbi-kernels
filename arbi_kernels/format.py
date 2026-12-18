@@ -114,10 +114,7 @@ def dequant_w20lloyd_tb(
     end = (torch.arange(128, device=dev) + 1) * r_bits + 32
     byte, sh = (end - W20_WINDOW_BITS) >> 3, (end - W20_WINDOW_BITS) & 7
     word = (
-        buf[:, byte]
-        | (buf[:, byte + 1] << 8)
-        | (buf[:, byte + 2] << 16)
-        | (buf[:, byte + 3] << 24)
+        buf[:, byte] | (buf[:, byte + 1] << 8) | (buf[:, byte + 2] << 16) | (buf[:, byte + 3] << 24)
     )
     win = (word >> sh) & ((1 << W20_WINDOW_BITS) - 1)
     h = (win * W20_MUL + W20_ADD) & 0xFFFFFFFF

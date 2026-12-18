@@ -170,7 +170,11 @@ def moe_forward(
         out_f32 = torch.empty((m_tokens, n_out), dtype=torch.float32, device=x.device)
         sh_arg = (
             shared
-            if (shared is not None and shared.dtype in (torch.float32, torch.float16) and shared.is_contiguous())
+            if (
+                shared is not None
+                and shared.dtype in (torch.float32, torch.float16)
+                and shared.is_contiguous()
+            )
             else None
         )
         ops.arbi_moe_decode(
@@ -238,7 +242,14 @@ def moe_forward(
         tile_row0 = torch.empty_like(tile_expert)
         slot_pos = torch.empty(slots, dtype=torch.int32, device=dev)
         ops.moe_layout(
-            idx, n_exp, tiles, [m for _, m in _PREFILL_CLASSES], caps, tile_expert, tile_row0, slot_pos
+            idx,
+            n_exp,
+            tiles,
+            [m for _, m in _PREFILL_CLASSES],
+            caps,
+            tile_expert,
+            tile_row0,
+            slot_pos,
         )
         tables = []
         off = 0
@@ -342,9 +353,7 @@ def moe_forward(
             f"Reference MoE currently implements codebook 3 (w20lloyd-tb), got {codebook!r}"
         )
 
-    w_gu = dequant_w20lloyd_tb(
-        gate_up_main, gate_up_scale, dual_had=dual_had, dtype=torch.float32
-    )
+    w_gu = dequant_w20lloyd_tb(gate_up_main, gate_up_scale, dual_had=dual_had, dtype=torch.float32)
     w_dn = dequant_w20lloyd_tb(down_main, down_scale, dual_had=dual_had, dtype=torch.float32)
 
     act_fn = F.silu if activation == "silu" else F.gelu

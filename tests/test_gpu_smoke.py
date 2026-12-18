@@ -81,7 +81,9 @@ def test_linear_forward_gpu_parity(r_bits: int, m_rows: int, expected_path: str)
     w_ref = dequant(w_main, w_scale, codebook="w20lloyd-tb", dual_had=True, dtype=torch.float32)
     y_ref = F.linear(x.float(), w_ref)
     rel_l2, cos = _rel_l2_and_cos(y, y_ref)
-    assert rel_l2 < 0.03, f"linear_forward {expected_path} R={r_bits} M={m_rows}: rel_l2={rel_l2:.5f}"
+    assert rel_l2 < 0.03, (
+        f"linear_forward {expected_path} R={r_bits} M={m_rows}: rel_l2={rel_l2:.5f}"
+    )
     assert cos > 0.999, f"linear_forward {expected_path} R={r_bits} M={m_rows}: cos={cos:.6f}"
 
 
@@ -147,5 +149,7 @@ def test_moe_forward_gpu_parity(r_bits: int, m_tokens: int, expected_path: str) 
             y_ref[t] += w_tok * F.linear(mid, w_dn[e]).squeeze(0)
 
     rel_l2, cos = _rel_l2_and_cos(y, y_ref)
-    assert rel_l2 < 0.04, f"moe_forward {expected_path} R={r_bits} M={m_tokens}: rel_l2={rel_l2:.5f}"
+    assert rel_l2 < 0.04, (
+        f"moe_forward {expected_path} R={r_bits} M={m_tokens}: rel_l2={rel_l2:.5f}"
+    )
     assert cos > 0.998, f"moe_forward {expected_path} R={r_bits} M={m_tokens}: cos={cos:.6f}"

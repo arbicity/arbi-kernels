@@ -28,8 +28,10 @@ def parse_arch_list(arch_list: str) -> list[tuple[int, int, str, bool]]:
 
 def arch_key(arch_list: str | None = None) -> str:
     """Canonical '_' joined SM arch key, e.g. '80_86_89_90_120+PTX'."""
-    raw = arch_list or os.environ.get("ARBI_CUDA_ARCH_LIST") or os.environ.get(
-        "TORCH_CUDA_ARCH_LIST", DEFAULT_ARCH_LIST
+    raw = (
+        arch_list
+        or os.environ.get("ARBI_CUDA_ARCH_LIST")
+        or os.environ.get("TORCH_CUDA_ARCH_LIST", DEFAULT_ARCH_LIST)
     )
     entries = parse_arch_list(raw)
     entries.sort(key=lambda e: (e[0], e[1], e[2]))

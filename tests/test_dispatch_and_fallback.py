@@ -28,9 +28,7 @@ def _rand_trellis(
 
 @pytest.mark.parametrize("dual_had", [True, False])
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16, torch.float32])
-def test_linear_forward_3d_and_out_dtype_fallback(
-    dual_had: bool, out_dtype: torch.dtype
-) -> None:
+def test_linear_forward_3d_and_out_dtype_fallback(dual_had: bool, out_dtype: torch.dtype) -> None:
     w_main, w_scale = _rand_trellis(n_out=128, k_in=128, r_bits=7, seed=11)
     x = torch.randn((2, 3, 128), dtype=torch.bfloat16)
     paths: list[str] = []
@@ -51,9 +49,7 @@ def test_linear_forward_3d_and_out_dtype_fallback(
 
 @pytest.mark.parametrize("activation", ["silu", "gelu"])
 @pytest.mark.parametrize("dual_had", [True, False])
-def test_moe_forward_with_shared_and_hooks_fallback(
-    activation: str, dual_had: bool
-) -> None:
+def test_moe_forward_with_shared_and_hooks_fallback(activation: str, dual_had: bool) -> None:
     n_exp, k_in, inter = 4, 128, 128
     gu_main, gu_scale = _rand_trellis(n_exp, n_out=2 * inter, k_in=k_in, r_bits=7, seed=21)
     dn_main, dn_scale = _rand_trellis(n_exp, n_out=k_in, k_in=inter, r_bits=8, seed=22)
@@ -103,7 +99,9 @@ def test_moe_forward_rejects_unknown_activation() -> None:
     topk_ids = torch.zeros((1, 1), dtype=torch.int64)
     topk_weights = torch.ones((1, 1), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="Unsupported activation"):
-        moe_forward(x, gu_main, gu_scale, dn_main, dn_scale, topk_ids, topk_weights, activation="relu")
+        moe_forward(
+            x, gu_main, gu_scale, dn_main, dn_scale, topk_ids, topk_weights, activation="relu"
+        )
 
 
 def test_cuda_tu_manifest_and_standalone_csrc() -> None:
@@ -135,7 +133,9 @@ def test_cuda_tu_manifest_and_standalone_csrc() -> None:
         text = path.read_text(encoding="utf-8")
         assert "<tkv/" not in text, f"Found forbidden <tkv/...> include in {path}"
         assert "TORCH_LIBRARY(arbi_serve" not in text, f"Found arbi_serve TORCH_LIBRARY in {path}"
-        assert "TORCH_LIBRARY_FRAGMENT(arbi_serve" not in text, f"Found arbi_serve fragment in {path}"
+        assert "TORCH_LIBRARY_FRAGMENT(arbi_serve" not in text, (
+            f"Found arbi_serve fragment in {path}"
+        )
 
 
 def test_public_exports_and_extension_probe() -> None:

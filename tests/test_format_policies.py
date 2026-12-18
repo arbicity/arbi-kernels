@@ -287,7 +287,7 @@ def _ue4m3_to_float(byte_val: int) -> float:
     exp = (byte_val >> 3) & 0xF
     man = byte_val & 0x7
     if exp == 0:
-        return (man / 8.0) * (2.0 ** -6)
+        return (man / 8.0) * (2.0**-6)
     return (1.0 + man / 8.0) * (2.0 ** (exp - 7))
 
 

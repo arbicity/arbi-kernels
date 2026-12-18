@@ -23,10 +23,14 @@ def test_w20lloyd_tb_dequant_all_20_cases(
     g = torch.Generator().manual_seed(42 + r_bits + (100 if lead_dims else 0) + int(dual_had))
     nt, kt = 16, 16
     n_out, k_in = nt * 16, kt * 16
-    w_main = torch.randint(0, 256, (*lead_dims, nt, kt, 16 * r_bits), dtype=torch.uint8, generator=g)
+    w_main = torch.randint(
+        0, 256, (*lead_dims, nt, kt, 16 * r_bits), dtype=torch.uint8, generator=g
+    )
     w_scale = (torch.rand((*lead_dims, n_out), generator=g) * 0.05 + 1e-4).to(torch.float16)
 
-    got = ak.dequant(w_main, w_scale, codebook="w20lloyd-tb", dual_had=dual_had, dtype=torch.float32)
+    got = ak.dequant(
+        w_main, w_scale, codebook="w20lloyd-tb", dual_had=dual_had, dtype=torch.float32
+    )
     assert got.shape == (*lead_dims, n_out, k_in)
     assert torch.isfinite(got).all()
 
