@@ -57,15 +57,20 @@ jobs:
           if-no-files-found: error
 
   build-wheels:
-    name: Build CUDA wheel (Python ${{ matrix.python-version }}, CUDA 12.8)
+    name: Build CUDA wheel (Python ${{ matrix.python-version }}, ${{ matrix.cuda.tag }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
     container:
-      image: nvidia/cuda:12.8.1-devel-ubuntu22.04
+      image: ${{ matrix.cuda.image }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        cuda:
+          - tag: cu128
+            image: nvidia/cuda:12.8.1-devel-ubuntu22.04
+          - tag: cu130
+            image: nvidia/cuda:13.0.3-devel-ubuntu22.04
 
     steps:
       - name: Ensure git and curl are installed
@@ -84,11 +89,11 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Create Python ${{ matrix.python-version }} build environment
+      - name: Create Python ${{ matrix.python-version }} build environment (${{ matrix.cuda.tag }})
         run: |
           uv venv --python "${{ matrix.python-version }}" /tmp/build-venv
           uv pip install --python /tmp/build-venv/bin/python \
-            --index-url https://download.pytorch.org/whl/cu128 \
+            --index-url "https://download.pytorch.org/whl/${{ matrix.cuda.tag }}" \
             torch
           uv pip install --python /tmp/build-venv/bin/python \
             ninja wheel build "setuptools>=77.0" "setuptools-scm>=8.0"
@@ -97,15 +102,19 @@ jobs:
         env:
           CUDA_HOME: /usr/local/cuda
           ARBI_CUDA_ARCH_LIST: ${{ env.TORCH_CUDA_ARCH_LIST }}
+          CUDA_TAG: ${{ matrix.cuda.tag }}
           MAX_JOBS: "4"
         run: |
+          BASE_VER=$(/tmp/build-venv/bin/python -m setuptools_scm)
+          export SETUPTOOLS_SCM_PRETEND_VERSION="${BASE_VER%%+*}+${CUDA_TAG}"
+          echo "Building wheel version: ${SETUPTOOLS_SCM_PRETEND_VERSION}"
           /tmp/build-venv/bin/python -m build --wheel --no-isolation
           ls -lh dist/
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist-wheel-py${{ matrix.python-version }}
+          name: dist-wheel-py${{ matrix.python-version }}-${{ matrix.cuda.tag }}
           path: dist/*.whl
           if-no-files-found: error
 
@@ -134,7 +143,7 @@ jobs:
           generate_release_notes: true
 
   pypi-publish:
-    name: Publish to PyPI (Trusted Publishing)
+    name: Publish sdist to PyPI (Trusted Publishing)
     needs: [build-sdist, build-wheels, github-release]
     if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI == 'true'
     runs-on: ubuntu-latest
@@ -145,13 +154,13 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - name: Download build artifacts
+      - name: Download sdist artifact
         uses: actions/download-artifact@v4
         with:
+          name: dist-sdist
           path: dist
-          merge-multiple: true
 
-      - name: Publish distributions to PyPI
+      - name: Publish sdist to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
