@@ -36,10 +36,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Python 3.13
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.12"
 
       - name: Build source distribution
         env:
@@ -57,7 +57,7 @@ jobs:
           if-no-files-found: error
 
   build-wheels:
-    name: Build CUDA abi3 wheel (cp313-abi3, ${{ matrix.cuda.tag }})
+    name: Build CUDA abi3 wheel (cp312-abi3, ${{ matrix.cuda.tag }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
     container:
@@ -88,16 +88,16 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Create Python 3.13 build environment (${{ matrix.cuda.tag }})
+      - name: Create Python 3.12 build environment (${{ matrix.cuda.tag }})
         run: |
-          uv venv --python "3.13" /tmp/build-venv
+          uv venv --python "3.12" /tmp/build-venv
           uv pip install --python /tmp/build-venv/bin/python \
             --index-url "https://download.pytorch.org/whl/${{ matrix.cuda.tag }}" \
             torch
           uv pip install --python /tmp/build-venv/bin/python \
             ninja wheel build "setuptools>=77.0" "setuptools-scm>=8.0"
 
-      - name: Build multi-arch CUDA cp313-abi3 wheel
+      - name: Build multi-arch CUDA cp312-abi3 wheel
         env:
           CUDA_HOME: /usr/local/cuda
           ARBI_CUDA_ARCH_LIST: ${{ env.TORCH_CUDA_ARCH_LIST }}
@@ -106,16 +106,16 @@ jobs:
         run: |
           BASE_VER=$(/tmp/build-venv/bin/python -m setuptools_scm)
           export SETUPTOOLS_SCM_PRETEND_VERSION="${BASE_VER%%+*}+${CUDA_TAG}"
-          echo "Building cp313-abi3 wheel version: ${SETUPTOOLS_SCM_PRETEND_VERSION}"
+          echo "Building cp312-abi3 wheel version: ${SETUPTOOLS_SCM_PRETEND_VERSION}"
           /tmp/build-venv/bin/python -m build --wheel --no-isolation
           ls -lh dist/
-          ls dist/*-cp313-abi3-*.whl
+          ls dist/*-cp312-abi3-*.whl
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist-wheel-cp313-abi3-${{ matrix.cuda.tag }}
-          path: dist/*-cp313-abi3-*.whl
+          name: dist-wheel-cp312-abi3-${{ matrix.cuda.tag }}
+          path: dist/*-cp312-abi3-*.whl
           if-no-files-found: error
 
   github-release:

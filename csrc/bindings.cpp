@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Arbi City (Dmitri Evseev <dmitri.evseev@arbi.city>)
 //
-// Python Stable ABI (cp313-abi3) extension entry point for `arbi_kernels._C`.
+// Python Stable ABI (cp312-abi3) extension entry point for `arbi_kernels._C`.
 // Importing this module loads all `TORCH_LIBRARY_FRAGMENT(arbi_kernels, ...)` ops.
 
 #ifndef Py_LIMITED_API
-#define Py_LIMITED_API 0x030D0000
+#define Py_LIMITED_API 0x030C0000
 #endif
 
 #include <Python.h>

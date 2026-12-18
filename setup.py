@@ -65,7 +65,7 @@ def _build_extensions():
         include_dirs=[str(CSRC)],
         py_limited_api=True,
         extra_compile_args={
-            "cxx": ["-O3", "-std=c++20", "-DPy_LIMITED_API=0x030D0000"],
+            "cxx": ["-O3", "-std=c++20", "-DPy_LIMITED_API=0x030C0000"],
             "nvcc": [
                 "-O3",
                 "-std=c++20",
@@ -102,5 +102,5 @@ setup(
     packages=find_packages(include=["arbi_kernels*"]),
     ext_modules=ext_modules,
     cmdclass=cmdclass,
-    options={"bdist_wheel": {"py_limited_api": "cp313"}} if ext_modules else {},
+    options={"bdist_wheel": {"py_limited_api": "cp312"}} if ext_modules else {},
 )

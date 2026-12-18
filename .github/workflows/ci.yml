@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.13", "3.14"]
+        python-version: ["3.12", "3.13", "3.14"]
 
     steps:
       - name: Checkout repository
@@ -64,12 +64,12 @@ jobs:
           PYTHONPATH: .
         run: pytest -v
 
-      - name: C++20 header & Stable ABI (cp313-abi3) syntax check
+      - name: C++20 header & Stable ABI (cp312-abi3) syntax check
         run: |
           set -euo pipefail
-          echo "Syntax-checking csrc/bindings.cpp (Py_LIMITED_API=0x030D0000)"
+          echo "Syntax-checking csrc/bindings.cpp (Py_LIMITED_API=0x030C0000)"
           # shellcheck disable=SC2046
-          g++ -std=c++20 -DPy_LIMITED_API=0x030D0000 $(python3-config --includes) \
+          g++ -std=c++20 -DPy_LIMITED_API=0x030C0000 $(python3-config --includes) \
             -Wall -Wextra -Werror -fsyntax-only csrc/bindings.cpp
           for hdr in csrc/format/*.cuh; do
             echo "Syntax-checking ${hdr}"
