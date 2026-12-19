@@ -54,14 +54,33 @@ static __device__ __constant__ int8_t kArbiLloydW20LutDev[256] = {
 
 //: w20lloyd-tb: a 20-bit tail-biting state, one multiply-add (`_trellis_w20.W20_MUL = 0x3C51F050u`,
 //: `WIDE_ADD = 0x85EBCA77u`), and the product's bytes 3 and 2 index `kArbiLloydW20Lut`.
+__host__ __device__ __forceinline__ uint32_t arbi_w20_hash(uint32_t s)
+{
+    return s * 0x3C51F050u + 0x85EBCA77u;
+}
+
 __host__ __device__ __forceinline__ uint32_t arbi_w20_pairs(uint32_t s0, uint32_t s1,
                                                             const int8_t* __restrict__ lut)
 {
-    const uint32_t h0 = s0 * 0x3C51F050u + 0x85EBCA77u;
-    const uint32_t h1 = s1 * 0x3C51F050u + 0x85EBCA77u;
+    const uint32_t h0 = arbi_w20_hash(s0);
+    const uint32_t h1 = arbi_w20_hash(s1);
     return (uint32_t)(uint8_t)lut[h0 >> 24] | ((uint32_t)(uint8_t)lut[(h0 >> 16) & 0xFFu] << 8)
            | ((uint32_t)(uint8_t)lut[h1 >> 24] << 16)
            | ((uint32_t)(uint8_t)lut[(h1 >> 16) & 0xFFu] << 24);
+}
+
+//: Direct fp16 pair lookup from a pre-converted 256-entry uint16 (__half) LUT (512B SMEM).
+__host__ __device__ __forceinline__ uint32_t arbi_w20_pair_f16(uint32_t s,
+                                                               const uint16_t* __restrict__ lut_f16)
+{
+    const uint32_t h = arbi_w20_hash(s);
+    const uint32_t a = lut_f16[h >> 24];
+    const uint32_t b = lut_f16[(h >> 16) & 0xFFu];
+#if defined(__CUDA_ARCH__)
+    return __byte_perm(a, b, 0x5410u);
+#else
+    return a | (b << 16);
+#endif
 }
 
 //: Decode lane `lane`'s 8 int8 values (two uint32 words in `tensor_core_perm` order) from an

@@ -125,8 +125,8 @@ __device__ __forceinline__ void dq_frags(const uint32_t* tile, int lane, const v
                                          FragB& f0, FragB& f1)
 {
     static_assert(arbi::wf::WeightFormat<P>, "coop2 takes a weight-format policy");
-    static_assert(P::kOperand == arbi::wf::Operand::kFp16 && P::kGroupK == 0 && P::kTableBytes <= 256,
-                  "the coop2 MMA is f16 x f16 into fp32, with no scale-group fold and at most a 256B table");
+    static_assert(P::kOperand == arbi::wf::Operand::kFp16 && P::kGroupK == 0 && P::kTableBytes <= 512,
+                  "the coop2 MMA is f16 x f16 into fp32, with no scale-group fold and at most a 512B table");
     uint32_t v[4];
     if constexpr (requires { P::decode_b(tile, lane, table, v); })
         P::decode_b(tile, lane, table, v);
@@ -642,7 +642,7 @@ __device__ __forceinline__ void unit_skinny_gemm
         constexpr int LPT = P::kTileWords / 4;
         static_assert(P::kTileWords % 4 == 0, "N-major tile must be whole 16-byte copies");
         const int ktiles = (IS_B ? p.I : p.Hi) / 16;
-        const int t_lane = lane / LPT;
+        const int t_lane = lane >= LPT ? 1 : 0;
         const int w_lane = lane - t_lane * LPT;
         const size_t nstride = (size_t) ktiles * P::kTileWords;
         sstride = P::kTileWords;

@@ -31,7 +31,8 @@ struct ArbiTrellisFp16Policy {
     static constexpr bool kHasSuh = false;
     static constexpr bool kAlwaysOutHad = false;
     static constexpr bool kNMajor = true;
-    static constexpr int kTableBytes = Base::kTableBytes;
+    static constexpr bool kDirectFp16Lut = (CB_ == arbi::wf::kArbiCbW20LloydTb);
+    static constexpr int kTableBytes = kDirectFp16Lut ? 512 : Base::kTableBytes;
 
     __device__ __forceinline__ static uint32_t i8x2_f16(uint32_t biased, uint32_t sel) {
         const uint32_t m = __byte_perm(biased, 0x64646464u, sel);
@@ -44,27 +45,38 @@ struct ArbiTrellisFp16Policy {
     __host__ __device__ __forceinline__ static void decode_gather(int lane, WordAt&& word,
                                                                   const void* table,
                                                                   uint32_t (&v)[4]) {
-        uint32_t v8[2];
-        Base::decode_gather(lane, word, table, v8);
-#if defined(__CUDA_ARCH__)
-        const uint32_t c0 = v8[0] ^ 0x80808080u;
-        const uint32_t c1 = v8[1] ^ 0x80808080u;
-        v[0] = i8x2_f16(c0, 0x5140u);
-        v[1] = i8x2_f16(c0, 0x5342u);
-        v[2] = i8x2_f16(c1, 0x5140u);
-        v[3] = i8x2_f16(c1, 0x5342u);
-#else
-        for (int h = 0; h < 2; ++h) {
-            for (int p = 0; p < 2; ++p) {
-                const int8_t q0 = static_cast<int8_t>((v8[h] >> (16 * p)) & 0xFFu);
-                const int8_t q1 = static_cast<int8_t>((v8[h] >> (16 * p + 8)) & 0xFFu);
-                const __half2 hh =
-                    __halves2half2(__float2half(static_cast<float>(q0)),
-                                   __float2half(static_cast<float>(q1)));
-                v[2 * h + p] = *reinterpret_cast<const uint32_t*>(&hh);
+        if constexpr (kDirectFp16Lut) {
+            const uint16_t* __restrict__ lut = static_cast<const uint16_t*>(table);
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint32_t s0, s1;
+                Base::window_pair(word, arbi::wf::arbi_trellis_step(lane, h, 0), s0, s1);
+                v[2 * h + 0] = arbi::wf::arbi_w20_pair_f16(s0, lut);
+                v[2 * h + 1] = arbi::wf::arbi_w20_pair_f16(s1, lut);
             }
-        }
+        } else {
+            uint32_t v8[2];
+            Base::decode_gather(lane, word, table, v8);
+#if defined(__CUDA_ARCH__)
+            const uint32_t c0 = v8[0] ^ 0x80808080u;
+            const uint32_t c1 = v8[1] ^ 0x80808080u;
+            v[0] = i8x2_f16(c0, 0x5140u);
+            v[1] = i8x2_f16(c0, 0x5342u);
+            v[2] = i8x2_f16(c1, 0x5140u);
+            v[3] = i8x2_f16(c1, 0x5342u);
+#else
+            for (int h = 0; h < 2; ++h) {
+                for (int p = 0; p < 2; ++p) {
+                    const int8_t q0 = static_cast<int8_t>((v8[h] >> (16 * p)) & 0xFFu);
+                    const int8_t q1 = static_cast<int8_t>((v8[h] >> (16 * p + 8)) & 0xFFu);
+                    const __half2 hh =
+                        __halves2half2(__float2half(static_cast<float>(q0)),
+                                       __float2half(static_cast<float>(q1)));
+                    v[2 * h + p] = *reinterpret_cast<const uint32_t*>(&hh);
+                }
+            }
 #endif
+        }
     }
 
     __device__ __forceinline__ static void decode_b(const uint32_t* tile, int lane,
@@ -73,7 +85,14 @@ struct ArbiTrellisFp16Policy {
     }
 
     __device__ __forceinline__ static void load_table(void* smem, int tid, int nthreads) {
-        Base::load_builtin_table(smem, tid, nthreads);
+        if constexpr (kDirectFp16Lut) {
+            const int8_t* src = Base::builtin_lut();
+            __half* dst = static_cast<__half*>(smem);
+            for (int i = tid; i < 256; i += nthreads)
+                dst[i] = __float2half(static_cast<float>(src[i]));
+        } else {
+            Base::load_builtin_table(smem, tid, nthreads);
+        }
     }
 };
 
