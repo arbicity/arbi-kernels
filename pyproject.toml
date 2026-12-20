@@ -50,6 +50,9 @@ sglang = ["sglang>=0.4"]
 transformers = ["transformers>=4.48", "safetensors>=0.4"]
 dev = ["pytest>=8.0", "ruff>=0.8"]
 
+[project.entry-points."vllm.general_plugins"]
+arbi_kernels = "arbi_kernels.vllm_plugin:register"
+
 [tool.setuptools.packages.find]
 include = ["arbi_kernels*"]
 

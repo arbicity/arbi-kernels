@@ -59,6 +59,27 @@ def _cuda_sources() -> list[str]:
     return [src for src in _EXTENSION_SOURCES if (ROOT / src).is_file()]
 
 
+def _extra_cuda_include_dirs() -> list[str]:
+    """Discover pip-installed NVIDIA header directories (e.g. slim vLLM/PyTorch images)."""
+    dirs: list[str] = []
+    try:
+        import sysconfig
+
+        for key in ("platlib", "purelib"):
+            base = sysconfig.get_paths().get(key)
+            if not base:
+                continue
+            nvidia_dir = pathlib.Path(base) / "nvidia"
+            if nvidia_dir.is_dir():
+                for inc in sorted(nvidia_dir.glob("*/include")):
+                    s = str(inc)
+                    if inc.is_dir() and s not in dirs:
+                        dirs.append(s)
+    except Exception:
+        pass
+    return dirs
+
+
 def _build_extensions():
     sources = _cuda_sources()
     if not sources or os.environ.get("ARBI_KERNELS_CPU_ONLY", "").strip() in ("1", "true", "yes"):
@@ -74,10 +95,10 @@ def _build_extensions():
     ext = CUDAExtension(
         name="arbi_kernels._C",
         sources=sources,
-        include_dirs=[str(CSRC)],
+        include_dirs=[str(CSRC), *_extra_cuda_include_dirs()],
         py_limited_api=True,
         extra_compile_args={
-            "cxx": ["-O3", "-std=c++20", "-DPy_LIMITED_API=0x030C0000"],
+            "cxx": ["-O3", "-std=c++20"],
             "nvcc": [
                 "-O3",
                 "-std=c++20",

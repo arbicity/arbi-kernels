@@ -12,6 +12,7 @@ from arbi_kernels.format import (
     CODEBOOK_W20LLOYD_TB,
     dequant_w20lloyd_tb,
     resolve_codebook_id,
+    sylvester_had128,
 )
 from arbi_kernels.hooks import DispatchHooks
 
@@ -21,7 +22,7 @@ DENSE_FAST_RATES: frozenset[int] = frozenset({6, 7, 8, 9, 10})
 DENSE_DECODE_MAX_ROWS = 64
 
 _DECODE_CTR_POOL: dict[tuple[str, int], torch.Tensor] = {}
-_PREFILL_SCRATCH_POOL: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_PREFILL_SCRATCH_POOL: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _decode_ctr(device: torch.device, bands: int) -> torch.Tensor:
@@ -33,15 +34,91 @@ def _decode_ctr(device: torch.device, bands: int) -> torch.Tensor:
     return buf
 
 
-def _prefill_scratch(device: torch.device, max_tiles: int) -> tuple[torch.Tensor, torch.Tensor]:
-    key = (str(device), max_tiles, 128)
+def _prefill_scratch(device: torch.device, max_tiles: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return a single per-device Stream-K scratch pair sized to ``2 * num_sms`` CTA slots."""
+    del max_tiles
+    key = str(device)
     entry = _PREFILL_SCRATCH_POOL.get(key)
     if entry is None:
-        partials = torch.empty((max_tiles, 128 * 128), dtype=torch.float32, device=device)
-        done = torch.zeros((max_tiles,), dtype=torch.int32, device=device)
+        num_sms = (
+            int(torch.cuda.get_device_properties(device).multi_processor_count)
+            if device.type == "cuda"
+            else 128
+        )
+        # Stream-K launches at most 2 * num_sms CTAs (128x128) or num_sms CTAs (256x128);
+        # 2 * num_sms 128x128 slots (= num_sms 256x128 slots) is ~16 MiB on RTX 4090.
+        slots = max(256, num_sms * 2)
+        partials = torch.empty((slots, 128 * 128), dtype=torch.float32, device=device)
+        done = torch.zeros((slots,), dtype=torch.int32, device=device)
         entry = (partials, done)
         _PREFILL_SCRATCH_POOL[key] = entry
     return entry
+
+
+def _prep_scale_stride(m_rows: int, group_size: int) -> int:
+    if group_size == 128 and m_rows <= 16:
+        return 16
+    if group_size == 128 and m_rows <= 32:
+        return 32
+    return (m_rows + 3) & ~3
+
+
+@torch.no_grad()
+def prep_h128_int8(
+    x: torch.Tensor,
+    *,
+    group_size: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Online Sylvester ``H_128`` rotation + dynamic symmetric INT8 activation quantization.
+
+    Bit-exact with ``arbi-serve``'s Stream-K ``prep_group_int8`` runtime kernel.
+
+    Returns ``(a_i8, a_scale)`` where:
+    - ``a_i8`` has the same shape as ``x`` and dtype ``torch.int8`` (range ``[-127, 127]``).
+    - ``a_scale`` has shape ``[K // group_size, s_stride]`` and dtype ``torch.float32``,
+      formatted directly for ``torch.ops.arbi_kernels.dense_trellis_zerodrain``.
+    """
+    if group_size not in (32, 64, 128):
+        raise ValueError(f"group_size must be 32, 64, or 128, got {group_size}")
+    orig_shape = x.shape
+    k_in = int(orig_shape[-1])
+    if k_in % 128 != 0:
+        raise ValueError(f"prep_h128_int8 requires K divisible by 128, got {k_in}")
+    x_2d = x.reshape(-1, k_in)
+    m_rows = int(x_2d.shape[0])
+
+    ops = get_cuda_ops() if x.is_cuda else None
+    if ops is not None and hasattr(ops, "prep_h128_int8"):
+        x_bf16 = x_2d.to(torch.bfloat16).contiguous()
+        a_i8, a_scale = ops.prep_h128_int8(x_bf16, int(group_size))
+        return a_i8.reshape(*orig_shape), a_scale
+    if ops is not None and hasattr(ops, "prep_group_int8"):
+        x_bf16 = x_2d.to(torch.bfloat16).contiguous()
+        s_stride = _prep_scale_stride(m_rows, group_size)
+        a_i8 = torch.empty((m_rows, k_in), dtype=torch.int8, device=x.device)
+        a_scale = torch.empty((k_in // group_size, s_stride), dtype=torch.float32, device=x.device)
+        empty_bf16 = torch.empty(0, dtype=torch.bfloat16, device=x.device)
+        ops.prep_group_int8(0, x_bf16, empty_bf16, empty_bf16, 0.0, a_i8, a_scale)
+        return a_i8.reshape(*orig_shape), a_scale
+
+    # Reference PyTorch implementation (CPU or uncompiled extension).
+    s_stride = _prep_scale_stride(m_rows, group_size)
+    if m_rows == 0:
+        return (
+            torch.empty(orig_shape, dtype=torch.int8, device=x.device),
+            torch.zeros((k_in // group_size, s_stride), dtype=torch.float32, device=x.device),
+        )
+    h128 = sylvester_had128(x.device)
+    x_f = x_2d.to(torch.bfloat16).float()
+    x_rot = (x_f.reshape(m_rows, k_in // 128, 128) @ h128).reshape(
+        m_rows, k_in // group_size, group_size
+    )
+    amax = x_rot.abs().amax(dim=-1, keepdim=True)
+    inv = torch.where(amax > 0.0, 127.0 / amax.clamp(min=1e-30), torch.zeros_like(amax))
+    a_i8 = torch.round(x_rot * inv).clamp(-127.0, 127.0).to(torch.int8).reshape(*orig_shape)
+    a_scale = torch.zeros((k_in // group_size, s_stride), dtype=torch.float32, device=x.device)
+    a_scale[:, :m_rows] = (amax.squeeze(-1) * (1.0 / 127.0)).t()
+    return a_i8, a_scale
 
 
 @torch.no_grad()
@@ -107,20 +184,14 @@ def linear_forward(
         and m_rows > DENSE_DECODE_MAX_ROWS
         and x_2d.dtype == torch.bfloat16
         and target_dtype in (torch.bfloat16, torch.float16)
-        and hasattr(ops, "prep_group_int8")
+        and (hasattr(ops, "prep_h128_int8") or hasattr(ops, "prep_group_int8"))
         and hasattr(ops, "dense_trellis_zerodrain")
     ):
         if hooks is not None:
             hooks.record_dispatch("arbi_dense_prefill")
             hooks.record_site("arbi_dense", f"trellis_r{r_bits}", "i8_streamk")
-        x_c = x_2d.contiguous()
-        s_stride = ((m_rows + 3) // 4) * 4
-        a_i8 = torch.empty((m_rows, k_in), dtype=torch.int8, device=x.device)
-        a_scale = torch.empty((k_in // 128, s_stride), dtype=torch.float32, device=x.device)
-        empty_bf16 = torch.empty(0, dtype=torch.bfloat16, device=x.device)
-        ops.prep_group_int8(0, x_c, empty_bf16, empty_bf16, 0.0, a_i8, a_scale)
-        max_tiles = max(256, ((m_rows + 127) // 128) * (n_out // 128))
-        partials, done = _prefill_scratch(x.device, max_tiles)
+        a_i8, a_scale = prep_h128_int8(x_2d, group_size=128)
+        partials, done = _prefill_scratch(x.device)
         out = torch.empty((m_rows, n_out), dtype=target_dtype, device=x.device)
         ops.dense_trellis_zerodrain(
             a_i8,
