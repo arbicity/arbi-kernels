@@ -159,7 +159,7 @@ void launch_trellis_decode(
     // ALUs well below its DRAM speed, and there the ring's leaner step wins at every width up to four rows.
     const int ring_cc = _cached_trellis_cc(dev);
     if (!ORDERED && M >= 2 && M <= 7 && (N & 127) == 0 && trellis_served_cb(codebook_id) &&
-        (ring_cc == 89 || ring_cc == 86)) {
+        (ring_cc >= 89 || ring_cc == 86)) {
         const bool wide = num_n_tiles >= sm_count * 2;
         const bool short_shares = ring::short_shares(N, K, sm_count);
         bool served = false;
@@ -217,20 +217,19 @@ void launch_trellis_decode(
         } while (0)
         DISPATCH_TRELLIS_R(r_bits, {
             DISPATCH_TRELLIS_CB(codebook_id, { if constexpr (kTrellisOutBuilt<OutT, R_BITS, CODEBOOK>) {
-                // Both rules below hold only where the SMs outrun DRAM (sm_89). On sm_86 these kernels
+                // Both rules below hold where the SMs outrun DRAM (sm_89 / sm_120+). On sm_86 these kernels
                 // are bound by their decode work, which the cold GEMV and a third CTA a SM hide better.
-                const bool sm89 = _cached_trellis_cc(dev) == 89;
+                const int cc = _cached_trellis_cc(dev);
+                const bool sm89_plus = cc >= 89;
                 // Below 8 bits a tile's whole K per CTA (the cold GEMV's grid on wide N) cannot decode
                 // as fast as its few bytes arrive, so wide N takes the stream-K shares from 2 rows.
                 const bool streamk_rows =
-                    M >= 5 || (!ORDERED && sm89 && R_BITS < 8 && num_n_tiles >= sm_count * 2);
+                    M >= 5 || (!ORDERED && sm89_plus && R_BITS < 8 && num_n_tiles >= sm_count * 2);
                 if (streamk_rows) {
                     const int total_work = num_n_tiles * n_k128;
-                    // Two CTAs a SM from 8 bits: their longer shares end fewer tile segments (fewer
-                    // partial-sum atomics and arrival chains) and still keep DRAM busy; narrower steps
-                    // carry fewer bytes and need a third CTA's loads in flight. The ordered reduction
-                    // keeps the grid its scratch is sized for.
-                    const int per_sm = (!ORDERED && sm89 && R_BITS >= 8) ? 2 : 3;
+                    // On sm_89 two CTAs/SM from 8 bits balance DRAM and atomics; on sm_120 (1,792 GB/s)
+                    // 3 CTAs/SM hide DRAM latency better at M=5..8.
+                    const int per_sm = (!ORDERED && cc == 89 && R_BITS >= 8) ? 2 : 3;
                     const int num_ctas = std::min(sm_count * per_sm, total_work);
                     if (dual_had) {
                         trellis_r8_cold_gemv_streamk_m8_kernel<ORDERED, true, CODEBOOK, R_BITS, OutT><<<num_ctas, 256, 0, stream>>>(

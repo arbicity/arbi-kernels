@@ -299,8 +299,10 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
     if (fused) {
         void* kf = kernel_f(r_gu, cb);
         p.fctr = p.ctr_b + p.ctr_b_len;
-        const int fill_pct =
-            env_int("ARBI_MOE_DECODE_FILL", fill_pct_req > 0 ? static_cast<int>(fill_pct_req) : 80);
+        const int default_fill = p.slots >= 32 ? 100 : 80;
+        const int fill_pct = env_int(
+            "ARBI_MOE_DECODE_FILL",
+            fill_pct_req > 0 ? static_cast<int>(fill_pct_req) : default_fill);
         const int fill = std::max(1, cached_num_sms(device) * occupancy(kf, device) * fill_pct / 100);
         const int ca = p.Hi / KC;
         const int cbk = p.I / KC;
@@ -308,11 +310,11 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
             p.slots * nproj * p.cg_a * std::max(1, std::min(ca, p.cap_a / p.slots)) +
             p.slots * p.cg_b * std::max(1, std::min(cbk, p.cap_b / p.slots));
         const int grid = std::min(fill, max_units);
-        launch_coop(false, kf, grid, stream, p);
+        launch_coop(true, kf, grid, stream, p);
         return;
     }
-    launch_coop(false, ka, pl.grid_a, stream, p);
-    launch_coop(false, kb, pl.grid_b, stream, p);
+    launch_coop(true, ka, pl.grid_a, stream, p);
+    launch_coop(true, kb, pl.grid_b, stream, p);
 }
 
 void arbi_moe_decode_meta(
