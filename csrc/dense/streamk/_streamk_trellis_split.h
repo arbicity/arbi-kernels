@@ -28,6 +28,10 @@ constexpr int sk_tiles(int tiles, int k_tiles, int sms)
     const int tail = tiles % sms;
     if (tail == 0) return 0;
     const int64_t whole = tiles / sms;
+    // When a grid fills >= 1.75 waves (e.g., 320 tiles on 170 SMs = 1.88 waves), running all
+    // tiles whole in gemm_dp_kernel avoids Stream-K partial-sum writes/reads and CTA-wide
+    // __syncthreads() per K-step at > 90% wave efficiency.
+    if (whole == 1 && tail * 4 >= sms * 3) return 0;
     if (whole < 2) return tiles;
     if (static_cast<int64_t>(tail) * k_tiles >= static_cast<int64_t>(sms) * kMinSteps &&
         whole * k_tiles >= kMinWholeSteps)
