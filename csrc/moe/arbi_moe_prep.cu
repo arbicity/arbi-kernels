@@ -20,6 +20,19 @@ void moe_prep_dn_meta(const c10::optional<at::Tensor>&, const at::Tensor&, const
                       double, double) {}
 void moe_combine_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
                       const c10::optional<at::Tensor>&) {}
+std::vector<at::Tensor> moe_dense_prep_meta(const at::Tensor& x, const at::Tensor& suh,
+                                            int64_t tile, bool split) {
+    const int64_t rows = x.size(0);
+    const int64_t size_k = suh.numel();
+    const int64_t p_pad = (rows + tile - 1) / tile * tile;
+    const auto dev = x.device();
+    auto a = at::empty({(split ? 2 : 1) * p_pad * size_k},
+                       at::TensorOptions().dtype(at::kChar).device(dev));
+    auto scale = at::empty({size_k / 128, p_pad},
+                           at::TensorOptions().dtype(at::kFloat).device(dev));
+    auto row_range = at::empty({p_pad}, at::TensorOptions().dtype(at::kFloat).device(dev));
+    return {a, scale, row_range};
+}
 }  // namespace arbi_kernels::moe_prep
 
 TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
@@ -38,6 +51,7 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
     m.def(
         "moe_combine(Tensor y, Tensor slot_pos, Tensor row_range, Tensor(a!) out, "
         "Tensor? shared=None) -> ()");
+    m.def("moe_dense_prep(Tensor x, Tensor suh, int tile, bool split=False) -> Tensor[]");
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
@@ -45,6 +59,7 @@ TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
     m.impl("moe_prep_in", &arbi_kernels::moe_prep::moe_prep_in);
     m.impl("moe_prep_dn", &arbi_kernels::moe_prep::moe_prep_dn);
     m.impl("moe_combine", &arbi_kernels::moe_prep::moe_combine);
+    m.impl("moe_dense_prep", &arbi_kernels::moe_prep::moe_dense_prep);
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m) {
@@ -52,4 +67,5 @@ TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m) {
     m.impl("moe_prep_in", &arbi_kernels::moe_prep::moe_prep_in_meta);
     m.impl("moe_prep_dn", &arbi_kernels::moe_prep::moe_prep_dn_meta);
     m.impl("moe_combine", &arbi_kernels::moe_prep::moe_combine_meta);
+    m.impl("moe_dense_prep", &arbi_kernels::moe_prep::moe_dense_prep_meta);
 }
