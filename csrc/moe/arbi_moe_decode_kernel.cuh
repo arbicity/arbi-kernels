@@ -44,6 +44,15 @@ __device__ __forceinline__ void add_shared_half(const half* src, int cols,
     if (cols > 3) d += __half2float(src[3]);
 }
 
+__device__ __forceinline__ void add_bf16_4(const __nv_bfloat16* src, int cols,
+                                           float& a, float& b, float& c, float& d)
+{
+    if (cols > 0) a += __bfloat162float(src[0]);
+    if (cols > 1) b += __bfloat162float(src[1]);
+    if (cols > 2) c += __bfloat162float(src[2]);
+    if (cols > 3) d += __bfloat162float(src[3]);
+}
+
 // ---- the few PTX wrappers this kernel issues (sm_80+, D2) ------------------------------------
 template <typename T, int n>
 struct Vec
@@ -686,8 +695,24 @@ __device__ __forceinline__ void unit_skinny_gemm
             const int slice = 2 * i + (lane >= SW / 4);
             const int col = lane >= SW / 4 ? lane - SW / 4 : lane;
             if (wact && lane < SW / 2 && slice < ns)
-                ring_copy_stream(wring + (slice % (2 * D)) * SW + col * 4,
-                                 pbase + (size_t) slice * sstride + col * 4);
+            {
+                if constexpr (policy_n_major<P>())
+                {
+                    constexpr int LPT = P::kTileWords / 4;
+                    const int ktiles = (IS_B ? p.I : p.Hi) / 16;
+                    const size_t nstride = (size_t) ktiles * P::kTileWords;
+                    const int t_col = col >= LPT ? 1 : 0;
+                    const int w_col = col - t_col * LPT;
+                    const uint32_t* src = B32 + (size_t) (tile0 + t_col) * nstride +
+                                          (size_t) (c0 * SPC + slice) * P::kTileWords + w_col * 4;
+                    ring_copy_stream(wring + (slice % (2 * D)) * SW + col * 4, src);
+                }
+                else
+                {
+                    ring_copy_stream(wring + (slice % (2 * D)) * SW + col * 4,
+                                     pbase + (size_t) slice * sstride + col * 4);
+                }
+            }
         }
         else if (cpl && i < ns)
         {
@@ -990,8 +1015,24 @@ __device__ __forceinline__ void store_output(const MoeCoop2Params& p, int row, i
                                               float o0, float o1, float o2, float o3)
 {
     if (col >= p.H_out) return;
-    const size_t pos = (size_t)row * p.out_stride + col;
     const int cols = p.H_out - col;
+    if (p.out_bf16) {
+        __nv_bfloat16* dst = reinterpret_cast<__nv_bfloat16*>(p.out_bf16) +
+                             (size_t)row * p.out_bf16_stride + col;
+        if (cols >= 4) {
+            const __nv_bfloat162 p0 = __floats2bfloat162_rn(o0, o1);
+            const __nv_bfloat162 p1 = __floats2bfloat162_rn(o2, o3);
+            *reinterpret_cast<uint2*>(dst) =
+                make_uint2(*reinterpret_cast<const uint32_t*>(&p0),
+                           *reinterpret_cast<const uint32_t*>(&p1));
+        } else {
+            dst[0] = __float2bfloat16_rn(o0);
+            if (cols > 1) dst[1] = __float2bfloat16_rn(o1);
+            if (cols > 2) dst[2] = __float2bfloat16_rn(o2);
+        }
+        return;
+    }
+    const size_t pos = (size_t)row * p.out_stride + col;
     if (p.out_half) {
         half* dst = p.out_half + pos;
         dst[0] = __float2half_rn(o0);
@@ -1058,16 +1099,20 @@ __device__ __forceinline__ void combine_row(const MoeCoop2Params& p, int ks_b, i
             const float* src = sh_part + ((m << 1) | qi) * KC + lane * 4;
             o0 += src[0]; o1 += src[1]; o2 += src[2]; o3 += src[3];
         }
-        if (p.sh_out_half && col < p.H)
-            add_shared_half(p.sh_out_half + (size_t)row * p.H + col, p.H - col, o0, o1, o2, o3);
-        else if (p.sh_out)
-        {
+        if (p.sh_out_half && col < p.H) {
+            if (p.sh_out_bf16)
+                add_bf16_4(reinterpret_cast<const __nv_bfloat16*>(p.sh_out_half) + (size_t)row * p.H + col, p.H - col, o0, o1, o2, o3);
+            else
+                add_shared_half(p.sh_out_half + (size_t)row * p.H + col, p.H - col, o0, o1, o2, o3);
+        } else if (p.sh_out) {
             const float* sh = p.sh_out + (size_t) row * p.H + col;
             if (col + 0 < p.H) o0 += sh[0];
             if (col + 1 < p.H) o1 += sh[1];
             if (col + 2 < p.H) o2 += sh[2];
             if (col + 3 < p.H) o3 += sh[3];
         }
+        if (p.res_bf16 && col < p.H)
+            add_bf16_4(reinterpret_cast<const __nv_bfloat16*>(p.res_bf16) + (size_t)row * p.H + col, p.H - col, o0, o1, o2, o3);
         count_ovf(p, nonfinite4(o0, o1, o2, o3), lane);
         store_output(p, row, col, o0, o1, o2, o3);
     }
@@ -1143,10 +1188,12 @@ __device__ __forceinline__ void combine_rows
                 }
             }
         }
-        if (p.sh_out_half && col < p.H)
-            add_shared_half(p.sh_out_half + (size_t)row * p.H + col, p.H - col, o0, o1, o2, o3);
-        else if (p.sh_out)
-        {
+        if (p.sh_out_half && col < p.H) {
+            if (p.sh_out_bf16)
+                add_bf16_4(reinterpret_cast<const __nv_bfloat16*>(p.sh_out_half) + (size_t)row * p.H + col, p.H - col, o0, o1, o2, o3);
+            else
+                add_shared_half(p.sh_out_half + (size_t)row * p.H + col, p.H - col, o0, o1, o2, o3);
+        } else if (p.sh_out) {
             const float* sh = p.sh_out + (size_t) row * p.H + col;
             if (col + 3 < p.H)
             {
@@ -1160,6 +1207,8 @@ __device__ __forceinline__ void combine_rows
                 if (col + 2 < p.H) o2 += sh[2];
             }
         }
+        if (p.res_bf16 && col < p.H)
+            add_bf16_4(reinterpret_cast<const __nv_bfloat16*>(p.res_bf16) + (size_t)row * p.H + col, p.H - col, o0, o1, o2, o3);
         count_ovf(p, nonfinite4(o0, o1, o2, o3), lane);
         store_output(p, row, col, o0, o1, o2, o3);
     }
@@ -1178,8 +1227,12 @@ __device__ __forceinline__ void init_out(const MoeCoop2Params& p, int* out_ready
             if (col < p.H)
             {
                 const size_t pos = (size_t) row * p.H + col;
-                if (p.sh_out_half) v = __half2float(p.sh_out_half[pos]);
+                if (p.sh_out_half)
+                    v = p.sh_out_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(p.sh_out_half)[pos])
+                                      : __half2float(p.sh_out_half[pos]);
                 else if (p.sh_out) v = p.sh_out[pos];
+                if (p.res_bf16)
+                    v += __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(p.res_bf16)[pos]);
                 bad |= !(fabsf(v) <= 3.0e38f);
             }
             p.out[(size_t) row * p.out_stride + col] = v;
@@ -1256,12 +1309,21 @@ __device__ __forceinline__ void write_empty_row(const MoeCoop2Params& p, int row
         const size_t pos = (size_t)row * p.H + col;
         float shared = 0.0f;
         if (col < p.H) {
-            if (p.sh_out_half) shared = __half2float(p.sh_out_half[pos]);
+            if (p.sh_out_half)
+                shared = p.sh_out_bf16 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(p.sh_out_half)[pos])
+                                       : __half2float(p.sh_out_half[pos]);
             else if (p.sh_out) shared = p.sh_out[pos];
+            if (p.res_bf16)
+                shared += __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(p.res_bf16)[pos]);
         }
-        const size_t dst = (size_t)row * p.out_stride + col;
-        if (p.out_half) p.out_half[dst] = __float2half_rn(shared);
-        else p.out[dst] = shared;
+        if (p.out_bf16) {
+            reinterpret_cast<__nv_bfloat16*>(p.out_bf16)[(size_t)row * p.out_bf16_stride + col] =
+                __float2bfloat16_rn(shared);
+        } else {
+            const size_t dst = (size_t)row * p.out_stride + col;
+            if (p.out_half) p.out_half[dst] = __float2half_rn(shared);
+            else p.out[dst] = shared;
+        }
     }
 }
 // Down unit u of the step (u < run count * cg_b * ks_b). Fused kernel: the activation its k
@@ -1484,6 +1546,31 @@ __device__ __forceinline__ void fused_mixture(const MoeCoop2Params& p)
     __syncthreads();
     if (us.flag)
     {
+        if (p.out_bf16)
+        {
+            __nv_bfloat16* dst_base = reinterpret_cast<__nv_bfloat16*>(p.out_bf16);
+            for (int row = 0; row < p.bsz; ++row)
+            {
+                const float* src = p.out + (size_t) row * p.out_stride;
+                __nv_bfloat16* dst = dst_base + (size_t) row * p.out_bf16_stride;
+                for (int col = threadIdx.x * 4; col < p.H_out; col += THREADS * 4)
+                {
+                    if (col + 3 < p.H_out)
+                    {
+                        const float4 v = *reinterpret_cast<const float4*>(src + col);
+                        const __nv_bfloat162 p0 = __floats2bfloat162_rn(v.x, v.y);
+                        const __nv_bfloat162 p1 = __floats2bfloat162_rn(v.z, v.w);
+                        *reinterpret_cast<uint2*>(dst + col) =
+                            make_uint2(*reinterpret_cast<const uint32_t*>(&p0),
+                                       *reinterpret_cast<const uint32_t*>(&p1));
+                    }
+                    else
+                    {
+                        for (int c = col; c < p.H_out; ++c) dst[c] = __float2bfloat16_rn(src[c]);
+                    }
+                }
+            }
+        }
         for (int i = threadIdx.x; i < rt.n_runs; i += THREADS) run_ready[i] = 0;
         if (threadIdx.x == 0) { *ticket = 0; *exits = 0; *out_ready = 0; }
     }
@@ -1514,7 +1601,6 @@ void exl3_moe_coop2_f_q4_kernel(const MoeCoop2Params input)
     p.act = MOE_COOP2_ACT_SILU;
     p.pfd = p.pfd_b = p.dbg = 0;
     p.trace = nullptr;
-    p.sh_out_half = nullptr;
     p.out_half = nullptr;
     fused_mixture<P, true>(p);
 }

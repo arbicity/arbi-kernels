@@ -107,7 +107,7 @@ struct MoeCoop2Params
     float* out;                 // (bsz, H_out), row stride out_stride
     half* out_half;             // alternative destination after fp32 combine
     int out_stride;
-    const half* sh_out_half;    // (bsz, H) shared output when its producer wrote fp16
+    const half* sh_out_half;    // (bsz, H) shared output when its producer wrote fp16 (or bf16 if sh_out_bf16)
     const float* sh_out;        // (bsz, H) shared-expert output added to every row, nullable
     int* ovf;                   // fp16-range overflows / non-finite values, nullable, never reset
     int pfd;                    // L2 prefetch distance in k slices of a single-wave step's units
@@ -117,6 +117,10 @@ struct MoeCoop2Params
     int dbg;                    // EXL3_MOE_COOP2_DBG (profiling): 1 skip dequant+MMA, 2 skip operand staging,
                                 // 4 no unit L2 prefetch, 8 no evict-first hint, 16 no down combine, 32 no gate/up epilogue, 64 slow combine
     bool out_had;               // runtime output Hadamard for policies with kAlwaysOutHad=false (ARBI dual_had)
+    void* out_bf16;             // alternative bf16 destination (__nv_bfloat16*)
+    int out_bf16_stride;        // row stride of out_bf16
+    bool sh_out_bf16;           // true when sh_out_half points to __nv_bfloat16 instead of half
+    const void* res_bf16;       // optional bf16 residual (bsz, H) added alongside sh_out
 };
 
 // Scratch lengths for a geometry (slots_cap = rows_max * top_k <= MOE_COOP2_MAX_SLOTS): the
