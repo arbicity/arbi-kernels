@@ -14,7 +14,7 @@ from arbi_kernels.format import (
     resolve_codebook_id,
 )
 from arbi_kernels.hooks import DispatchHooks
-from arbi_kernels.linear import linear_forward
+from arbi_kernels.linear import linear_forward, prep_h128_int8
 from arbi_kernels.moe import moe_forward
 
 __all__ = [
@@ -24,6 +24,7 @@ __all__ = [
     "has_cuda_extension",
     "linear_forward",
     "moe_forward",
+    "prep_h128_int8",
 ]
 
 

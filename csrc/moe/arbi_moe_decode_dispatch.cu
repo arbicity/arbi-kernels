@@ -79,6 +79,17 @@ void* kernel_f(int R, int cb) {
     }
 }
 
+void* kernel_fq4(int R, int cb) {
+    switch (R) {
+        case 6: return arbi_moe_decode_kernel_fq4_r6(cb);
+        case 7: return arbi_moe_decode_kernel_fq4_r7(cb);
+        case 8: return arbi_moe_decode_kernel_fq4_r8(cb);
+        case 9: return arbi_moe_decode_kernel_fq4_r9(cb);
+        case 10: return arbi_moe_decode_kernel_fq4_r10(cb);
+        default: return nullptr;
+    }
+}
+
 void* exl3_kernel_a(int r2, int cb) {
     switch (r2) {
         case 2: return exl3_moe_decode_kernel_a_k1(cb);
@@ -208,7 +219,7 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
                      const c10::optional<at::Tensor>& sh_out,
                      const c10::optional<at::Tensor>& ovf, bool act_auto, int64_t ks_a,
                      int64_t ks_b, double act_p0, double act_p1, int64_t fill_pct_req,
-                     int64_t two_launch_req) {
+                     int64_t two_launch_req, const c10::optional<at::Tensor>& residual) {
     using namespace arbi_moe_decode_ns;
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
@@ -238,8 +249,9 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
     for (const at::Tensor* t : {&part_a, &act32, &peak, &part_b}) {
         TORCH_CHECK(t->scalar_type() == at::kFloat, "arbi_moe_decode: scratch must be fp32");
     }
-    TORCH_CHECK(out.scalar_type() == at::kFloat || out.scalar_type() == at::kHalf,
-                "arbi_moe_decode: output must be fp32 or fp16");
+    TORCH_CHECK(out.scalar_type() == at::kFloat || out.scalar_type() == at::kHalf ||
+                    out.scalar_type() == at::kBFloat16,
+                "arbi_moe_decode: output must be fp32, fp16, or bf16");
     AK_CHECK_DTYPE(ctr, kInt);
     TORCH_CHECK(part_a.is_contiguous() && act32.is_contiguous() && peak.is_contiguous() &&
                     part_b.is_contiguous() && ctr.is_contiguous(),
@@ -320,21 +332,40 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
     p.ctr_b_len = slots_cap * p.cg_b;
     if (out.scalar_type() == at::kHalf) {
         p.out_half = reinterpret_cast<half*>(out.data_ptr());
+        p.out_stride = static_cast<int>(out.stride(0));
+    } else if (out.scalar_type() == at::kBFloat16) {
+        p.out_bf16 = out.data_ptr();
+        p.out_bf16_stride = static_cast<int>(out.stride(0));
+        // Fused mode accumulates fp32 atomically into part_b (unused in fused mode), then
+        // converts to out_bf16 in the last-exiting CTA.
+        p.out = part_b.data_ptr<float>();
+        p.out_stride = p.H_out;
     } else {
         p.out = out.data_ptr<float>();
+        p.out_stride = static_cast<int>(out.stride(0));
     }
-    p.out_stride = static_cast<int>(out.stride(0));
 
     if (sh_out.has_value()) {
-        TORCH_CHECK((sh_out->scalar_type() == at::kFloat || sh_out->scalar_type() == at::kHalf) &&
+        TORCH_CHECK((sh_out->scalar_type() == at::kFloat || sh_out->scalar_type() == at::kHalf ||
+                     sh_out->scalar_type() == at::kBFloat16) &&
                         sh_out->is_contiguous() && sh_out->size(-1) == p.H &&
                         sh_out->numel() >= static_cast<int64_t>(p.bsz) * p.H,
-                    "arbi_moe_decode: shared expert output must be contiguous fp32/fp16 (bsz, H)");
-        if (sh_out->scalar_type() == at::kHalf) {
+                    "arbi_moe_decode: shared expert output must be contiguous fp32/fp16/bf16 (bsz, H)");
+        if (sh_out->scalar_type() == at::kBFloat16) {
+            p.sh_out_half = reinterpret_cast<const half*>(sh_out->data_ptr());
+            p.sh_out_bf16 = true;
+        } else if (sh_out->scalar_type() == at::kHalf) {
             p.sh_out_half = reinterpret_cast<const half*>(sh_out->data_ptr());
         } else {
             p.sh_out = sh_out->data_ptr<float>();
         }
+    }
+    if (residual.has_value()) {
+        TORCH_CHECK(residual->scalar_type() == at::kBFloat16 && residual->is_contiguous() &&
+                        residual->size(-1) == p.H &&
+                        residual->numel() >= static_cast<int64_t>(p.bsz) * p.H,
+                    "arbi_moe_decode: residual must be contiguous bf16 (bsz, H)");
+        p.res_bf16 = residual->data_ptr();
     }
     if (ovf.has_value()) {
         TORCH_CHECK(ovf->scalar_type() == at::kInt && ovf->numel() >= 1 &&
@@ -348,10 +379,17 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
                        env_int("ARBI_MOE_DECODE_FUSED", two_launch_req ? 0 : 1) != 0 &&
                        full_ctr && p.cg_a <= 32 && p.out_half == nullptr;
     if (fused) {
-        void* kf = kernel_f(r_gu, cb);
+        const bool is_q4 =
+            p.gated && p.act_auto && p.x_bf16 && p.rw_bf16 && p.min_expert == -1 &&
+            p.max_expert == -1 && p.H == 2048 && p.H_out == 2048 && p.x_stride == 2048 &&
+            p.out_stride == 2048 && p.Hi == 2048 && p.Ho == 2048 && p.I == 512 &&
+            p.n_local == 256 && p.topk == 8 && p.act == MOE_COOP2_ACT_SILU;
+        void* kf = (is_q4 && kernel_fq4(r_gu, cb) != nullptr) ? kernel_fq4(r_gu, cb) : kernel_f(r_gu, cb);
         p.fctr = p.ctr_b + p.ctr_b_len;
-        const int fill_pct =
-            env_int("ARBI_MOE_DECODE_FILL", fill_pct_req > 0 ? static_cast<int>(fill_pct_req) : 80);
+        const int default_fill = p.slots >= 32 ? 100 : 80;
+        const int fill_pct = env_int(
+            "ARBI_MOE_DECODE_FILL",
+            fill_pct_req > 0 ? static_cast<int>(fill_pct_req) : default_fill);
         const int fill = std::max(1, cached_num_sms(device) * occupancy(kf, device) * fill_pct / 100);
         const int ca = p.Hi / KC;
         const int cbk = p.I / KC;
@@ -359,11 +397,11 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
             p.slots * nproj * p.cg_a * std::max(1, std::min(ca, p.cap_a / p.slots)) +
             p.slots * p.cg_b * std::max(1, std::min(cbk, p.cap_b / p.slots));
         const int grid = std::min(fill, max_units);
-        launch_coop(false, kf, grid, stream, p);
+        launch_coop(true, kf, grid, stream, p);
         return;
     }
-    launch_coop(false, ka, pl.grid_a, stream, p);
-    launch_coop(false, kb, pl.grid_b, stream, p);
+    launch_coop(true, ka, pl.grid_a, stream, p);
+    launch_coop(true, kb, pl.grid_b, stream, p);
 }
 
 void exl3_moe_decode(
@@ -518,7 +556,8 @@ void arbi_moe_decode_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, int64_t, int64_t, int64_t, int64_t, bool, int64_t, bool, at::Tensor,
     at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, const c10::optional<at::Tensor>&,
-    const c10::optional<at::Tensor>&, bool, int64_t, int64_t, double, double, int64_t, int64_t) {}
+    const c10::optional<at::Tensor>&, bool, int64_t, int64_t, double, double, int64_t, int64_t,
+    const c10::optional<at::Tensor>&) {}
 
 void exl3_moe_decode_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t,
@@ -539,7 +578,8 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
         "bool dual_had, int act, bool gated, Tensor(a!) part_a, Tensor(b!) act32, "
         "Tensor(c!) peak, Tensor(d!) part_b, Tensor(e!) ctr, Tensor(f!) out, "
         "Tensor? sh_out=None, Tensor? ovf=None, bool act_auto=True, int ks_a=0, int ks_b=0, "
-        "float act_p0=0.0, float act_p1=0.0, int fill_pct=0, int two_launch=0) -> ()");
+        "float act_p0=0.0, float act_p1=0.0, int fill_pct=0, int two_launch=0, "
+        "Tensor? residual=None) -> ()");
     m.def(
         "exl3_moe_decode(Tensor x, Tensor sel, Tensor rw, int min_expert, int max_expert, int Hi, "
         "Tensor g_trellis, Tensor g_suh, Tensor g_svh, Tensor u_trellis, Tensor u_suh, "

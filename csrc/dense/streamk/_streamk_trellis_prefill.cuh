@@ -569,6 +569,11 @@ __host__ __device__ constexpr SkASchedule sk_a_schedule()
 template <int R_BITS, int CODEBOOK>
 __host__ __device__ constexpr SkASchedule sk_a_schedule()
 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    // On Blackwell (sm_120), R=8 kSkASpread spills 64B stores / 96B loads; kSkAMid achieves
+    // 0 spills (254 regs) with SA=2 (matching host sk_smem_bytes).
+    if constexpr (R_BITS == 8) return kSkAMid;
+#endif
     if constexpr (kCbRing<CODEBOOK> && R_BITS == 10) return kSkABarrier;
     return sk_a_schedule<R_BITS>();
 }
