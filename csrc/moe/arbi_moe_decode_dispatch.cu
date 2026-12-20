@@ -79,6 +79,57 @@ void* kernel_f(int R, int cb) {
     }
 }
 
+void* exl3_kernel_a(int r2, int cb) {
+    switch (r2) {
+        case 2: return exl3_moe_decode_kernel_a_k1(cb);
+        case 4: return exl3_moe_decode_kernel_a_k2(cb);
+        case 6: return exl3_moe_decode_kernel_a_k3(cb);
+        case 8: return exl3_moe_decode_kernel_a_k4(cb);
+        case 10: return exl3_moe_decode_kernel_a_k5(cb);
+        case 12: return exl3_moe_decode_kernel_a_k6(cb);
+        case 14: return exl3_moe_decode_kernel_a_k7(cb);
+        case 16: return exl3_moe_decode_kernel_a_k8(cb);
+        case 3: return exl3_moe_decode_kernel_a_h1(cb);
+        case 5: return exl3_moe_decode_kernel_a_h2(cb);
+        case 7: return exl3_moe_decode_kernel_a_h3(cb);
+        default: return nullptr;
+    }
+}
+
+void* exl3_kernel_b(int r2, int cb) {
+    switch (r2) {
+        case 2: return exl3_moe_decode_kernel_b_k1(cb);
+        case 4: return exl3_moe_decode_kernel_b_k2(cb);
+        case 6: return exl3_moe_decode_kernel_b_k3(cb);
+        case 8: return exl3_moe_decode_kernel_b_k4(cb);
+        case 10: return exl3_moe_decode_kernel_b_k5(cb);
+        case 12: return exl3_moe_decode_kernel_b_k6(cb);
+        case 14: return exl3_moe_decode_kernel_b_k7(cb);
+        case 16: return exl3_moe_decode_kernel_b_k8(cb);
+        case 3: return exl3_moe_decode_kernel_b_h1(cb);
+        case 5: return exl3_moe_decode_kernel_b_h2(cb);
+        case 7: return exl3_moe_decode_kernel_b_h3(cb);
+        default: return nullptr;
+    }
+}
+
+void* exl3_kernel_f(int r2, int cb) {
+    switch (r2) {
+        case 2: return exl3_moe_decode_kernel_f_k1(cb);
+        case 4: return exl3_moe_decode_kernel_f_k2(cb);
+        case 6: return exl3_moe_decode_kernel_f_k3(cb);
+        case 8: return exl3_moe_decode_kernel_f_k4(cb);
+        case 10: return exl3_moe_decode_kernel_f_k5(cb);
+        case 12: return exl3_moe_decode_kernel_f_k6(cb);
+        case 14: return exl3_moe_decode_kernel_f_k7(cb);
+        case 16: return exl3_moe_decode_kernel_f_k8(cb);
+        case 3: return exl3_moe_decode_kernel_f_h1(cb);
+        case 5: return exl3_moe_decode_kernel_f_h2(cb);
+        case 7: return exl3_moe_decode_kernel_f_h3(cb);
+        default: return nullptr;
+    }
+}
+
 int occupancy(void* kernel, int device) {
     static std::mutex mtx;
     static std::map<std::pair<void*, int>, int> cache;
@@ -315,12 +366,167 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
     launch_coop(false, kb, pl.grid_b, stream, p);
 }
 
+void exl3_moe_decode(
+    const at::Tensor& x, const at::Tensor& sel, const at::Tensor& rw, int64_t min_expert,
+    int64_t max_expert, int64_t Hi,
+    const at::Tensor& g_trellis, const at::Tensor& g_suh, const at::Tensor& g_svh,
+    const at::Tensor& u_trellis, const at::Tensor& u_suh, const at::Tensor& u_svh,
+    const at::Tensor& d_trellis, const at::Tensor& d_suh, const at::Tensor& d_svh,
+    int64_t R2g, int64_t R2u, int64_t R2d, int64_t codebook_id, int64_t act, bool gated,
+    at::Tensor part_a, at::Tensor act32, at::Tensor peak, at::Tensor part_b, at::Tensor ctr,
+    at::Tensor out, const c10::optional<at::Tensor>& sh_out,
+    const c10::optional<at::Tensor>& ovf, bool act_auto, int64_t ks_a, int64_t ks_b,
+    double act_p0, double act_p1, int64_t fill_pct_req, int64_t two_launch_req) {
+    using namespace arbi_moe_decode_ns;
+    const at::cuda::OptionalCUDAGuard device_guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    const int device = x.get_device();
+
+    const int r2_gu = static_cast<int>(gated ? R2g : R2u);
+    const int r2_dn = static_cast<int>(R2d);
+    const int cb = static_cast<int>(codebook_id);
+    TORCH_CHECK(!gated || R2g == R2u, "exl3_moe_decode: gate and up must share rate code");
+    void* ka = exl3_kernel_a(r2_gu, cb);
+    void* kb = exl3_kernel_b(r2_dn, cb);
+    TORCH_CHECK(ka != nullptr && kb != nullptr,
+                "exl3_moe_decode: unsupported rate_2k=(", r2_gu, ",", r2_dn, ") codebook=", cb);
+
+    TORCH_CHECK(x.dim() == 2 && (x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16),
+                "exl3_moe_decode: x must be 2D fp16/bf16");
+    TORCH_CHECK(x.stride(1) == 1 && (x.stride(0) % 4) == 0,
+                "exl3_moe_decode: x rows must be contiguous with stride % 4 == 0");
+    AK_CHECK_DTYPE(sel, kLong);
+    TORCH_CHECK(rw.scalar_type() == at::kHalf || rw.scalar_type() == at::kBFloat16,
+                "exl3_moe_decode: rw must be fp16 or bf16");
+    TORCH_CHECK(sel.is_contiguous() && rw.is_contiguous() && sel.dim() == 2 && rw.dim() == 2,
+                "exl3_moe_decode: sel and rw must be contiguous 2D");
+    AK_CHECK_DTYPE(part_a, kFloat);
+    AK_CHECK_DTYPE(act32, kFloat);
+    AK_CHECK_DTYPE(peak, kFloat);
+    AK_CHECK_DTYPE(part_b, kFloat);
+    AK_CHECK_DTYPE(ctr, kInt);
+    TORCH_CHECK(out.scalar_type() == at::kFloat || out.scalar_type() == at::kHalf,
+                "exl3_moe_decode: out must be fp32 or fp16");
+
+    MoeCoop2Params p{};
+    p.x = reinterpret_cast<const half*>(x.data_ptr());
+    p.x_bf16 = x.scalar_type() == at::kBFloat16;
+    p.x_stride = static_cast<int>(x.stride(0));
+    p.sel = sel.data_ptr<int64_t>();
+    p.rw = reinterpret_cast<const half*>(rw.data_ptr());
+    p.rw_bf16 = rw.scalar_type() == at::kBFloat16;
+    p.bsz = static_cast<int>(x.size(0));
+    p.topk = static_cast<int>(sel.size(1));
+    p.slots = p.bsz * p.topk;
+    p.H = static_cast<int>(x.size(1));
+    p.Hi = static_cast<int>(Hi);
+    p.I = static_cast<int>(act32.size(-1));
+    p.Ho = static_cast<int>(part_b.size(-1));
+    p.H_out = static_cast<int>(out.size(-1));
+    p.out_had = true;
+    p.min_expert = static_cast<int>(min_expert);
+    p.max_expert = static_cast<int>(max_expert);
+    p.n_local = static_cast<int>(u_trellis.size(0));
+    p.act = static_cast<int>(act);
+    p.gated = gated;
+    p.act_auto = act_auto;
+    p.act_p0 = static_cast<float>(act_p0);
+    p.act_p1 = static_cast<float>(act_p1);
+    p.maxc_b = maxc_b();
+    p.g_words = reinterpret_cast<const int64_t*>(g_trellis.data_ptr());
+    p.g_suh = reinterpret_cast<const int64_t*>(g_suh.data_ptr());
+    p.g_svh = reinterpret_cast<const int64_t*>(g_svh.data_ptr());
+    p.u_words = reinterpret_cast<const int64_t*>(u_trellis.data_ptr());
+    p.u_suh = reinterpret_cast<const int64_t*>(u_suh.data_ptr());
+    p.u_svh = reinterpret_cast<const int64_t*>(u_svh.data_ptr());
+    p.d_words = reinterpret_cast<const int64_t*>(d_trellis.data_ptr());
+    p.d_suh = reinterpret_cast<const int64_t*>(d_suh.data_ptr());
+    p.d_svh = reinterpret_cast<const int64_t*>(d_svh.data_ptr());
+
+    TORCH_CHECK(p.slots >= 1 && p.slots <= MOE_COOP2_MAX_SLOTS,
+                "exl3_moe_decode: slots must be in 1..", MOE_COOP2_MAX_SLOTS);
+    TORCH_CHECK(p.n_local >= 1 && p.n_local <= MOE_COOP2_MAX_EXPERTS,
+                "exl3_moe_decode: experts must be in 1..", MOE_COOP2_MAX_EXPERTS);
+    TORCH_CHECK(p.Hi % KC == 0 && p.I % KC == 0 && p.Ho % KC == 0 && p.H <= p.Hi && p.H_out <= p.Ho,
+                "exl3_moe_decode: Hi, I, Ho must be multiples of 128");
+
+    const int nproj = gated ? 2 : 1;
+    const int slots_cap = static_cast<int>(act32.size(0));
+    p.cap_a = static_cast<int>(
+        std::min<int64_t>(part_a.numel() / (static_cast<int64_t>(nproj) * p.I), 1 << 20));
+    p.cap_b = static_cast<int>(std::min<int64_t>(part_b.numel() / p.Ho, 1 << 20));
+    TORCH_CHECK(p.cap_a >= p.slots && p.cap_b >= p.slots,
+                "exl3_moe_decode: partial-sum scratch smaller than step slots");
+
+    const Plan pl = build_plan(p.bsz, p.topk, p.Hi, p.I, p.Ho, gated, p.cap_a, p.cap_b, device,
+                               ka, kb, static_cast<int>(ks_a), static_cast<int>(ks_b));
+    p.ks_a = pl.ks_a;
+    p.ks_b = pl.ks_b;
+    p.cg_a = AK_CEIL_DIV(p.I, GCOLS);
+    p.cg_b = AK_CEIL_DIV(p.Ho, GCOLS);
+    p.part_a = part_a.data_ptr<float>();
+    p.act32 = act32.data_ptr<float>();
+    p.peak = peak.data_ptr<float>();
+    p.part_b = part_b.data_ptr<float>();
+    p.ctr_a = ctr.data_ptr<int>();
+    p.ctr_a_len = slots_cap * p.cg_a;
+    p.ctr_b = p.ctr_a + p.ctr_a_len;
+    p.ctr_b_len = slots_cap * p.cg_b;
+    if (out.scalar_type() == at::kHalf) {
+        p.out_half = reinterpret_cast<half*>(out.data_ptr());
+    } else {
+        p.out = out.data_ptr<float>();
+    }
+    p.out_stride = static_cast<int>(out.stride(0));
+
+    if (sh_out.has_value()) {
+        if (sh_out->scalar_type() == at::kHalf) {
+            p.sh_out_half = reinterpret_cast<const half*>(sh_out->data_ptr());
+        } else {
+            p.sh_out = sh_out->data_ptr<float>();
+        }
+    }
+    if (ovf.has_value()) {
+        p.ovf = ovf->data_ptr<int>();
+    }
+
+    const bool full_ctr = ctr.numel() >= exl3_moe_coop2_ctr_len(slots_cap, p.I, p.Ho);
+    const bool fused = r2_gu == r2_dn &&
+                       env_int("ARBI_MOE_DECODE_FUSED", two_launch_req ? 0 : 1) != 0 &&
+                       full_ctr && p.cg_a <= 32 && p.out_half == nullptr;
+    if (fused) {
+        void* kf = exl3_kernel_f(r2_gu, cb);
+        p.fctr = p.ctr_b + p.ctr_b_len;
+        const int fill_pct =
+            env_int("ARBI_MOE_DECODE_FILL", fill_pct_req > 0 ? static_cast<int>(fill_pct_req) : 80);
+        const int fill = std::max(1, cached_num_sms(device) * occupancy(kf, device) * fill_pct / 100);
+        const int ca = p.Hi / KC;
+        const int cbk = p.I / KC;
+        const int max_units =
+            p.slots * nproj * p.cg_a * std::max(1, std::min(ca, p.cap_a / p.slots)) +
+            p.slots * p.cg_b * std::max(1, std::min(cbk, p.cap_b / p.slots));
+        const int grid = std::min(fill, max_units);
+        launch_coop(false, kf, grid, stream, p);
+        return;
+    }
+    launch_coop(false, ka, pl.grid_a, stream, p);
+    launch_coop(false, kb, pl.grid_b, stream, p);
+}
+
 void arbi_moe_decode_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t,
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, int64_t, int64_t, int64_t, int64_t, bool, int64_t, bool, at::Tensor,
     at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, const c10::optional<at::Tensor>&,
     const c10::optional<at::Tensor>&, bool, int64_t, int64_t, double, double, int64_t, int64_t) {}
+
+void exl3_moe_decode_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t,
+    int64_t, int64_t, int64_t, bool, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+    at::Tensor, const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&, bool, int64_t,
+    int64_t, double, double, int64_t, int64_t) {}
 
 }  // namespace
 }  // namespace arbi_kernels::moe
@@ -334,12 +540,22 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
         "Tensor(c!) peak, Tensor(d!) part_b, Tensor(e!) ctr, Tensor(f!) out, "
         "Tensor? sh_out=None, Tensor? ovf=None, bool act_auto=True, int ks_a=0, int ks_b=0, "
         "float act_p0=0.0, float act_p1=0.0, int fill_pct=0, int two_launch=0) -> ()");
+    m.def(
+        "exl3_moe_decode(Tensor x, Tensor sel, Tensor rw, int min_expert, int max_expert, int Hi, "
+        "Tensor g_trellis, Tensor g_suh, Tensor g_svh, Tensor u_trellis, Tensor u_suh, "
+        "Tensor u_svh, Tensor d_trellis, Tensor d_suh, Tensor d_svh, int R2g, int R2u, int R2d, "
+        "int codebook_id, int act, bool gated, Tensor(a!) part_a, Tensor(b!) act32, "
+        "Tensor(c!) peak, Tensor(d!) part_b, Tensor(e!) ctr, Tensor(f!) out, "
+        "Tensor? sh_out=None, Tensor? ovf=None, bool act_auto=True, int ks_a=0, int ks_b=0, "
+        "float act_p0=0.0, float act_p1=0.0, int fill_pct=0, int two_launch=0) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
     m.impl("arbi_moe_decode", &arbi_kernels::moe::arbi_moe_decode);
+    m.impl("exl3_moe_decode", &arbi_kernels::moe::exl3_moe_decode);
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m) {
     m.impl("arbi_moe_decode", &arbi_kernels::moe::arbi_moe_decode_meta);
+    m.impl("exl3_moe_decode", &arbi_kernels::moe::exl3_moe_decode_meta);
 }

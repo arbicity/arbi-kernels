@@ -25,13 +25,24 @@ _EXTENSION_SOURCES: tuple[str, ...] = (
     "csrc/dense/wf_fp16_dense_decode_bind.cu",
     # Engine 2: Generalized dense prefill + exact dequant
     "csrc/dense/arbi_dense_prefill.cu",
-    # Engine 3: Generalized routed-MoE decode (sharded per rate R=6..10 + dispatch hub)
+    # Engine 3: Generalized routed-MoE decode (ARBI R=6..10 + EXL3 K=1..8/H=1..3 + dispatch hub)
     "csrc/moe/arbi_moe_decode_dispatch.cu",
     "csrc/moe/arbi_moe_decode_r6.cu",
     "csrc/moe/arbi_moe_decode_r7.cu",
     "csrc/moe/arbi_moe_decode_r8.cu",
     "csrc/moe/arbi_moe_decode_r9.cu",
     "csrc/moe/arbi_moe_decode_r10.cu",
+    "csrc/moe/exl3_moe_decode_k1.cu",
+    "csrc/moe/exl3_moe_decode_k2.cu",
+    "csrc/moe/exl3_moe_decode_k3.cu",
+    "csrc/moe/exl3_moe_decode_k4.cu",
+    "csrc/moe/exl3_moe_decode_k5.cu",
+    "csrc/moe/exl3_moe_decode_k6.cu",
+    "csrc/moe/exl3_moe_decode_k7.cu",
+    "csrc/moe/exl3_moe_decode_k8.cu",
+    "csrc/moe/exl3_moe_decode_h1.cu",
+    "csrc/moe/exl3_moe_decode_h2.cu",
+    "csrc/moe/exl3_moe_decode_h3.cu",
     # Engine 4: Generalized grouped-MoE INT8 prefill (prep + ARBI R=6..10 + EXL3 K=1..8/H=3,5,7 + hub)
     "csrc/moe/arbi_moe_prep.cu",
     "csrc/moe/arbi_moe_prefill_dispatch.cu",
@@ -51,6 +62,13 @@ _EXTENSION_SOURCES: tuple[str, ...] = (
     "csrc/moe/exl3_moe_prefill_h3.cu",
     "csrc/moe/exl3_moe_prefill_h5.cu",
     "csrc/moe/exl3_moe_prefill_h7.cu",
+    # Engine 5: Blackwell NVFP4 / MXFP4 / MXFP8 MoE (TMA prefill + W4A16/W8A16 decode)
+    "csrc/moe/nvfp4/nvfp4_moe_tma.cu",
+    "csrc/moe/nvfp4/nvfp4_moe_prefill_bind.cu",
+    "csrc/moe/nvfp4/nvfp4_w4a16_moe_bind.cu",
+    "csrc/moe/nvfp4/mxfp8_w8a16_moe_bind.cu",
+    # Engine 6: GGUF grouped-MoE transposed Stream-K decode
+    "csrc/moe/gguf/gguf_moe_bind.cu",
 )
 
 
