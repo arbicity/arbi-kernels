@@ -77,8 +77,10 @@ def _cuda_sources() -> list[str]:
     return [src for src in _EXTENSION_SOURCES if (ROOT / src).is_file()]
 
 
-def _extra_cuda_include_dirs() -> list[str]:
-    """Discover pip-installed NVIDIA header directories (e.g. slim vLLM/PyTorch images)."""
+def _extra_cuda_include_dirs(cuda_home: str | None = None) -> list[str]:
+    """Discover pip-installed NVIDIA header directories only when system CUDA headers are absent."""
+    if cuda_home and (pathlib.Path(cuda_home) / "include" / "cuda_runtime.h").is_file():
+        return []
     dirs: list[str] = []
     try:
         import sysconfig
@@ -103,7 +105,7 @@ def _build_extensions():
     if not sources or os.environ.get("ARBI_KERNELS_CPU_ONLY", "").strip() in ("1", "true", "yes"):
         return [], {}
 
-    from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+    from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
 
     arch_list = os.environ.get("ARBI_CUDA_ARCH_LIST") or os.environ.get(
         "TORCH_CUDA_ARCH_LIST", DEFAULT_ARCH_LIST
@@ -113,7 +115,7 @@ def _build_extensions():
     ext = CUDAExtension(
         name="arbi_kernels._C",
         sources=sources,
-        include_dirs=[str(CSRC), *_extra_cuda_include_dirs()],
+        include_dirs=[str(CSRC), *_extra_cuda_include_dirs(CUDA_HOME)],
         py_limited_api=True,
         extra_compile_args={
             "cxx": ["-O3", "-std=c++20"],
