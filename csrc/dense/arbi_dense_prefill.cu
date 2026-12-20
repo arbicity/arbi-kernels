@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include <mutex>
+#include <tuple>
 #include <unordered_map>
 
 #include "dense/streamk/_streamk_arbi_trellis_common.cuh"
@@ -516,6 +517,63 @@ void streamk_arbi_prep_group_int8(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Convenience online H_128 + dynamic INT8 activation prep (bit-exact with arbi-serve's prep_group_int8).
+// Returns (a_i8 [M, K] int8, a_scale [K / group_size, s_stride] float32) ready for dense_trellis_zerodrain.
+std::tuple<at::Tensor, at::Tensor> streamk_arbi_prep_h128_int8(at::Tensor x, int64_t group_size)
+{
+    c10::cuda::CUDAGuard guard(x.device());
+    TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
+                "prep_h128_int8 expects a contiguous 2D CUDA bfloat16 tensor [M, K]");
+    TORCH_CHECK(group_size == 32 || group_size == 64 || group_size == 128,
+                "prep_h128_int8 group_size must be 32, 64, or 128, got ", group_size);
+    const int64_t M = x.size(0);
+    const int64_t K = x.size(1);
+    TORCH_CHECK((K & 127) == 0, "prep_h128_int8 requires K divisible by 128, got ", K);
+    int64_t s_stride;
+    if (group_size == 128 && M <= 16) {
+        s_stride = 16;
+    } else if (group_size == 128 && M <= 32) {
+        s_stride = 32;
+    } else {
+        s_stride = (M + 3) & ~int64_t(3);
+    }
+    at::Tensor a_out = at::empty({M, K}, x.options().dtype(at::kChar));
+    at::Tensor s_out = at::empty({K / group_size, s_stride}, x.options().dtype(at::kFloat));
+    if (M > 0) {
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+        const int blocks = static_cast<int>((M * (K >> 7) + 7) / 8);
+        auto* a = a_out.data_ptr<int8_t>();
+        float* sp = s_out.data_ptr<float>();
+        trellis_pb::SrcPlain src{reinterpret_cast<const __nv_bfloat16*>(x.data_ptr())};
+        namespace tp = trellis_prefill;
+        if (group_size == 32) {
+            tp::prep_group_int8_kernel<32><<<blocks, 256, 0, stream>>>(
+                src, a, sp, static_cast<int>(s_stride), static_cast<int>(M), static_cast<int>(K));
+        } else if (group_size == 64) {
+            tp::prep_group_int8_kernel<64><<<blocks, 256, 0, stream>>>(
+                src, a, sp, static_cast<int>(s_stride), static_cast<int>(M), static_cast<int>(K));
+        } else {
+            tp::prep_group_int8_kernel<128><<<blocks, 256, 0, stream>>>(
+                src, a, sp, static_cast<int>(s_stride), static_cast<int>(M), static_cast<int>(K));
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {a_out, s_out};
+}
+
+std::tuple<at::Tensor, at::Tensor> streamk_arbi_prep_h128_int8_meta(at::Tensor x, int64_t group_size)
+{
+    const int64_t M = x.size(0);
+    const int64_t K = x.size(1);
+    const int64_t s_stride = (group_size == 128 && M <= 16) ? 16
+                           : (group_size == 128 && M <= 32) ? 32
+                           : ((M + 3) & ~int64_t(3));
+    return {
+        at::empty({M, K}, x.options().dtype(at::kChar)),
+        at::empty({K / group_size, s_stride}, x.options().dtype(at::kFloat)),
+    };
+}
+
 // Every tile streams, one CTA an SM: each CTA's range needs one 256x128 partial slot and one flag.
 void streamk_arbi_dense_trellis_exact_gemm(
     at::Tensor A, at::Tensor w_main, at::Tensor w_scale, at::Tensor partials_f32, at::Tensor tile_done,
@@ -578,6 +636,7 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
         "int r_bits, int stages, bool dual_had, int codebook_id=3) -> ()");
     m.def("prep_exact_bf16(int kind, Tensor x, Tensor y, Tensor weight, float eps, Tensor(a!) out) -> ()");
     m.def("prep_group_int8(int kind, Tensor x, Tensor y, Tensor weight, float eps, Tensor(a!) a_out, Tensor(b!) s_out) -> ()");
+    m.def("prep_h128_int8(Tensor x, int group_size=128) -> (Tensor, Tensor)");
     m.def(
         "dense_trellis_exact_gemm(Tensor A, Tensor w_main, Tensor w_scale, "
         "Tensor(a!) partials_f32, Tensor(b!) tile_done, Tensor(c!) C, "
@@ -595,6 +654,7 @@ TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
     m.impl("dense_trellis_zerodrain", &arbi::streamk::streamk_arbi_dense_trellis_zerodrain);
     m.impl("prep_exact_bf16", &arbi::streamk::streamk_arbi_prep_exact_bf16);
     m.impl("prep_group_int8", &arbi::streamk::streamk_arbi_prep_group_int8);
+    m.impl("prep_h128_int8", &arbi::streamk::streamk_arbi_prep_h128_int8);
     m.impl("dense_trellis_exact_gemm", &arbi::streamk::streamk_arbi_dense_trellis_exact_gemm);
     m.impl("dense_trellis_gemv_m1", &arbi::streamk::streamk_arbi_dense_trellis_gemv_m1);
     m.impl("moe_trellis_gemv", &arbi::streamk::streamk_arbi_moe_trellis_gemv);
@@ -605,6 +665,7 @@ TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m) {
     m.impl("dense_trellis_zerodrain", &arbi::streamk::streamk_arbi_dense_trellis_zerodrain_meta);
     m.impl("prep_exact_bf16", &arbi::streamk::streamk_arbi_prep_exact_bf16_meta);
     m.impl("prep_group_int8", &arbi::streamk::streamk_arbi_prep_group_int8_meta);
+    m.impl("prep_h128_int8", &arbi::streamk::streamk_arbi_prep_h128_int8_meta);
     m.impl("dense_trellis_exact_gemm", &arbi::streamk::streamk_arbi_dense_trellis_exact_gemm_meta);
     m.impl("dense_trellis_gemv_m1", &arbi::streamk::streamk_arbi_dense_trellis_gemv_m1_meta);
     m.impl("moe_trellis_gemv", &arbi::streamk::streamk_arbi_moe_trellis_gemv_meta);
