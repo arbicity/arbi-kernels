@@ -135,6 +135,15 @@ __device__ __forceinline__ void ag_i8_wf_stage(const typename P::Planes& pl, con
     }
 }
 
+template <class P>
+__host__ __device__ constexpr bool wf_is_nmajor()
+{
+    if constexpr (requires { P::kNMajor; })
+        return P::kNMajor;
+    else
+        return true;
+}
+
 //: One CTA: band `blockIdx.x / groups`, row group `blockIdx.x % groups`, k slice `blockIdx.y`.
 //: With more than one slice, each writes its rows to `partial[slice]` and arrives on
 //: `ctr[blockIdx.x]`; the last arrival sums them in slice order and runs the epilogue.
@@ -174,14 +183,28 @@ __global__ __launch_bounds__(32 * AG_I8_WF_WARPS) void ag_i8_wf_kernel(
 
     arbi::wf::load_table<P>(sm_table, pl, tid, 32 * AG_I8_WF_WARPS);
 
-    // The weight ring: step s's two tiles are one contiguous run (tiles are N-major, k inner).
+    // The weight ring: step s's two tiles (contiguous when N-major, strided when K-major).
     uint32_t wr[kR][kL];
     auto load = [&](int s, int slot) {
-        const uint32_t* p = P::tile(pl, nt, (k0 >> 4) + 2 * s);
-        #pragma unroll
-        for (int l = 0; l < kL; ++l) {
-            const int i = lane + 32 * l;
-            if (kRun % 32 == 0 || i < kRun) wr[slot][l] = stream ? __ldcs(p + i) : __ldg(p + i);
+        if constexpr (wf_is_nmajor<P>()) {
+            const uint32_t* p = P::tile(pl, nt, (k0 >> 4) + 2 * s);
+            #pragma unroll
+            for (int l = 0; l < kL; ++l) {
+                const int i = lane + 32 * l;
+                if (kRun % 32 == 0 || i < kRun) wr[slot][l] = stream ? __ldcs(p + i) : __ldg(p + i);
+            }
+        } else {
+            const uint32_t* p0 = P::tile(pl, nt, (k0 >> 4) + 2 * s);
+            const uint32_t* p1 = P::tile(pl, nt, (k0 >> 4) + 2 * s + 1);
+            #pragma unroll
+            for (int l = 0; l < kL; ++l) {
+                const int i = lane + 32 * l;
+                if (kRun % 32 == 0 || i < kRun) {
+                    const uint32_t* src =
+                        (i < P::kTileWords) ? (p0 + i) : (p1 + (i - P::kTileWords));
+                    wr[slot][l] = stream ? __ldcs(src) : __ldg(src);
+                }
+            }
         }
     };
     #pragma unroll

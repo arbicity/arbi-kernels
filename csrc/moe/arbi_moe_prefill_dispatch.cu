@@ -11,6 +11,17 @@
 #define EXL3_I8_SV_ARBI_R8 1
 #define EXL3_I8_SV_ARBI_R9 1
 #define EXL3_I8_SV_ARBI_R10 1
+#define EXL3_I8_SV_W1 1
+#define EXL3_I8_SV_W2 1
+#define EXL3_I8_SV_W3 1
+#define EXL3_I8_SV_W4 1
+#define EXL3_I8_SV_W5 1
+#define EXL3_I8_SV_W6 1
+#define EXL3_I8_SV_W7 1
+#define EXL3_I8_SV_W8 1
+#define EXL3_I8_SV_H3 1
+#define EXL3_I8_SV_H5 1
+#define EXL3_I8_SV_H7 1
 
 #include "moe/prefill/arbi_moe_prefill_cell.cuh"
 
@@ -30,9 +41,9 @@ void arbi_moe_prefill(at::TensorList A, at::TensorList a_scale, at::TensorList C
                     static_cast<int>(B_ptrs.size()) == n_proj &&
                     static_cast<int>(svh_ptrs.size()) == n_proj,
                 "arbi_moe_prefill: projection lists must have equal length");
-    TORCH_CHECK(cb == EXL3_I8_CB_ARBI_W20TB,
-                "arbi_moe_prefill: expected cb=", EXL3_I8_CB_ARBI_W20TB, " (w20lloyd-tb), got ",
-                cb);
+    TORCH_CHECK(cb == EXL3_I8_CB_ARBI_W20TB || cb == EXL3_I8_CB_MCG || cb == EXL3_I8_CB_MUL1,
+                "arbi_moe_prefill: expected cb in {1 (mcg), 2 (mul1), ", EXL3_I8_CB_ARBI_W20TB,
+                " (w20lloyd-tb)}, got ", cb);
     TORCH_CHECK(K % 128 == 0 && N % 128 == 0,
                 "arbi_moe_prefill: K and N must be multiples of 128; got K=", K, " N=", N);
     TORCH_CHECK(tile_expert.scalar_type() == at::kInt && tile_row0.scalar_type() == at::kInt &&

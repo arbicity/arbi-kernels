@@ -814,6 +814,27 @@ static void arbi_i8_moe_dispatch(EXL3_I8_MOE_DISPATCH_PARAMS)
 #elif defined(EXL3_I8_TU_CELL)
 #define EXL3_I8_MOE_DISPATCH_NAME EXL3_I8_DISPATCH_CAT(arbi_i8_moe_dispatch_k, EXL3_I8_TU_CELL)
 #define EXL3_I8_MOE_DISPATCH_LINKAGE EXL3_I8_TU_LINK
+//: Whole-rate EXL3 cell (K = 1..8): dispatches MCG (1) and MUL1 (2) directly without needing the
+//: dense ladder's `LAUNCHC`.
+#define EXL3_I8_MOE_WHOLE_LAUNCH(TM, TN, TK, WM_, WN_, ST, SW, ND, SH, EC, DB, FD, F32, GS, GW, BA) \
+    do {                                                                                             \
+        TORCH_CHECK(rate == 2 * EXL3_I8_TU_CELL,                                                     \
+                    "int8 leg: the hub routed rate code ", rate, " into EXL3 cell K=",               \
+                    EXL3_I8_TU_CELL);                                                                \
+        switch (cb) {                                                                                \
+            case EXL3_I8_CB_MCG:                                                                     \
+                EXL3_I8_MOE_LEAF(EXL3_I8_CB_MCG, EXL3_I8_TU_CELL, TM, TN, TK, WM_, WN_, ST, SW, ND, \
+                                 SH, EC, DB, FD, F32, GS, GW, BA);                                   \
+                break;                                                                               \
+            case EXL3_I8_CB_MUL1:                                                                    \
+                EXL3_I8_MOE_LEAF(EXL3_I8_CB_MUL1, EXL3_I8_TU_CELL, TM, TN, TK, WM_, WN_, ST, SW,     \
+                                 ND, SH, EC, DB, FD, F32, GS, GW, BA);                               \
+                break;                                                                               \
+            default:                                                                                 \
+                TORCH_CHECK(false, "grouped int8 GEMM: unsupported EXL3 codebook ", cb,              \
+                            " (expected 1=mcg or 2=mul1)");                                          \
+        }                                                                                            \
+    } while (0)
 #else
 #define EXL3_I8_MOE_DISPATCH_NAME arbi_i8_moe_dispatch
 #define EXL3_I8_MOE_DISPATCH_LINKAGE static
@@ -828,6 +849,9 @@ static void arbi_i8_moe_dispatch(EXL3_I8_MOE_DISPATCH_PARAMS)
 //: a half-rate cell's `LAUNCHC` is the one leaf at its one width and codebook (see above)
 #undef LAUNCHC
 #define LAUNCHC EXL3_I8_MOE_HALF_LAUNCH
+#elif defined(EXL3_I8_TU_CELL)
+#undef LAUNCHC
+#define LAUNCHC EXL3_I8_MOE_WHOLE_LAUNCH
 #endif
 #pragma push_macro("EXL3_I8_BAHEAD")
 #pragma push_macro("EXL3_I8_EPI")

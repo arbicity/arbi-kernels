@@ -12,6 +12,7 @@
 #include <torch/library.h>
 
 #include "dense/arbi_dense_decode.cuh"
+#include "format/gguf_policy.cuh"
 #include "format/trellis_policy.cuh"
 
 namespace arbi_kernels::dense {
@@ -148,8 +149,60 @@ void arbi_dense_decode(at::Tensor X, at::Tensor tiles, at::Tensor scale, at::Ten
                 r_bits, " codebook=", codebook);
 }
 
+void gguf_q8_0_dense_decode(at::Tensor X, at::Tensor tiles, at::Tensor d, at::Tensor ctr,
+                            at::Tensor C, int64_t force_splits) {
+    const at::cuda::OptionalCUDAGuard guard(X.device());
+    const int mrows = static_cast<int>(X.size(0));
+    const int size_k = static_cast<int>(X.size(1));
+    const int size_n = static_cast<int>(C.size(1));
+    TORCH_CHECK(X.is_cuda() && X.dim() == 2 && X.is_contiguous(),
+                "X must be a contiguous 2D CUDA tensor");
+    TORCH_CHECK(mrows >= 1 && mrows <= AG_I8_WF_MAX_ROWS, "gguf_q8_0_dense_decode takes 1..",
+                AG_I8_WF_MAX_ROWS, " rows; got ", mrows);
+    TORCH_CHECK(size_k % 128 == 0 && size_n % 128 == 0,
+                "gguf_q8_0_dense_decode needs K and N multiples of 128");
+    TORCH_CHECK(C.is_contiguous() && C.size(0) == mrows,
+                "C must be a contiguous (rows, N) matrix");
+    TORCH_CHECK(tiles.is_contiguous() && (reinterpret_cast<uintptr_t>(tiles.data_ptr()) & 3) == 0,
+                "tiles must be contiguous and 4-byte aligned");
+    check_tiles<GgufPolicy<Q8_0>>(tiles, size_k, size_n);
+    const int64_t want_d = static_cast<int64_t>(size_k / 32) * size_n;
+    TORCH_CHECK(d.scalar_type() == at::kHalf && d.is_contiguous() && d.numel() == want_d,
+                "d must be contiguous fp16 of length (K/32)*N=", want_d, "; got ", d.numel());
+    const int bands = size_n / AG_I8_WF_BAND;
+    TORCH_CHECK(ctr.scalar_type() == at::kInt && ctr.numel() >= bands,
+                "ctr must be a zeroed int32 buffer of at least one slot per band");
+
+    const auto plan = ag_i8_plan(size_k, size_n,
+                                 at::cuda::getCurrentDeviceProperties()->multiProcessorCount,
+                                 static_cast<int>(force_splits));
+    const DenseDecodeCall k{X.data_ptr(),
+                            C.data_ptr(),
+                            ctr.data_ptr<int>(),
+                            size_k,
+                            size_n,
+                            mrows,
+                            plan.first,
+                            plan.second,
+                            in_tag(X),
+                            out_tag(C),
+                            X.options(),
+                            at::cuda::getCurrentCUDAStream().stream()};
+
+    const GgufPlanes pl{reinterpret_cast<const uint32_t*>(tiles.data_ptr()),
+                        reinterpret_cast<const __half*>(d.data_ptr()),
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        size_n};
+    launch<GgufPolicy<Q8_0>>(pl, k);
+}
+
 void arbi_dense_decode_meta(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, int64_t,
                             int64_t, bool, int64_t) {}
+
+void gguf_q8_0_dense_decode_meta(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+                                 int64_t) {}
 
 }  // namespace
 }  // namespace arbi_kernels::dense
@@ -158,12 +211,17 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
     m.def(
         "arbi_dense_decode(Tensor X, Tensor tiles, Tensor scale, Tensor(a!) ctr, Tensor(b!) C, "
         "int r_bits, int codebook, bool dual_had, int force_splits=0) -> ()");
+    m.def(
+        "gguf_q8_0_dense_decode(Tensor X, Tensor tiles, Tensor d, Tensor(a!) ctr, Tensor(b!) C, "
+        "int force_splits=0) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
     m.impl("arbi_dense_decode", &arbi_kernels::dense::arbi_dense_decode);
+    m.impl("gguf_q8_0_dense_decode", &arbi_kernels::dense::gguf_q8_0_dense_decode);
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m) {
     m.impl("arbi_dense_decode", &arbi_kernels::dense::arbi_dense_decode_meta);
+    m.impl("gguf_q8_0_dense_decode", &arbi_kernels::dense::gguf_q8_0_dense_decode_meta);
 }
