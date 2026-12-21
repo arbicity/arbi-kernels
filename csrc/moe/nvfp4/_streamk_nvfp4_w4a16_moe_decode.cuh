@@ -442,6 +442,7 @@ struct W4A16SharedParams {
     int w2_groups;
     const void* gate_w;       // optional [K] bf16/fp16 vector
     bool gate_bf16;
+    bool is_f16;              // true when sh_w13_code/sh_w2_code are dense FP16
     int sh_inter;
     __half* sh_h;             // [T, sh_inter]
     float* sh_gate_val;       // [T]
@@ -570,6 +571,56 @@ __global__ __launch_bounds__(128, 6) void w4a16_moe_t1_gate_up_kernel(
 
     using ScElemT = std::conditional_t<IsMxFp4, uint8_t, uint16_t>;
     float out_hv[2];
+    if (is_shared && sh.is_f16) {
+        const int k_u4 = K >> 3;
+        const uint4* wc_f16 = reinterpret_cast<const uint4*>(sh.w13_code);
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int ch = ch0 + p;
+            const uint4* wcg = wc_f16 + static_cast<size_t>(ch) * k_u4;
+            const uint4* wcu =
+                NonGated ? nullptr : (wc_f16 + static_cast<size_t>(cur_inter + ch) * k_u4);
+            __half2 ag0 = __float2half2_rn(0.0f);
+            __half2 ag1 = __float2half2_rn(0.0f);
+            __half2 au0 = __float2half2_rn(0.0f);
+            __half2 au1 = __float2half2_rn(0.0f);
+#pragma unroll 2
+            for (int i = lane; i < k_u4; i += 32) {
+                const uint4 xv = s_xu4[i];
+                const __half2* hx = reinterpret_cast<const __half2*>(&xv);
+                const uint4 wg = w4a16_ldg_u4_l2_128b(wcg + i);
+                const __half2* hwg = reinterpret_cast<const __half2*>(&wg);
+                ag0 = __hfma2(hwg[0], hx[0], ag0);
+                ag1 = __hfma2(hwg[1], hx[1], ag1);
+                ag0 = __hfma2(hwg[2], hx[2], ag0);
+                ag1 = __hfma2(hwg[3], hx[3], ag1);
+                if constexpr (!NonGated) {
+                    const uint4 wu = w4a16_ldg_u4_l2_128b(wcu + i);
+                    const __half2* hwu = reinterpret_cast<const __half2*>(&wu);
+                    au0 = __hfma2(hwu[0], hx[0], au0);
+                    au1 = __hfma2(hwu[1], hx[1], au1);
+                    au0 = __hfma2(hwu[2], hx[2], au0);
+                    au1 = __hfma2(hwu[3], hx[3], au1);
+                }
+            }
+            const float2 fg = __half22float2(__hadd2(ag0, ag1));
+            float acc_g = fg.x + fg.y;
+            float acc_u = 0.0f;
+            if constexpr (!NonGated) {
+                const float2 fu = __half22float2(__hadd2(au0, au1));
+                acc_u = fu.x + fu.y;
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc_g += __shfl_xor_sync(0xffffffffu, acc_g, off);
+                if constexpr (!NonGated) {
+                    acc_u += __shfl_xor_sync(0xffffffffu, acc_u, off);
+                }
+            }
+            out_hv[p] = w4a16_activation(
+                acc_g, NonGated ? 0.0f : acc_u, act, p0, p1, inv_p0, inv_p1);
+        }
+    } else {
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
         const int ch = ch0 + p;
@@ -644,6 +695,7 @@ __global__ __launch_bounds__(128, 6) void w4a16_moe_t1_gate_up_kernel(
         out_hv[p] = w4a16_activation(
             __fmul_rn(acc_g, sg), NonGated ? 0.0f : __fmul_rn(acc_u, su), act, p0, p1, inv_p0,
             inv_p1);
+    }
     }
 
     if (lane == 0) {
@@ -786,26 +838,48 @@ __global__ __launch_bounds__(128, 6) void w4a16_moe_t1_down_combine_kernel(
 
     // Optional fused shared expert down projection (zero extra launches!)
     if (sh.w2_code != nullptr) {
-        const size_t sh_code_b = static_cast<size_t>(sh.sh_inter >> 1);
-        const size_t sh_scale_b = static_cast<size_t>(sh.sh_inter >> (IsMxFp4 ? 5 : 4));
         const int sh_blk32 = sh.sh_inter >> 5;
-        const uint4* wc_sh =
-            reinterpret_cast<const uint4*>(sh.w2_code + static_cast<size_t>(ch) * sh_code_b);
-        const ScElemT* ws_sh =
-            reinterpret_cast<const ScElemT*>(sh.w2_scale + static_cast<size_t>(ch) * sh_scale_b);
         const uint4* h_sh =
             reinterpret_cast<const uint4*>(sh.sh_h + static_cast<size_t>(t_idx) * sh.sh_inter);
-        const int sh_per_g = H_dim / sh.w2_groups;
-        const int sh_goff = sh.w2_groups > 1 ? (ch / sh_per_g) : 0;
-        const float sh_sd = sh.w2_gs != nullptr ? sh.w2_gs[sh_goff] : 1.0f;
-        const float sh_coeff = (sh.gate_w != nullptr ? sh.sh_gate_val[t_idx] : 1.0f) * sh_sd;
-        float dot_sh = 0.0f;
-        for (int b = lane; b < sh_blk32; b += kGroupLanes) {
-            const uint4 wb = w4a16_ldg_u4_l2_128b(wc_sh + b);
-            const ScElemT sb = __ldg(ws_sh + b);
-            dot_sh += dot32(wb, sb, h_sh + b * 4);
+        if (sh.is_f16) {
+            const int sh_u4 = sh.sh_inter >> 3;
+            const uint4* wc_sh =
+                reinterpret_cast<const uint4*>(sh.w2_code) + static_cast<size_t>(ch) * sh_u4;
+            const float sh_coeff = (sh.gate_w != nullptr ? sh.sh_gate_val[t_idx] : 1.0f);
+            __half2 a0 = __float2half2_rn(0.0f);
+            __half2 a1 = __float2half2_rn(0.0f);
+#pragma unroll 2
+            for (int i = lane; i < sh_u4; i += kGroupLanes) {
+                const uint4 xv = h_sh[i];
+                const uint4 wv = w4a16_ldg_u4_l2_128b(wc_sh + i);
+                const __half2* hx = reinterpret_cast<const __half2*>(&xv);
+                const __half2* hw = reinterpret_cast<const __half2*>(&wv);
+                a0 = __hfma2(hw[0], hx[0], a0);
+                a1 = __hfma2(hw[1], hx[1], a1);
+                a0 = __hfma2(hw[2], hx[2], a0);
+                a1 = __hfma2(hw[3], hx[3], a1);
+            }
+            const float2 f = __half22float2(__hadd2(a0, a1));
+            sum = fmaf(sh_coeff, f.x + f.y, sum);
+        } else {
+            const size_t sh_code_b = static_cast<size_t>(sh.sh_inter >> 1);
+            const size_t sh_scale_b = static_cast<size_t>(sh.sh_inter >> (IsMxFp4 ? 5 : 4));
+            const uint4* wc_sh =
+                reinterpret_cast<const uint4*>(sh.w2_code + static_cast<size_t>(ch) * sh_code_b);
+            const ScElemT* ws_sh = reinterpret_cast<const ScElemT*>(
+                sh.w2_scale + static_cast<size_t>(ch) * sh_scale_b);
+            const int sh_per_g = H_dim / sh.w2_groups;
+            const int sh_goff = sh.w2_groups > 1 ? (ch / sh_per_g) : 0;
+            const float sh_sd = sh.w2_gs != nullptr ? sh.w2_gs[sh_goff] : 1.0f;
+            const float sh_coeff = (sh.gate_w != nullptr ? sh.sh_gate_val[t_idx] : 1.0f) * sh_sd;
+            float dot_sh = 0.0f;
+            for (int b = lane; b < sh_blk32; b += kGroupLanes) {
+                const uint4 wb = w4a16_ldg_u4_l2_128b(wc_sh + b);
+                const ScElemT sb = __ldg(ws_sh + b);
+                dot_sh += dot32(wb, sb, h_sh + b * 4);
+            }
+            sum = fmaf(sh_coeff, dot_sh, sum);
         }
-        sum = fmaf(sh_coeff, dot_sh, sum);
     }
 
 #pragma unroll
