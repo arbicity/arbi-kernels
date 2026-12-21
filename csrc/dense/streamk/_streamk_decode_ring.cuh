@@ -49,6 +49,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+#include "common/pdl.cuh"
 #include "_streamk_out_store.cuh"
 #include "_streamk_weight_concept.cuh"
 
@@ -341,7 +342,8 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
     ring::NextHeads next,
     const float* __restrict__ xs,         // PREP int8: the rows' scales, [K / 128, xs_stride]
     int xs_stride,
-    int rows)                             // PREP: the rows present, up to MF; staged launches carry MF
+    int rows,                             // PREP: the rows present, up to MF; staged launches carry MF
+    int pdl_mode = 1)                     // 0=off, 1=late release, 2=pre-epilogue release, 3=enter (early release)
 {
     constexpr int kStep = Loader::kStripStepBytes;
     constexpr bool EXACT = BODY == RingBody::F16_MMA;
@@ -353,6 +355,8 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
     // past `rows` reading zeros and publishing nothing. Staged rows are always MF, so that build folds the bound.
     const int mrows = PREP ? rows : MF;
     __shared__ typename Loader::Tables tables;
+    constexpr int kDirectSmem = (MF == 1 && !PREP && BODY == RingBody::DP4A) ? 128 : 1;
+    __shared__ float sOut[kDirectSmem];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -382,6 +386,13 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
     }
 
     loader.init_tables(tables, tid);
+    // Programmatic Dependent Launch (sm_90+): constant weight prefetches and codebook table load
+    // above overlap with the previous kernel's tail; wait here before reading X.
+    if (pdl_mode == 3) {
+        arbi_pdl_enter();
+    } else {
+        arbi_pdl_wait();
+    }
     const uint32_t* xp = reinterpret_cast<const uint32_t*>(X);
     if constexpr (!PREP) {
         const int items = MF * slots;
@@ -581,6 +592,33 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
                 facc1[m] += __shfl_xor_sync(0xFFFFFFFFu, facc1[m], Loader::kSumXor0);
                 facc1[m] += __shfl_xor_sync(0xFFFFFFFFu, facc1[m], Loader::kSumXor1);
             }
+            if constexpr (MF == 1 && !PREP) {
+                if (kt == nk - 1 && i >= nk - 1) {
+                    // Whole-tile zero-atomic fast path: this CTA owns all nk steps of `tile`.
+                    // Write directly to C via 512B sOut with zero global partial atomics and
+                    // zero tile_done traffic.
+                    if ((lane & (Loader::kSumXor0 | Loader::kSumXor1)) == 0) {
+                        sOut[c0] = facc0[0];
+                        sOut[c0 + Loader::kColStride] = facc1[0];
+                    }
+                    __syncthreads();
+                    if (warp == 0) {
+                        const float4 v = reinterpret_cast<const float4*>(sOut)[lane];
+                        const int col = tile * 128 + (lane << 2);
+                        float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
+                        loader.finish4(v0, v1, v2, v3, col, lane);
+                        OutT* dst = C + col;
+                        out_store2(dst, v0, v1);
+                        out_store2(dst + 2, v2, v3);
+                    }
+                    facc0[0] = 0.0f;
+                    facc1[0] = 0.0f;
+                    if (i < nunits - 1) __syncthreads();
+                    if (++kt == nk) { kt = 0; ++tile; }
+                    if (++sl == nk) sl = 0;
+                    continue;
+                }
+            }
             float* part = partials + static_cast<int64_t>(tile) * MF * 128;
             if ((lane & (Loader::kSumXor0 | Loader::kSumXor1)) == 0) {
                 #pragma unroll
@@ -598,9 +636,19 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
         if (++sl == nk) sl = 0;
     }
     ring::cp_async_wait<0>();
+    if constexpr (MF == 1 && !PREP && BODY == RingBody::DP4A) {
+        if (kt_first == 0 && (u1 % nk) == 0) {
+            // Every tile in this share was finished directly via the whole-tile path.
+            if (pdl_mode == 1 || pdl_mode == 2) arbi_pdl_release();
+            if (warp != 0 && next.at.w != nullptr) ring::prefetch_heads(next, cid, G, tid - 32, 256 - 32);
+            return;
+        }
+    }
+    if (pdl_mode == 2) arbi_pdl_release();
     // One lane per tile of the share arrives with the CTA's step count there; the arrivals run side by side.
     __syncthreads();
     if (warp != 0) {
+        if (pdl_mode == 1) arbi_pdl_release();
         if (next.at.w != nullptr) ring::prefetch_heads(next, cid, G, tid - 32, 256 - 32);
         return;
     }
@@ -610,7 +658,11 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
         bool last = false;
         if (t <= tile_last) {
             const int cnt = min(u1, (t + 1) * nk) - max(u0, t * nk);
-            last = ring::arrive(tile_done[t], cnt) + cnt == nk;
+            if constexpr (MF == 1 && !PREP && BODY == RingBody::DP4A) {
+                if (cnt < nk) last = ring::arrive(tile_done[t], cnt) + cnt == nk;
+            } else {
+                last = ring::arrive(tile_done[t], cnt) + cnt == nk;
+            }
         }
         uint32_t mask = __ballot_sync(0xFFFFFFFFu, last);
         while (mask) {
@@ -623,6 +675,7 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
             if (lane == 0) tile_done[tf] = 0;
         }
     }
+    if (pdl_mode == 1) arbi_pdl_release();
 }
 
 // ROWS rows of N x K: stream-K over the card, two ring stages a warp, four CTAs a SM, or three on short shares,
@@ -640,10 +693,23 @@ template <typename Loader, int ROWS, RingBody BODY = RingBody::DP4A, bool PREP =
     auto kernel = streamk_decode_ring_kernel<Loader, ROWS, kStages, kMinBlocks, BODY, PREP, OutT>;
     const int per_sm = ring::short_shares(N, K, sms) ? 3 : 4;
     const ring::Plan pl = ring::plan(kernel, ring::ring_bytes<Loader::kStripStepBytes, kStages>(),
-        static_cast<int>(sizeof(typename Loader::Tables)), PREP ? 0 : ROWS, N, K, sms, per_sm, BODY == RingBody::F16_MMA);
+        static_cast<int>(sizeof(typename Loader::Tables) + ((ROWS == 1 && !PREP && BODY == RingBody::DP4A) ? 512 : 4)),
+        PREP ? 0 : ROWS, N, K, sms, per_sm, BODY == RingBody::F16_MMA);
     if (pl.grid == 0) return false;
-    kernel<<<pl.grid, 256, pl.smem, stream>>>(X, loader, partials, tile_done, C, N, K, (N >> 7) * (K >> 7), pl.slots, next,
-                                              xs, xs_stride, PREP ? rows : ROWS);
+    const int num_tiles = N >> 7;
+    const int nk = K >> 7;
+    const int total = num_tiles * nk;
+    // Programmatic Dependent Launch (sm_90+): on short shares (< 16 units/SM), release dependents
+    // immediately after waiting (arbi_pdl_enter) so the next kernel's CTAs pre-launch onto idle SMs
+    // and prefetch constant weights; on long shares, release right before the epilogue so dependents
+    // overlap the arrival/finish tail without sitting resident during the mainloop. When PDL is
+    // active, skip ring::prefetch_heads (redundant with PDL weight prefetches and delays CTA exit).
+    static const bool use_pdl = ::arbi_pdl::kernel_waits((const void*)kernel);
+    const int pdl_mode = use_pdl ? (ring::short_shares(N, K, sms) ? 3 : 2) : 0;
+    const ring::NextHeads eff_next = use_pdl ? ring::NextHeads{} : next;
+    ::arbi_pdl::launch_as(use_pdl, kernel, dim3(pl.grid), dim3(256), pl.smem, stream,
+                          X, loader, partials, tile_done, C, N, K, total, pl.slots, eff_next,
+                          xs, xs_stride, PREP ? rows : ROWS, pdl_mode);
     return true;
 }
 
@@ -663,9 +729,13 @@ template <typename Loader, int ROWS, RingBody BODY, int MINB, int STAGES = 2, ty
     const ring::Plan pl = ring::plan(kernel, ring::ring_bytes<Loader::kStripStepBytes, STAGES>(),
         static_cast<int>(sizeof(typename Loader::Tables)), 0, N, K, sms, per_sm, BODY == RingBody::F16_MMA);
     if (pl.grid == 0) return false;
-    kernel<<<pl.grid, 256, pl.smem, stream>>>(reinterpret_cast<const __nv_bfloat16*>(prepared), loader, partials,
-                                              tile_done, C, N, K, (N >> 7) * (K >> 7), pl.slots, next, xs, xs_stride,
-                                              rows);
+    static const bool use_pdl = ::arbi_pdl::kernel_waits((const void*)kernel);
+    const int pdl_mode = use_pdl ? (ring::short_shares(N, K, sms) ? 3 : 2) : 0;
+    const ring::NextHeads eff_next = use_pdl ? ring::NextHeads{} : next;
+    ::arbi_pdl::launch_as(use_pdl, kernel, dim3(pl.grid), dim3(256), pl.smem, stream,
+                          reinterpret_cast<const __nv_bfloat16*>(prepared), loader, partials,
+                          tile_done, C, N, K, (N >> 7) * (K >> 7), pl.slots, eff_next, xs, xs_stride,
+                          rows, pdl_mode);
     return true;
 }
 
