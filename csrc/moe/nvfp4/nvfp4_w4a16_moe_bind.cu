@@ -173,19 +173,37 @@ void w4a16_moe_decode(
     if (T <= 2) {
         W4A16SharedParams sh = {};
         if (has_fused_sh) {
-            TORCH_CHECK(sh_w13_scale.has_value() && sh_w2_scale.has_value(),
-                        "w4a16_moe_decode: fused shared expert requires scale tensors");
-            sh.sh_inter = static_cast<int>(sh_w2_code->size(-1) * 2);
-            TORCH_CHECK(sh.sh_inter > 0 && (sh.sh_inter % 128) == 0,
-                        "w4a16_moe_decode: sh_inter must be a multiple of 128");
-            sh.w13_code = sh_w13_code->data_ptr<uint8_t>();
-            sh.w13_scale = sh_w13_scale->data_ptr<uint8_t>();
-            sh.w13_gs = sh_w13_gs.has_value() ? sh_w13_gs->data_ptr<float>() : nullptr;
-            sh.w13_groups = sh_w13_gs.has_value() ? static_cast<int>(sh_w13_gs->numel()) : 1;
-            sh.w2_code = sh_w2_code->data_ptr<uint8_t>();
-            sh.w2_scale = sh_w2_scale->data_ptr<uint8_t>();
-            sh.w2_gs = sh_w2_gs.has_value() ? sh_w2_gs->data_ptr<float>() : nullptr;
-            sh.w2_groups = sh_w2_gs.has_value() ? static_cast<int>(sh_w2_gs->numel()) : 1;
+            sh.is_f16 = (sh_w13_code->dtype() == at::kHalf && sh_w2_code->dtype() == at::kHalf);
+            if (sh.is_f16) {
+                TORCH_CHECK(sh_w13_code->is_cuda() && sh_w13_code->is_contiguous() &&
+                                sh_w2_code->is_cuda() && sh_w2_code->is_contiguous(),
+                            "w4a16_moe_decode: FP16 fused shared weights must be contiguous CUDA");
+                sh.sh_inter = static_cast<int>(sh_w2_code->size(-1));
+                TORCH_CHECK(sh.sh_inter > 0 && (sh.sh_inter % 128) == 0,
+                            "w4a16_moe_decode: sh_inter must be a multiple of 128");
+                sh.w13_code = reinterpret_cast<const uint8_t*>(sh_w13_code->data_ptr<at::Half>());
+                sh.w2_code = reinterpret_cast<const uint8_t*>(sh_w2_code->data_ptr<at::Half>());
+                sh.w13_scale = nullptr;
+                sh.w2_scale = nullptr;
+                sh.w13_gs = nullptr;
+                sh.w2_gs = nullptr;
+                sh.w13_groups = 1;
+                sh.w2_groups = 1;
+            } else {
+                TORCH_CHECK(sh_w13_scale.has_value() && sh_w2_scale.has_value(),
+                            "w4a16_moe_decode: fused shared expert requires scale tensors");
+                sh.sh_inter = static_cast<int>(sh_w2_code->size(-1) * 2);
+                TORCH_CHECK(sh.sh_inter > 0 && (sh.sh_inter % 128) == 0,
+                            "w4a16_moe_decode: sh_inter must be a multiple of 128");
+                sh.w13_code = sh_w13_code->data_ptr<uint8_t>();
+                sh.w13_scale = sh_w13_scale->data_ptr<uint8_t>();
+                sh.w13_gs = sh_w13_gs.has_value() ? sh_w13_gs->data_ptr<float>() : nullptr;
+                sh.w13_groups = sh_w13_gs.has_value() ? static_cast<int>(sh_w13_gs->numel()) : 1;
+                sh.w2_code = sh_w2_code->data_ptr<uint8_t>();
+                sh.w2_scale = sh_w2_scale->data_ptr<uint8_t>();
+                sh.w2_gs = sh_w2_gs.has_value() ? sh_w2_gs->data_ptr<float>() : nullptr;
+                sh.w2_groups = sh_w2_gs.has_value() ? static_cast<int>(sh_w2_gs->numel()) : 1;
+            }
             if (sh_gate_weight.has_value()) {
                 TORCH_CHECK(sh_gate_weight->is_contiguous() && sh_gate_weight->numel() == H &&
                                 (sh_gate_weight->dtype() == at::kBFloat16 ||

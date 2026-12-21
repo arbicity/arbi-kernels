@@ -23,8 +23,12 @@ from arbi_kernels.hooks import DispatchHooks
 from arbi_kernels.linear import linear_forward, prep_h128_int8
 from arbi_kernels.moe import moe_forward, nvfp4_moe_prefill
 
+#: True when ``nvfp4_w4a16_moe_decode`` supports dense FP16 ``sh_w13_code``/``sh_w2_code`` fused shared experts.
+NVFP4_MOE_FUSED_SHARED_F16 = True
+
 __all__ = [
     "FORMAT_VERSION",
+    "NVFP4_MOE_FUSED_SHARED_F16",
     "DispatchHooks",
     "dequant",
     "dequant_fractional_q4",
