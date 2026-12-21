@@ -90,24 +90,24 @@ void* kernel_fq4(int R, int cb) {
     }
 }
 
-void* kernel_t1_gu(int R, int cb) {
+void* kernel_t1_gu(int R, int cb, int r_sh) {
     switch (R) {
-        case 6: return arbi_moe_decode_t1_gu_r6(cb);
-        case 7: return arbi_moe_decode_t1_gu_r7(cb);
-        case 8: return arbi_moe_decode_t1_gu_r8(cb);
-        case 9: return arbi_moe_decode_t1_gu_r9(cb);
-        case 10: return arbi_moe_decode_t1_gu_r10(cb);
+        case 6: return arbi_moe_decode_t1_gu_r6(cb, r_sh);
+        case 7: return arbi_moe_decode_t1_gu_r7(cb, r_sh);
+        case 8: return arbi_moe_decode_t1_gu_r8(cb, r_sh);
+        case 9: return arbi_moe_decode_t1_gu_r9(cb, r_sh);
+        case 10: return arbi_moe_decode_t1_gu_r10(cb, r_sh);
         default: return nullptr;
     }
 }
 
-void* kernel_t1_down(int R, int cb) {
+void* kernel_t1_down(int R, int cb, int r_sh) {
     switch (R) {
-        case 6: return arbi_moe_decode_t1_down_r6(cb);
-        case 7: return arbi_moe_decode_t1_down_r7(cb);
-        case 8: return arbi_moe_decode_t1_down_r8(cb);
-        case 9: return arbi_moe_decode_t1_down_r9(cb);
-        case 10: return arbi_moe_decode_t1_down_r10(cb);
+        case 6: return arbi_moe_decode_t1_down_r6(cb, r_sh);
+        case 7: return arbi_moe_decode_t1_down_r7(cb, r_sh);
+        case 8: return arbi_moe_decode_t1_down_r8(cb, r_sh);
+        case 9: return arbi_moe_decode_t1_down_r9(cb, r_sh);
+        case 10: return arbi_moe_decode_t1_down_r10(cb, r_sh);
         default: return nullptr;
     }
 }
@@ -121,39 +121,69 @@ struct T1Workspace {
     at::Tensor ctr_b;
     at::Tensor out_f32;
     at::Tensor ctr_out;
+    at::Tensor sh_part_a;
+    at::Tensor sh_ctr_a;
+    at::Tensor sh_act_i8;
+    at::Tensor sh_act_scale;
+    at::Tensor sh_part_b;
+    at::Tensor sh_ctr_b;
+    at::Tensor sh_gate_val;
 };
 
-T1Workspace& get_t1_workspace(int device, int topk, int nproj, int I, int Ho) {
+T1Workspace& get_t1_workspace(int device, int bsz, int topk, int nproj, int I, int Ho, int I_sh) {
     static std::mutex mtx;
     static std::map<int, T1Workspace> cache;
     std::lock_guard<std::mutex> lock(mtx);
     T1Workspace& ws = cache[device];
     const auto opts_f = at::TensorOptions().device(at::kCUDA, device).dtype(at::kFloat);
     const auto opts_i = at::TensorOptions().device(at::kCUDA, device).dtype(at::kInt);
-    const int64_t need_pa = static_cast<int64_t>(topk) * nproj * I;
-    const int64_t need_ca = static_cast<int64_t>(topk) * (I >> 7);
-    const int64_t need_ai = static_cast<int64_t>(topk) * (I >> 2);
-    const int64_t need_as = static_cast<int64_t>(topk) * (I >> 7);
-    const int64_t need_pb = static_cast<int64_t>(topk) * Ho;
-    const int64_t need_cb = static_cast<int64_t>(topk) * (Ho >> 7);
-    const int64_t need_of = static_cast<int64_t>(Ho);
-    const int64_t need_co = static_cast<int64_t>(Ho >> 7);
+    const int64_t slots = static_cast<int64_t>(bsz) * topk;
+    const int64_t need_pa = slots * nproj * I;
+    const int64_t need_ca = slots * (I >> 7);
+    const int64_t need_ai = slots * (I >> 2);
+    const int64_t need_as = slots * (I >> 7);
+    const int64_t need_pb = slots * Ho;
+    const int64_t need_cb = slots * (Ho >> 7);
+    const int64_t need_of = static_cast<int64_t>(bsz) * Ho;
+    const int64_t need_co = static_cast<int64_t>(bsz) * (Ho >> 7);
     if (!ws.part_a.defined() || ws.part_a.numel() < need_pa)
-        ws.part_a = at::zeros({std::max<int64_t>(need_pa, 16 * 2 * 4096)}, opts_f);
+        ws.part_a = at::zeros({std::max<int64_t>(need_pa, 64 * 2 * 2048)}, opts_f);
     if (!ws.ctr_a.defined() || ws.ctr_a.numel() < need_ca)
-        ws.ctr_a = at::zeros({std::max<int64_t>(need_ca, 16 * 64)}, opts_i);
+        ws.ctr_a = at::zeros({std::max<int64_t>(need_ca, 64 * 32)}, opts_i);
     if (!ws.act_i8.defined() || ws.act_i8.numel() < need_ai)
-        ws.act_i8 = at::empty({std::max<int64_t>(need_ai, 16 * 1024)}, opts_i);
+        ws.act_i8 = at::empty({std::max<int64_t>(need_ai, 64 * 512)}, opts_i);
     if (!ws.act_scale.defined() || ws.act_scale.numel() < need_as)
-        ws.act_scale = at::empty({std::max<int64_t>(need_as, 16 * 64)}, opts_f);
+        ws.act_scale = at::empty({std::max<int64_t>(need_as, 64 * 32)}, opts_f);
     if (!ws.part_b.defined() || ws.part_b.numel() < need_pb)
-        ws.part_b = at::zeros({std::max<int64_t>(need_pb, 16 * 8192)}, opts_f);
+        ws.part_b = at::zeros({std::max<int64_t>(need_pb, 64 * 4096)}, opts_f);
     if (!ws.ctr_b.defined() || ws.ctr_b.numel() < need_cb)
-        ws.ctr_b = at::zeros({std::max<int64_t>(need_cb, 16 * 64)}, opts_i);
+        ws.ctr_b = at::zeros({std::max<int64_t>(need_cb, 64 * 32)}, opts_i);
     if (!ws.out_f32.defined() || ws.out_f32.numel() < need_of)
-        ws.out_f32 = at::zeros({std::max<int64_t>(need_of, 8192)}, opts_f);
+        ws.out_f32 = at::zeros({std::max<int64_t>(need_of, 8 * 8192)}, opts_f);
     if (!ws.ctr_out.defined() || ws.ctr_out.numel() < need_co)
-        ws.ctr_out = at::zeros({std::max<int64_t>(need_co, 64)}, opts_i);
+        ws.ctr_out = at::zeros({std::max<int64_t>(need_co, 8 * 64)}, opts_i);
+    if (I_sh > 0) {
+        const int64_t need_spa = static_cast<int64_t>(bsz) * nproj * I_sh;
+        const int64_t need_sca = static_cast<int64_t>(bsz) * (I_sh >> 7);
+        const int64_t need_sai = static_cast<int64_t>(bsz) * (I_sh >> 2);
+        const int64_t need_sas = static_cast<int64_t>(bsz) * (I_sh >> 7);
+        const int64_t need_spb = static_cast<int64_t>(bsz) * Ho;
+        const int64_t need_scb = static_cast<int64_t>(bsz) * (Ho >> 7);
+        if (!ws.sh_part_a.defined() || ws.sh_part_a.numel() < need_spa)
+            ws.sh_part_a = at::zeros({std::max<int64_t>(need_spa, 8 * 2 * 2048)}, opts_f);
+        if (!ws.sh_ctr_a.defined() || ws.sh_ctr_a.numel() < need_sca)
+            ws.sh_ctr_a = at::zeros({std::max<int64_t>(need_sca, 8 * 32)}, opts_i);
+        if (!ws.sh_act_i8.defined() || ws.sh_act_i8.numel() < need_sai)
+            ws.sh_act_i8 = at::empty({std::max<int64_t>(need_sai, 8 * 512)}, opts_i);
+        if (!ws.sh_act_scale.defined() || ws.sh_act_scale.numel() < need_sas)
+            ws.sh_act_scale = at::empty({std::max<int64_t>(need_sas, 8 * 32)}, opts_f);
+        if (!ws.sh_part_b.defined() || ws.sh_part_b.numel() < need_spb)
+            ws.sh_part_b = at::zeros({std::max<int64_t>(need_spb, 8 * 4096)}, opts_f);
+        if (!ws.sh_ctr_b.defined() || ws.sh_ctr_b.numel() < need_scb)
+            ws.sh_ctr_b = at::zeros({std::max<int64_t>(need_scb, 8 * 32)}, opts_i);
+        if (!ws.sh_gate_val.defined() || ws.sh_gate_val.numel() < bsz)
+            ws.sh_gate_val = at::empty({std::max<int64_t>(bsz, 16)}, opts_f);
+    }
     return ws;
 }
 
@@ -286,7 +316,15 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
                      const c10::optional<at::Tensor>& sh_out,
                      const c10::optional<at::Tensor>& ovf, bool act_auto, int64_t ks_a,
                      int64_t ks_b, double act_p0, double act_p1, int64_t fill_pct_req,
-                     int64_t two_launch_req, const c10::optional<at::Tensor>& residual) {
+                     int64_t two_launch_req, const c10::optional<at::Tensor>& residual,
+                     const c10::optional<at::Tensor>& sh_g_trellis,
+                     const c10::optional<at::Tensor>& sh_g_scale,
+                     const c10::optional<at::Tensor>& sh_u_trellis,
+                     const c10::optional<at::Tensor>& sh_u_scale,
+                     const c10::optional<at::Tensor>& sh_d_trellis,
+                     const c10::optional<at::Tensor>& sh_d_scale,
+                     const c10::optional<at::Tensor>& sh_gate_weight,
+                     int64_t sh_r_bits, bool sh_dual_had) {
     using namespace arbi_moe_decode_ns;
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
@@ -441,15 +479,29 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
         p.ovf = ovf->data_ptr<int>();
     }
 
-    // Fast generalized T == 1 two-kernel PDL INT8 __dp4a MoE decode (4 CTAs/SM, tile-aligned
-    // zero-part_b whole-tile down path, zero build_runs/ticket/peak/exits; supports mixed Rg/Rd).
-    static const bool enable_t1 = env_int("ARBI_MOE_T1_DP4A", 1) != 0;
-    void* k_t1_gu = kernel_t1_gu(r_gu, cb);
-    void* k_t1_dn = kernel_t1_down(rd, cb);
-    if (p.bsz == 1 && k_t1_gu != nullptr && k_t1_dn != nullptr && enable_t1) {
-        T1Workspace& ws = get_t1_workspace(device, p.topk, nproj, p.I, p.Ho);
+    // Fast generalized small-batch (bsz <= 8) two-kernel PDL INT8 __dp4a MoE decode with
+    // optional fused shared expert (sh_gu + act + sh_down + optional sigmoid(sh_gate)).
+    const bool has_shared = sh_r_bits > 0 && sh_u_trellis.has_value() && sh_d_trellis.has_value();
+    const int r_sh = has_shared ? static_cast<int>(sh_r_bits) : 0;
+    static const bool enable_dp4a = env_int("ARBI_MOE_T1_DP4A", 1) != 0;
+    static const int max_dp4a_bsz = env_int("ARBI_MOE_DP4A_MAX_BSZ", 8);
+    void* k_t1_gu = kernel_t1_gu(r_gu, cb, r_sh);
+    void* k_t1_dn = kernel_t1_down(rd, cb, r_sh);
+    if (p.bsz >= 1 && p.bsz <= max_dp4a_bsz && k_t1_gu != nullptr && k_t1_dn != nullptr &&
+        enable_dp4a) {
+        int I_sh = 0;
+        if (has_shared) {
+            TORCH_CHECK(sh_u_scale.has_value() && sh_d_scale.has_value() &&
+                            (!p.gated || (sh_g_trellis.has_value() && sh_g_scale.has_value())),
+                        "arbi_moe_decode: missing fused shared expert tensors");
+            I_sh = static_cast<int>(sh_u_scale->numel());
+            TORCH_CHECK(I_sh > 0 && (I_sh % 128) == 0,
+                        "arbi_moe_decode: fused shared expert I_sh must be a multiple of 128");
+        }
+        T1Workspace& ws = get_t1_workspace(device, p.bsz, p.topk, nproj, p.I, p.Ho, I_sh);
         ArbiMoeT1Params tp = {};
         tp.x = x.data_ptr();
+        tp.x_stride = p.x_stride;
         tp.x_bf16 = p.x_bf16;
         tp.sel = p.sel;
         tp.rw = p.rw;
@@ -460,6 +512,7 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
         tp.u_svh = p.u_svh;
         tp.d_words = p.d_words;
         tp.d_svh = p.d_svh;
+        tp.bsz = p.bsz;
         tp.topk = p.topk;
         tp.n_local = p.n_local;
         tp.min_expert = p.min_expert;
@@ -469,11 +522,40 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
         tp.I = p.I;
         tp.Ho = p.Ho;
         tp.H_out = p.H_out;
+        tp.out_stride = static_cast<int>(out.stride(0));
         tp.act = p.act;
         tp.act_p0 = p.act_p0;
         tp.act_p1 = p.act_p1;
         tp.gated = p.gated;
         tp.out_had = p.out_had;
+        tp.has_shared = has_shared;
+        tp.sh_dual_had = sh_dual_had;
+        tp.I_sh = I_sh;
+        if (has_shared) {
+            tp.sh_u_words = sh_u_trellis->data_ptr<uint8_t>();
+            tp.sh_u_svh = reinterpret_cast<const half*>(sh_u_scale->data_ptr<at::Half>());
+            if (p.gated) {
+                tp.sh_g_words = sh_g_trellis->data_ptr<uint8_t>();
+                tp.sh_g_svh = reinterpret_cast<const half*>(sh_g_scale->data_ptr<at::Half>());
+            }
+            tp.sh_d_words = sh_d_trellis->data_ptr<uint8_t>();
+            tp.sh_d_svh = reinterpret_cast<const half*>(sh_d_scale->data_ptr<at::Half>());
+            if (sh_gate_weight.has_value()) {
+                TORCH_CHECK(sh_gate_weight->is_contiguous() && sh_gate_weight->numel() == p.H &&
+                                (sh_gate_weight->scalar_type() == at::kBFloat16 ||
+                                 sh_gate_weight->scalar_type() == at::kHalf),
+                            "arbi_moe_decode: sh_gate_weight must be contiguous bf16/fp16 [H]");
+                tp.sh_gate_w = sh_gate_weight->data_ptr();
+                tp.sh_gate_bf16 = sh_gate_weight->scalar_type() == at::kBFloat16;
+            }
+            tp.sh_part_a = ws.sh_part_a.data_ptr<float>();
+            tp.sh_ctr_a = ws.sh_ctr_a.data_ptr<int>();
+            tp.sh_act_i8 = reinterpret_cast<uint32_t*>(ws.sh_act_i8.data_ptr<int>());
+            tp.sh_act_scale = ws.sh_act_scale.data_ptr<float>();
+            tp.sh_part_b = ws.sh_part_b.data_ptr<float>();
+            tp.sh_ctr_b = ws.sh_ctr_b.data_ptr<int>();
+            tp.sh_gate_val = ws.sh_gate_val.data_ptr<float>();
+        }
         tp.part_a = ws.part_a.data_ptr<float>();
         tp.ctr_a = ws.ctr_a.data_ptr<int>();
         tp.act_i8 = reinterpret_cast<uint32_t*>(ws.act_i8.data_ptr<int>());
@@ -517,29 +599,50 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
         };
 
         const int nk_a = p.Hi >> 7;
-        const int base_a = p.topk * nproj * (p.I >> 7);
+        const int base_a = p.slots * nproj * (p.I >> 7);
         const int t1_ksa = pick_divisor(nk_a, base_a, max_grid);
         const int k_per_a = nk_a / t1_ksa;
-        const int grid_a = base_a * t1_ksa;
-        const size_t smem_a = static_cast<size_t>(8 * 2 * 128 * r_gu) +
-                              static_cast<size_t>(k_per_a) * (128 + 4);
+        const int routed_grid_a = base_a * t1_ksa;
+        int shared_grid_a = 0, ks_a_sh = 1, k_per_a_sh = nk_a;
+        if (has_shared) {
+            const int base_a_sh = p.bsz * nproj * (I_sh >> 7);
+            ks_a_sh = t1_ksa;
+            k_per_a_sh = nk_a / ks_a_sh;
+            shared_grid_a = base_a_sh * ks_a_sh;
+        }
+        const size_t smem_a_r = static_cast<size_t>(8 * 2 * 128 * r_gu) +
+                                static_cast<size_t>(k_per_a) * (128 + 4);
+        const size_t smem_a_s = has_shared
+                                    ? static_cast<size_t>(8 * 2 * 128 * r_sh) +
+                                          static_cast<size_t>(k_per_a_sh) * (128 + 4)
+                                    : 0;
+        const size_t smem_a = std::max(smem_a_r, smem_a_s);
         const bool use_pdl_a = kernel_waits_cached(k_t1_gu);
         ::arbi_pdl::launch_as(
-            use_pdl_a, reinterpret_cast<void (*)(const ArbiMoeT1Params, int, int)>(k_t1_gu),
-            dim3(grid_a), dim3(256), smem_a, stream, tp, t1_ksa, k_per_a);
+            use_pdl_a,
+            reinterpret_cast<void (*)(const ArbiMoeT1Params, int, int, int, int, int)>(k_t1_gu),
+            dim3(routed_grid_a + shared_grid_a), dim3(256), smem_a, stream, tp, t1_ksa, k_per_a,
+            routed_grid_a, ks_a_sh, k_per_a_sh);
 
         const int nk_b = p.I >> 7;
-        const int base_b = p.topk * (p.Ho >> 7);
-        // Prefer ks_b == 1 (zero part_b / zero ctr_b whole-tile path) when base_b already
-        // saturates >= 75% of SMs; otherwise pick largest divisor fitting max_grid.
+        const int base_b = p.slots * (p.Ho >> 7);
         const int t1_ksb = (base_b * 4 >= sms * 3) ? 1 : pick_divisor(nk_b, base_b, max_grid);
         const int k_per_b = nk_b / t1_ksb;
-        const int grid_b = base_b * t1_ksb;
-        const size_t smem_b = static_cast<size_t>(8 * 2 * 128 * rd);
+        const int routed_grid_b = base_b * t1_ksb;
+        int shared_grid_b = 0, ks_b_sh = 1, k_per_b_sh = 1;
+        if (has_shared) {
+            const int nk_b_sh = I_sh >> 7;
+            ks_b_sh = (base_b * 4 >= sms * 3) ? 1 : pick_divisor(nk_b_sh, p.bsz * (p.Ho >> 7), max_grid);
+            k_per_b_sh = nk_b_sh / ks_b_sh;
+            shared_grid_b = p.bsz * (p.Ho >> 7) * ks_b_sh;
+        }
+        const size_t smem_b = static_cast<size_t>(8 * 2 * 128 * std::max(rd, r_sh));
         const bool use_pdl_b = kernel_waits_cached(k_t1_dn);
         ::arbi_pdl::launch_as(
-            use_pdl_b, reinterpret_cast<void (*)(const ArbiMoeT1Params, int, int)>(k_t1_dn),
-            dim3(grid_b), dim3(256), smem_b, stream, tp, t1_ksb, k_per_b);
+            use_pdl_b,
+            reinterpret_cast<void (*)(const ArbiMoeT1Params, int, int, int, int, int)>(k_t1_dn),
+            dim3(routed_grid_b + shared_grid_b), dim3(256), smem_b, stream, tp, t1_ksb, k_per_b,
+            routed_grid_b, ks_b_sh, k_per_b_sh);
         return;
     }
 
@@ -726,7 +829,10 @@ void arbi_moe_decode_meta(
     const at::Tensor&, int64_t, int64_t, int64_t, int64_t, bool, int64_t, bool, at::Tensor,
     at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, const c10::optional<at::Tensor>&,
     const c10::optional<at::Tensor>&, bool, int64_t, int64_t, double, double, int64_t, int64_t,
-    const c10::optional<at::Tensor>&) {}
+    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&,
+    const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&, int64_t, bool) {}
 
 void exl3_moe_decode_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, int64_t,
@@ -748,7 +854,10 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
         "Tensor(c!) peak, Tensor(d!) part_b, Tensor(e!) ctr, Tensor(f!) out, "
         "Tensor? sh_out=None, Tensor? ovf=None, bool act_auto=True, int ks_a=0, int ks_b=0, "
         "float act_p0=0.0, float act_p1=0.0, int fill_pct=0, int two_launch=0, "
-        "Tensor? residual=None) -> ()");
+        "Tensor? residual=None, Tensor? sh_g_trellis=None, Tensor? sh_g_scale=None, "
+        "Tensor? sh_u_trellis=None, Tensor? sh_u_scale=None, Tensor? sh_d_trellis=None, "
+        "Tensor? sh_d_scale=None, Tensor? sh_gate_weight=None, int sh_r_bits=0, "
+        "bool sh_dual_had=True) -> ()");
     m.def(
         "exl3_moe_decode(Tensor x, Tensor sel, Tensor rw, int min_expert, int max_expert, int Hi, "
         "Tensor g_trellis, Tensor g_suh, Tensor g_svh, Tensor u_trellis, Tensor u_suh, "
