@@ -11,11 +11,37 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <optional>
 
 #include "moe/nvfp4/_streamk_nvfp4_w4a16_moe_decode.cuh"
 
 namespace arbi_streamk_nvfp4 {
+
+namespace {
+struct W4A16SharedWorkspace {
+    at::Tensor sh_h;
+    at::Tensor sh_gate_val;
+};
+
+W4A16SharedWorkspace& get_shared_ws(int device, int T, int sh_inter) {
+    static std::mutex mtx;
+    static std::map<int, W4A16SharedWorkspace> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    W4A16SharedWorkspace& ws = cache[device];
+    const int64_t need_h = static_cast<int64_t>(T) * sh_inter;
+    if (!ws.sh_h.defined() || ws.sh_h.numel() < need_h) {
+        ws.sh_h = at::empty({std::max<int64_t>(need_h, 4 * 4096)},
+                            at::TensorOptions().device(at::kCUDA, device).dtype(at::kHalf));
+    }
+    if (!ws.sh_gate_val.defined() || ws.sh_gate_val.numel() < T) {
+        ws.sh_gate_val = at::empty({std::max<int64_t>(T, 16)},
+                                   at::TensorOptions().device(at::kCUDA, device).dtype(at::kFloat));
+    }
+    return ws;
+}
+}  // namespace
 
 void w4a16_moe_decode(
     const at::Tensor& x,
@@ -37,7 +63,14 @@ void w4a16_moe_decode(
     int64_t act,
     double p0,
     double p1,
-    int64_t fmt)
+    int64_t fmt,
+    const std::optional<at::Tensor>& sh_w13_code,
+    const std::optional<at::Tensor>& sh_w13_scale,
+    const std::optional<at::Tensor>& sh_w13_gs,
+    const std::optional<at::Tensor>& sh_w2_code,
+    const std::optional<at::Tensor>& sh_w2_scale,
+    const std::optional<at::Tensor>& sh_w2_gs,
+    const std::optional<at::Tensor>& sh_gate_weight)
 {
     TORCH_CHECK(fmt == 0 || fmt == 1, "w4a16_moe_decode: fmt must be 0 (NVFP4) or 1 (MXFP4)");
     const bool is_mx = (fmt == 1);
@@ -133,18 +166,50 @@ void w4a16_moe_decode(
     auto* h_ptr = reinterpret_cast<__half*>(h_mid_buf.data_ptr<at::Half>());
 
     // -----------------------------------------------------------------------
-    // Path A: T == 1 (2 PDL-chained launches, zero plan, zero slot_out/tickets)
+    // Path A: T <= 2 (2 PDL-chained launches, zero plan, zero slot_out/tickets,
+    //         optional fused shared_expert + shared_gate in registers!)
     // -----------------------------------------------------------------------
-    if (T == 1) {
-        const dim3 gu_grid(static_cast<unsigned>(inter / 8), static_cast<unsigned>(top_k));
+    const bool has_fused_sh = sh_w13_code.has_value() && sh_w2_code.has_value();
+    if (T <= 2) {
+        W4A16SharedParams sh = {};
+        if (has_fused_sh) {
+            TORCH_CHECK(sh_w13_scale.has_value() && sh_w2_scale.has_value(),
+                        "w4a16_moe_decode: fused shared expert requires scale tensors");
+            sh.sh_inter = static_cast<int>(sh_w2_code->size(-1) * 2);
+            TORCH_CHECK(sh.sh_inter > 0 && (sh.sh_inter % 128) == 0,
+                        "w4a16_moe_decode: sh_inter must be a multiple of 128");
+            sh.w13_code = sh_w13_code->data_ptr<uint8_t>();
+            sh.w13_scale = sh_w13_scale->data_ptr<uint8_t>();
+            sh.w13_gs = sh_w13_gs.has_value() ? sh_w13_gs->data_ptr<float>() : nullptr;
+            sh.w13_groups = sh_w13_gs.has_value() ? static_cast<int>(sh_w13_gs->numel()) : 1;
+            sh.w2_code = sh_w2_code->data_ptr<uint8_t>();
+            sh.w2_scale = sh_w2_scale->data_ptr<uint8_t>();
+            sh.w2_gs = sh_w2_gs.has_value() ? sh_w2_gs->data_ptr<float>() : nullptr;
+            sh.w2_groups = sh_w2_gs.has_value() ? static_cast<int>(sh_w2_gs->numel()) : 1;
+            if (sh_gate_weight.has_value()) {
+                TORCH_CHECK(sh_gate_weight->is_contiguous() && sh_gate_weight->numel() == H &&
+                                (sh_gate_weight->dtype() == at::kBFloat16 ||
+                                 sh_gate_weight->dtype() == at::kHalf),
+                            "w4a16_moe_decode: sh_gate_weight must be contiguous bf16/fp16 [H]");
+                sh.gate_w = sh_gate_weight->data_ptr();
+                sh.gate_bf16 = (sh_gate_weight->dtype() == at::kBFloat16);
+            }
+            W4A16SharedWorkspace& sws = get_shared_ws(x.get_device(), T, sh.sh_inter);
+            sh.sh_h = reinterpret_cast<__half*>(sws.sh_h.data_ptr<at::Half>());
+            sh.sh_gate_val = sws.sh_gate_val.data_ptr<float>();
+        }
+        const int max_inter = has_fused_sh ? std::max(inter, sh.sh_inter) : inter;
+        const dim3 gu_grid(static_cast<unsigned>(max_inter / 8),
+                           static_cast<unsigned>(top_k + (has_fused_sh ? 1 : 0)),
+                           static_cast<unsigned>(T));
         const size_t gu_smem = static_cast<size_t>(H) * sizeof(__half);
         auto launch_t1_gu = [&]<bool IsBf16, bool IsMx, bool NonGated>() {
             ARBI_PDL_LAUNCH(
                 (w4a16_moe_t1_gate_up_kernel<IsBf16, IsMx, NonGated>), gu_grid, dim3(128u),
                 gu_smem, stream, topk_ids.data_ptr<int32_t>(), w13_code.data_ptr<uint8_t>(),
                 w13_scale.data_ptr<uint8_t>(), w13_gs_ptr, w13_groups,
-                reinterpret_cast<const uint16_t*>(x.data_ptr()), h_ptr, H, inter, E,
-                static_cast<int>(act), p0f, p1f, inv_p0, inv_p1);
+                reinterpret_cast<const uint16_t*>(x.data_ptr()), h_ptr, H, inter, top_k, E,
+                static_cast<int>(act), p0f, p1f, inv_p0, inv_p1, sh);
         };
         auto dispatch_t1_gu = [&]<bool IsBf16>() {
             if (is_mx) {
@@ -168,8 +233,9 @@ void w4a16_moe_decode(
         }
 
         const bool use_half_warp = (inter < 1024);
-        const bool fast_f16_acc = (act == kActSoftcap);
-        const dim3 dn_grid(static_cast<unsigned>(use_half_warp ? (H / 8) : (H / 4)));
+        const bool fast_f16_acc = (act == kActSoftcap || act == kActSilu);
+        const dim3 dn_grid(static_cast<unsigned>(use_half_warp ? (H / 8) : (H / 4)),
+                           static_cast<unsigned>(T));
         auto launch_t1_down = [&]<typename OutT, bool HalfWarp, bool HasShared, bool FastF16,
                                   bool IsMx>() {
             ARBI_PDL_LAUNCH(
@@ -178,7 +244,7 @@ void w4a16_moe_decode(
                 weights.data_ptr<float>(), w2_code.data_ptr<uint8_t>(),
                 w2_scale.data_ptr<uint8_t>(), w2_gs_ptr, w2_groups, h_ptr,
                 reinterpret_cast<const OutT*>(shared_ptr),
-                reinterpret_cast<OutT*>(out.data_ptr()), top_k, E, inter, H);
+                reinterpret_cast<OutT*>(out.data_ptr()), top_k, E, inter, H, sh);
         };
         auto dispatch_t1_down_mx = [&]<typename OutT, bool IsMx>() {
             if (use_half_warp) {
@@ -334,7 +400,7 @@ void w4a16_moe_decode(
 
 }  // namespace arbi_streamk_nvfp4
 
-void w4a16_moe_decode_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t, double, double, int64_t) {}
+void w4a16_moe_decode_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&, const at::Tensor&, const at::Tensor&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t, double, double, int64_t, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&) {}
 
 TORCH_LIBRARY_FRAGMENT(arbi_kernels, m)
 {
@@ -343,7 +409,10 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m)
         "Tensor w13_scale, Tensor? w13_gs, Tensor w2_code, Tensor w2_scale, Tensor? w2_gs, "
         "Tensor? shared, Tensor(a!) i32_scratch, Tensor(b!) x_f16_buf, Tensor(c!) h_mid_buf, "
         "Tensor(d!) slot_out_buf, Tensor(e!) tickets, Tensor(f!) out, "
-        "int act=0, float p0=0.0, float p1=0.0, int fmt=0) -> ()");
+        "int act=0, float p0=0.0, float p1=0.0, int fmt=0, "
+        "Tensor? sh_w13_code=None, Tensor? sh_w13_scale=None, Tensor? sh_w13_gs=None, "
+        "Tensor? sh_w2_code=None, Tensor? sh_w2_scale=None, Tensor? sh_w2_gs=None, "
+        "Tensor? sh_gate_weight=None) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m)
