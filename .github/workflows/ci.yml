@@ -83,6 +83,7 @@ jobs:
               "#include \"$(basename "${hdr}")\"" \
               | g++ -std=c++20 -x c++ \
                   -I /usr/local/cuda/include \
+                  -I csrc \
                   -I csrc/format \
                   -D__host__= \
                   -D__device__= \
