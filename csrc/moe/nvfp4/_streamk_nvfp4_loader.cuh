@@ -1293,7 +1293,8 @@ template <
     int WarpsM,
     int WarpsN,
     bool FusedGateUp = false,
-    typename Policy = MmaPolicyNvFp4>
+    typename Policy = MmaPolicyNvFp4,
+    bool ZeroAcc = true>
 __device__ __forceinline__ void streamk_nvfp4_reg_k_slice(
     const uint8_t* __restrict__ a_code,
     const uint8_t* __restrict__ a_scale,
@@ -1335,14 +1336,16 @@ __device__ __forceinline__ void streamk_nvfp4_reg_k_slice(
     static_assert(TileN % kRowsPerIter == 0, "TileN must divide kNumThreads / 4");
 
     // Zero warp accumulators.
-    #pragma unroll
-    for (int m = 0; m < kMPerWarp; ++m) {
+    if constexpr (ZeroAcc) {
         #pragma unroll
-        for (int nb = 0; nb < kNBlksPerWarp; ++nb) {
-            acc[m][nb][0] = 0.0f;
-            acc[m][nb][1] = 0.0f;
-            acc[m][nb][2] = 0.0f;
-            acc[m][nb][3] = 0.0f;
+        for (int m = 0; m < kMPerWarp; ++m) {
+            #pragma unroll
+            for (int nb = 0; nb < kNBlksPerWarp; ++nb) {
+                acc[m][nb][0] = 0.0f;
+                acc[m][nb][1] = 0.0f;
+                acc[m][nb][2] = 0.0f;
+                acc[m][nb][3] = 0.0f;
+            }
         }
     }
 

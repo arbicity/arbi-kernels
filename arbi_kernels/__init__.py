@@ -15,7 +15,7 @@ from arbi_kernels.format import (
 )
 from arbi_kernels.hooks import DispatchHooks
 from arbi_kernels.linear import linear_forward, prep_h128_int8
-from arbi_kernels.moe import moe_forward
+from arbi_kernels.moe import moe_forward, nvfp4_moe_prefill
 
 __all__ = [
     "FORMAT_VERSION",
@@ -24,6 +24,7 @@ __all__ = [
     "has_cuda_extension",
     "linear_forward",
     "moe_forward",
+    "nvfp4_moe_prefill",
     "prep_h128_int8",
 ]
 

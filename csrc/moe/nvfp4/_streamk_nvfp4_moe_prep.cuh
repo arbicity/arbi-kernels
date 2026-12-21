@@ -338,19 +338,24 @@ __device__ __forceinline__ float prep_cta_max(float v, float* sh)
 
 // ---------------------------------------------------------------------------
 // 3. Fused NVFP4 Quantize + Optional Expert-Slot Scatter Kernel (PDL-chained)
+//    Terms == 1: single E2M1 plane [out_rows, K/2] + [out_rows, K/16].
+//    Terms == 2: two residual E2M1 planes [2, out_rows, K/2] + [2, out_rows, K/16]
+//                sharing the per-row global scale out_gs [out_rows] (~8-bit acts).
 // ---------------------------------------------------------------------------
-template <typename SrcT, bool IsScatter, int MaxThreads>
+template <typename SrcT, bool IsScatter, int MaxThreads, int Terms = 1>
 __global__ __launch_bounds__(MaxThreads) void streamk_nvfp4_quant_kernel(
     const SrcT* __restrict__ x,
     int K,
     const int32_t* __restrict__ slot_pos,  // [T * top_k] when IsScatter, else nullptr
     int top_k,
     const int32_t* __restrict__ valid_rows_ptr,  // optional &expert_offsets[n_experts] when !IsScatter
+    int out_rows,
     uint8_t* __restrict__ out_code,
     uint8_t* __restrict__ out_scale,
     float* __restrict__ out_gs,
     bool search)
 {
+    static_assert(Terms == 1 || Terms == 2, "Terms must be 1 or 2");
     __shared__ float sh_max[32];
     __shared__ int sh_pos[32];
 
@@ -390,6 +395,8 @@ __global__ __launch_bounds__(MaxThreads) void streamk_nvfp4_quant_kernel(
 
     uint64_t packed8 = 0ull;
     uint8_t sb_u8 = 0u;
+    uint64_t packed8_1 = 0ull;
+    uint8_t sb_u8_1 = 0u;
     if (mine) {
         const float inv_gs = 1.0f / gs;
         const float want = blk_amax * inv_gs / 6.0f;
@@ -404,6 +411,7 @@ __global__ __launch_bounds__(MaxThreads) void streamk_nvfp4_quant_kernel(
                 const float e_lo = prep_e2m1_err16(v, lower, 1.0f / lower, &packed_lo);
                 if (e_lo < e_hi) {
                     --sb;
+                    step = lower;
                     packed8 = packed_lo;
                 }
             }
@@ -416,10 +424,50 @@ __global__ __launch_bounds__(MaxThreads) void streamk_nvfp4_quant_kernel(
             packed8 = *reinterpret_cast<const uint64_t*>(bytes);
         }
         sb_u8 = static_cast<uint8_t>(inv != 0.0f ? sb : 0);
+
+        if constexpr (Terms == 2) {
+            float r_amax = 0.0f;
+            if (inv != 0.0f && step > 0.0f) {
+                const uint8_t* bytes0 = reinterpret_cast<const uint8_t*>(&packed8);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float2 q = prep_cvt_e2m1x2_to_f32x2(bytes0[i]);
+                    v[2 * i] -= q.x * step;
+                    v[2 * i + 1] -= q.y * step;
+                    r_amax = fmaxf(r_amax, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+                }
+            }
+            const float want1 = r_amax * inv_gs / 6.0f;
+            int sb1 = prep_ue4m3_ceil(want1);
+            float step1 = prep_ue4m3_value(sb1) * gs;
+            const float inv1 = (r_amax > 0.0f && step1 != 0.0f) ? (1.0f / step1) : 0.0f;
+            if (search && r_amax > 0.0f && sb1 > 1) {
+                const float e_hi1 = prep_e2m1_err16(v, step1, inv1, &packed8_1);
+                const float lower1 = prep_ue4m3_value(sb1 - 1) * gs;
+                if (lower1 > 0.0f) {
+                    uint64_t packed_lo1 = 0ull;
+                    const float e_lo1 = prep_e2m1_err16(v, lower1, 1.0f / lower1, &packed_lo1);
+                    if (e_lo1 < e_hi1) {
+                        --sb1;
+                        packed8_1 = packed_lo1;
+                    }
+                }
+            } else if (inv1 != 0.0f) {
+                uint8_t bytes1[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    bytes1[i] = prep_cvt_f32x2_to_e2m1x2(v[2 * i] * inv1, v[2 * i + 1] * inv1);
+                }
+                packed8_1 = *reinterpret_cast<const uint64_t*>(bytes1);
+            }
+            sb_u8_1 = static_cast<uint8_t>(inv1 != 0.0f ? sb1 : 0);
+        }
     }
 
     const size_t code_stride = static_cast<size_t>(K >> 1);
     const size_t scale_stride = static_cast<size_t>(n_blocks);
+    const size_t code_plane_stride = static_cast<size_t>(out_rows) * code_stride;
+    const size_t scale_plane_stride = static_cast<size_t>(out_rows) * scale_stride;
 
     if constexpr (IsScatter) {
         for (int k = 0; k < top_k; ++k) {
@@ -429,6 +477,13 @@ __global__ __launch_bounds__(MaxThreads) void streamk_nvfp4_quant_kernel(
                     reinterpret_cast<uint64_t*>(
                         out_code + static_cast<size_t>(pos) * code_stride)[b] = packed8;
                     out_scale[static_cast<size_t>(pos) * scale_stride + b] = sb_u8;
+                    if constexpr (Terms == 2) {
+                        reinterpret_cast<uint64_t*>(
+                            out_code + code_plane_stride +
+                            static_cast<size_t>(pos) * code_stride)[b] = packed8_1;
+                        out_scale[scale_plane_stride + static_cast<size_t>(pos) * scale_stride + b] =
+                            sb_u8_1;
+                    }
                 }
                 if (b == 0) {
                     out_gs[pos] = gs;
@@ -440,6 +495,13 @@ __global__ __launch_bounds__(MaxThreads) void streamk_nvfp4_quant_kernel(
             reinterpret_cast<uint64_t*>(out_code + static_cast<size_t>(row) * code_stride)[b] =
                 packed8;
             out_scale[static_cast<size_t>(row) * scale_stride + b] = sb_u8;
+            if constexpr (Terms == 2) {
+                reinterpret_cast<uint64_t*>(
+                    out_code + code_plane_stride + static_cast<size_t>(row) * code_stride)[b] =
+                    packed8_1;
+                out_scale[scale_plane_stride + static_cast<size_t>(row) * scale_stride + b] =
+                    sb_u8_1;
+            }
         }
         if (b == 0) {
             out_gs[row] = gs;
