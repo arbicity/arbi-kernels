@@ -369,3 +369,171 @@ def moe_forward(
     if shared is not None:
         out = out + shared.float()
     return out.to(x.dtype)
+
+
+_NVFP4_MOE_WS_POOL: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _nvfp4_moe_workspace(
+    device: torch.device, grid_ctas: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (str(device), grid_ctas)
+    ws = _NVFP4_MOE_WS_POOL.get(key)
+    if ws is not None:
+        return ws
+    partial_acc = torch.empty((2 * grid_ctas, 128 * 256), dtype=torch.float32, device=device)
+    tree_counters = torch.zeros((16 * grid_ctas,), dtype=torch.int32, device=device)
+    tree_slots = torch.zeros((4 * grid_ctas,), dtype=torch.int32, device=device)
+    ws = (partial_acc, tree_counters, tree_slots)
+    _NVFP4_MOE_WS_POOL[key] = ws
+    return ws
+
+
+def _nvfp4_select_tile_m(slots: int, n_exp: int) -> int:
+    avg_m = slots / max(1, n_exp)
+    if avg_m <= 32.0:
+        return 32
+    if avg_m <= 64.0:
+        return 64
+    return 128
+
+
+@torch.no_grad()
+def nvfp4_moe_prefill(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13_code: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w13_gs: torch.Tensor | None,
+    w2_code: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w2_gs: torch.Tensor | None,
+    *,
+    terms: int = 2,
+    search: bool = True,
+    shared: torch.Tensor | None = None,
+    softcap: tuple[float, float] | None = None,
+    tile_m: int | None = None,
+) -> torch.Tensor:
+    """Blackwell sm_120+ 3D-TMA WarpSpec NVFP4 gated MoE prefill.
+
+    Defaults to ``terms=2`` (2-term residual E2M1 activation quantization, ~8-bit
+    activation precision with single weight load per K-tile). Set ``terms=1`` for
+    single-term W4A4 opt-in.
+    """
+    if terms not in (1, 2):
+        raise ValueError(f"nvfp4_moe_prefill: terms must be 1 or 2, got {terms}")
+    ops = get_cuda_ops()
+    if ops is None or not hasattr(ops, "nvfp4_moe_gemm"):
+        raise RuntimeError("nvfp4_moe_prefill requires the compiled arbi_kernels CUDA extension")
+
+    m_tokens, hidden = int(x.shape[0]), int(x.shape[1])
+    top_k = int(topk_ids.shape[-1])
+    n_exp = int(w13_code.shape[0])
+    inter = int(w2_code.shape[2]) * 2
+    slots = m_tokens * top_k
+    dev = x.device
+    if m_tokens == 0 or slots == 0:
+        out = torch.zeros((m_tokens, hidden), dtype=x.dtype, device=dev)
+        return out if shared is None else out.copy_(shared)
+
+    expert_offsets = torch.empty((n_exp + 1,), dtype=torch.int32, device=dev)
+    slot_pos = torch.empty((slots,), dtype=torch.int32, device=dev)
+    sorted_tok = torch.empty((slots,), dtype=torch.int32, device=dev)
+    sorted_w = torch.empty((slots,), dtype=torch.float32, device=dev)
+    ops.nvfp4_moe_route_sort(
+        topk_ids.contiguous(),
+        topk_weights.contiguous(),
+        n_exp,
+        expert_offsets,
+        slot_pos,
+        sorted_tok,
+        sorted_w,
+    )
+
+    a1_code_shape = (2, slots, hidden // 2) if terms == 2 else (slots, hidden // 2)
+    a1_scale_shape = (2, slots, hidden // 16) if terms == 2 else (slots, hidden // 16)
+    a1_code = torch.empty(a1_code_shape, dtype=torch.uint8, device=dev)
+    a1_scale = torch.empty(a1_scale_shape, dtype=torch.uint8, device=dev)
+    a1_gs = torch.empty((slots,), dtype=torch.float32, device=dev)
+    ops.nvfp4_quant_scatter(
+        x.contiguous(), slot_pos, top_k, a1_code, a1_scale, a1_gs, bool(search), int(terms)
+    )
+
+    sm_count = int(torch.cuda.get_device_properties(dev).multi_processor_count)
+    tm = _nvfp4_select_tile_m(slots, n_exp) if tile_m is None else int(tile_m)
+    partial_acc, tree_counters, tree_slots = _nvfp4_moe_workspace(dev, sm_count)
+
+    if softcap is not None:
+        ep1, p0, p1 = 3, float(softcap[0]), float(softcap[1])
+        mid = torch.empty((slots, inter), dtype=torch.bfloat16, device=dev)
+    else:
+        ep1, p0, p1 = 4, 0.0, 0.0
+        mid = torch.empty((slots, inter), dtype=torch.float32, device=dev)
+
+    ops.nvfp4_moe_gemm(
+        a1_code,
+        a1_scale,
+        a1_gs,
+        w13_code.contiguous(),
+        w13_scale.view(torch.uint8).contiguous(),
+        None if w13_gs is None else w13_gs.to(torch.float32).contiguous(),
+        expert_offsets,
+        sorted_tok,
+        sorted_w,
+        mid,
+        partial_acc,
+        tree_counters,
+        tree_slots,
+        tm,
+        256,
+        128,
+        sm_count,
+        ep1,
+        0,
+        p0,
+        p1,
+        None,
+        int(terms),
+    )
+
+    a2_code_shape = (2, slots, inter // 2) if terms == 2 else (slots, inter // 2)
+    a2_scale_shape = (2, slots, inter // 16) if terms == 2 else (slots, inter // 16)
+    a2_code = torch.empty(a2_code_shape, dtype=torch.uint8, device=dev)
+    a2_scale = torch.empty(a2_scale_shape, dtype=torch.uint8, device=dev)
+    a2_gs = torch.empty((slots,), dtype=torch.float32, device=dev)
+    ops.nvfp4_quant_rows(mid, expert_offsets, a2_code, a2_scale, a2_gs, bool(search), int(terms))
+
+    y_bf16 = torch.empty((slots, hidden), dtype=torch.bfloat16, device=dev)
+    ops.nvfp4_moe_gemm(
+        a2_code,
+        a2_scale,
+        a2_gs,
+        w2_code.contiguous(),
+        w2_scale.view(torch.uint8).contiguous(),
+        None if w2_gs is None else w2_gs.to(torch.float32).contiguous(),
+        expert_offsets,
+        sorted_tok,
+        sorted_w,
+        y_bf16,
+        partial_acc,
+        tree_counters,
+        tree_slots,
+        tm,
+        256,
+        128,
+        sm_count,
+        0,
+        0,
+        0.0,
+        0.0,
+        None,
+        int(terms),
+    )
+
+    out_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    out = torch.empty((m_tokens, hidden), dtype=out_dtype, device=dev)
+    sh_c = None if shared is None else shared.to(out_dtype).contiguous()
+    ops.nvfp4_moe_combine(y_bf16, slot_pos, topk_weights.contiguous(), sh_c, out)
+    return out if out.dtype == x.dtype else out.to(x.dtype)

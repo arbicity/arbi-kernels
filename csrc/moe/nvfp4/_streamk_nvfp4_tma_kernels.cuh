@@ -149,7 +149,8 @@ template <
     int WarpsN,
     int MinBlocks,
     int EpilogueMode,
-    typename Policy = MmaPolicyNvFp4>
+    typename Policy = MmaPolicyNvFp4,
+    int Terms = 1>
 __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks) streamk_nvfp4_moe_reg_kernel(
     const uint8_t* __restrict__ a_code,
     const uint8_t* __restrict__ a_scale,
@@ -179,14 +180,23 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks) streamk_nvfp4_
     arbi_pdl_wait();
 
     constexpr bool kFused = (EpilogueMode == 1 || EpilogueMode == 3 || EpilogueMode == 4);
+    const int64_t a_code_plane_stride = static_cast<int64_t>(M_total) * ld_code;
+    const int64_t a_scale_plane_stride = static_cast<int64_t>(M_total) * ld_scale;
     auto run_slice = [&](const MoeUnit& unit, int k0, int k1,
                          float (&acc)[TileM / (WarpsM * 16)][TileN / (WarpsN * 8)][4]) {
         const uint8_t* wc_e = w_code + static_cast<int64_t>(unit.expert_id) * code_e_stride;
         const uint8_t* ws_e = w_scale + static_cast<int64_t>(unit.expert_id) * scale_e_stride;
-        streamk_nvfp4_reg_k_slice<TileM, TileN, Stages, WarpsM, WarpsN, kFused, Policy>(
+        streamk_nvfp4_reg_k_slice<TileM, TileN, Stages, WarpsM, WarpsN, kFused, Policy, true>(
             a_code, a_scale, wc_e, ws_e, ld_code, ld_scale,
             unit.tok_offset + unit.m_start, unit.m_end - unit.m_start,
             unit.n_tile, N, K, k0, k1, smem, acc);
+        if constexpr (Terms == 2) {
+            __syncthreads();
+            streamk_nvfp4_reg_k_slice<TileM, TileN, Stages, WarpsM, WarpsN, kFused, Policy, false>(
+                a_code + a_code_plane_stride, a_scale + a_scale_plane_stride, wc_e, ws_e, ld_code,
+                ld_scale, unit.tok_offset + unit.m_start, unit.m_end - unit.m_start, unit.n_tile, N,
+                K, k0, k1, smem, acc);
+        }
     };
 
     if constexpr (EpilogueMode == 0) {
@@ -652,7 +662,12 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_dense_kernel(
 // 3-stage inter-unit TMA overlap, adaptive per-unit 32/64/128 M-bucketing,
 // and PDL (arbi_pdl_wait / arbi_pdl_release).
 // ---------------------------------------------------------------------------
-template <int TileM, bool UseWScaleTma, int EpilogueMode, typename Policy = MmaPolicyNvFp4>
+template <
+    int TileM,
+    bool UseWScaleTma,
+    int EpilogueMode,
+    typename Policy = MmaPolicyNvFp4,
+    int Terms = 1>
 __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
     const __grid_constant__ NvFp4TmaDesc a_code_desc,
     const __grid_constant__ NvFp4TmaDesc a_code_desc_32,
@@ -681,6 +696,9 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
     constexpr int kProdThreads = 128;
     constexpr int kMPerWarp = TileM / 32;  // 1 for 32, 2 for 64, 4 for 128
     constexpr bool kFused = (EpilogueMode == 1 || EpilogueMode == 3 || EpilogueMode == 4);
+    constexpr bool kTwoTerm = (Terms == 2);
+    static_assert(Terms == 1 || Terms == 2, "Terms must be 1 or 2");
+    static_assert(!(kTwoTerm && Policy::kIsW4A8), "Terms=2 is for NVFP4/MXFP4, not W4A8");
     constexpr int kScaleBytesStage = Policy::kScaleBytesPerStage128;
     constexpr int kWsStagesPerTma = Policy::kWsStagesPerTma;
     constexpr int kWsMask = kWsStagesPerTma - 1;
@@ -743,6 +761,7 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
     }
 
     const int ld_scale = K >> Policy::kScaleShift;
+    const int64_t a_scale_plane_stride = static_cast<int64_t>(M_total) * ld_scale;
     const int pair = kFused ? (N >> 1) : kCH;
     const int half2 = kFused ? pair : kCH;
     const int64_t scale_e_stride = static_cast<int64_t>(N) * ld_scale;
@@ -799,18 +818,20 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
             const int wn1 = n0 + half2 + tid;
 
             #pragma unroll 1
-            for (int ks = 0; ks < k_tiles; ++ks) {
+            for (int ks2 = 0; ks2 < k_tiles * Terms; ++ks2) {
+                const int ks = kTwoTerm ? (ks2 >> 1) : ks2;
+                const int term = kTwoTerm ? (ks2 & 1) : 0;
                 const int stage = g_ks % kNS;
                 tma_mbar_wait(&sh.empty[stage], 1u ^ ((g_ks / kNS) & 1u));
-                const bool load_b = (!Policy::kIsW4A8) || ((ks & 1) == 0);
+                const bool load_b = kTwoTerm ? (term == 0) : ((!Policy::kIsW4A8) || ((ks & 1) == 0));
                 int b_slot = stage;
-                if constexpr (Policy::kIsW4A8) {
+                if constexpr (kTwoTerm || Policy::kIsW4A8) {
                     if (load_b) {
                         b_slot = b_seq % kNS;
                         ++b_seq;
                     }
                 }
-                const bool load_ws = UseWScaleTma && ((ks & kWsMask) == 0);
+                const bool load_ws = UseWScaleTma && (term == 0) && ((ks & kWsMask) == 0);
                 int sc_slot = 0;
                 if (load_ws) {
                     sc_slot = ws_seq & 3;
@@ -822,7 +843,8 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
                     tma_mbar_expect_tx(
                         &sh.full[stage],
                         tx_a + (load_b ? kTxBCode : 0u) + (load_ws ? kTxBScale : 0u));
-                    tma_load_3d(sh.a_codes[stage], ac_use, ks * 64, row_base, 0, &sh.full[stage]);
+                    tma_load_3d(
+                        sh.a_codes[stage], ac_use, ks * 64, row_base, term, &sh.full[stage]);
                     if (load_b) {
                         const int c0_b = Policy::kIsW4A8 ? ((ks & ~1) * 32) : (ks * 64);
                         tma_load_3d(
@@ -846,20 +868,24 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
                 if (a_sc_ok) {
                     copy_scale_stage<kScaleBytesStage>(
                         sh.a_scales[stage] + tid * kNvFp4ScaleSlotBytes,
-                        as_base + ks * kScaleBytesStage);
+                        as_base + (term ? a_scale_plane_stride : 0) + ks * kScaleBytesStage);
                 }
                 if constexpr (!UseWScaleTma) {
-                    if (tid < kTileN && wn0 < N) {
-                        copy_scale_stage<kScaleBytesStage>(
-                            sh.b_scales.cp[stage] + tid * kNvFp4ScaleSlotBytes,
-                            ws_e + static_cast<int64_t>(wn0) * ld_scale +
-                                ks * kScaleBytesStage);
-                    }
-                    if (wn1 < N) {
-                        copy_scale_stage<kScaleBytesStage>(
-                            sh.b_scales.cp[stage] + (tid + 128) * kNvFp4ScaleSlotBytes,
-                            ws_e + static_cast<int64_t>(wn1) * ld_scale +
-                                ks * kScaleBytesStage);
+                    if (load_b) {
+                        if (tid < kTileN && wn0 < N) {
+                            copy_scale_stage<kScaleBytesStage>(
+                                sh.b_scales.cp[kTwoTerm ? b_slot : stage] +
+                                    tid * kNvFp4ScaleSlotBytes,
+                                ws_e + static_cast<int64_t>(wn0) * ld_scale +
+                                    ks * kScaleBytesStage);
+                        }
+                        if (wn1 < N) {
+                            copy_scale_stage<kScaleBytesStage>(
+                                sh.b_scales.cp[kTwoTerm ? b_slot : stage] +
+                                    (tid + 128) * kNvFp4ScaleSlotBytes,
+                                ws_e + static_cast<int64_t>(wn1) * ld_scale +
+                                    ks * kScaleBytesStage);
+                        }
                     }
                 }
                 if constexpr (kScaleBytesStage >= 4) {
@@ -954,14 +980,16 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
         }
         if (live_cnt == 0) {
             #pragma unroll 1
-            for (int ks = 0; ks < k_tiles; ++ks) {
+            for (int ks2 = 0; ks2 < k_tiles * Terms; ++ks2) {
+                const int ks = kTwoTerm ? (ks2 >> 1) : ks2;
+                const int term = kTwoTerm ? (ks2 & 1) : 0;
                 const int stage = g_ks % kNS;
-                if constexpr (Policy::kIsW4A8) {
-                    if ((ks & 1) == 0) {
+                if constexpr (kTwoTerm || Policy::kIsW4A8) {
+                    if (kTwoTerm ? (term == 0) : ((ks & 1) == 0)) {
                         ++b_seq;
                     }
                 }
-                if (UseWScaleTma && ((ks & kWsMask) == 0)) {
+                if (UseWScaleTma && (term == 0) && ((ks & kWsMask) == 0)) {
                     ++ws_seq;
                 }
                 tma_mbar_wait(&sh.full[stage], (g_ks / kNS) & 1u);
@@ -978,16 +1006,18 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
                 [[maybe_unused]] int sc_slot = (ws_seq > 0) ? ((ws_seq - 1) & 3) : 0;
                 [[maybe_unused]] int b_slot = (b_seq > 0) ? ((b_seq - 1) % kNS) : 0;
                 #pragma unroll 1
-                for (int ks = 0; ks < k_tiles; ++ks) {
+                for (int ks2 = 0; ks2 < k_tiles * Terms; ++ks2) {
+                    const int ks = kTwoTerm ? (ks2 >> 1) : ks2;
+                    const int term = kTwoTerm ? (ks2 & 1) : 0;
                     const int stage = g_ks % kNS;
-                    if constexpr (Policy::kIsW4A8) {
-                        if ((ks & 1) == 0) {
+                    if constexpr (kTwoTerm || Policy::kIsW4A8) {
+                        if (kTwoTerm ? (term == 0) : ((ks & 1) == 0)) {
                             b_slot = b_seq % kNS;
                             ++b_seq;
                         }
                     }
                     if constexpr (UseWScaleTma) {
-                        if ((ks & kWsMask) == 0) {
+                        if ((term == 0) && ((ks & kWsMask) == 0)) {
                             sc_slot = ws_seq & 3;
                             ++ws_seq;
                         }
@@ -995,7 +1025,7 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
                     tma_mbar_wait(&sh.full[stage], (g_ks / kNS) & 1u);
                     const uint32_t a_base = smem_u32addr(sh.a_codes[stage]);
                     const uint32_t b_base_sm =
-                        smem_u32addr(sh.b_codes[Policy::kIsW4A8 ? b_slot : stage]);
+                        smem_u32addr(sh.b_codes[(kTwoTerm || Policy::kIsW4A8) ? b_slot : stage]);
 
                     #pragma unroll
                     for (int s = 0; s < 2; ++s) {
@@ -1021,7 +1051,7 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
                                 sfb1[p] =
                                     Policy::load_scale_step(bs_sc + (b_base[p] + 8 + g) * 16, s);
                             } else {
-                                const uint8_t* bs_sc = sh.b_scales.cp[stage];
+                                const uint8_t* bs_sc = sh.b_scales.cp[kTwoTerm ? b_slot : stage];
                                 sfb0[p] = Policy::load_scale_step(
                                     bs_sc + (b_base[p] + g) * kNvFp4ScaleSlotBytes, s);
                                 sfb1[p] = Policy::load_scale_step(
@@ -1109,7 +1139,12 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
 //   - PDL (griddepcontrol.wait / launch_dependents) to overlap w2 prologue with w13 epilogue.
 //   - 1-line Policy template switch for NVFP4 (ue4m3/16) vs MXFP4 (ue8m0/32).
 // ---------------------------------------------------------------------------
-template <int TileM, bool UseWScaleTma, int EpilogueMode, typename Policy = MmaPolicyNvFp4>
+template <
+    int TileM,
+    bool UseWScaleTma,
+    int EpilogueMode,
+    typename Policy = MmaPolicyNvFp4,
+    int Terms = 1>
 __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
     const __grid_constant__ NvFp4TmaDesc a_code_desc,
     const __grid_constant__ NvFp4TmaDesc a_code_desc_32,
@@ -1139,6 +1174,9 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
     constexpr int kProdThreads = 128;
     constexpr int kMPerWarp = TileM / 32;  // 1 for 32, 2 for 64, 4 for 128
     constexpr bool kFused = (EpilogueMode == 1 || EpilogueMode == 3 || EpilogueMode == 4);
+    constexpr bool kTwoTerm = (Terms == 2);
+    static_assert(Terms == 1 || Terms == 2, "Terms must be 1 or 2");
+    static_assert(!(kTwoTerm && Policy::kIsW4A8), "Terms=2 is for NVFP4/MXFP4, not W4A8");
     constexpr int kScaleBytesStage = Policy::kScaleBytesPerStage128;
     constexpr int kWsStagesPerTma = Policy::kWsStagesPerTma;
     constexpr int kWsMask = kWsStagesPerTma - 1;
@@ -1219,6 +1257,7 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
     if (whole_unit_dp) {
         const int P_dp = max_p;
         const int ld_scale = K >> Policy::kScaleShift;
+        const int64_t a_scale_plane_stride = static_cast<int64_t>(M_total) * ld_scale;
         const int pair = kFused ? (N >> 1) : kCH;
         const int half2 = kFused ? pair : kCH;
         const int64_t scale_e_stride = static_cast<int64_t>(N) * ld_scale;
@@ -1275,18 +1314,21 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
                 const int wn1 = n0 + half2 + tid;
 
                 #pragma unroll 1
-                for (int ks = 0; ks < k_tiles; ++ks) {
+                for (int ks2 = 0; ks2 < k_tiles * Terms; ++ks2) {
+                    const int ks = kTwoTerm ? (ks2 >> 1) : ks2;
+                    const int term = kTwoTerm ? (ks2 & 1) : 0;
                     const int stage = g_ks % kNS;
                     tma_mbar_wait(&sh.empty[stage], 1u ^ ((g_ks / kNS) & 1u));
-                    const bool load_b = (!Policy::kIsW4A8) || ((ks & 1) == 0);
+                    const bool load_b =
+                        kTwoTerm ? (term == 0) : ((!Policy::kIsW4A8) || ((ks & 1) == 0));
                     int b_slot = stage;
-                    if constexpr (Policy::kIsW4A8) {
+                    if constexpr (kTwoTerm || Policy::kIsW4A8) {
                         if (load_b) {
                             b_slot = b_seq % kNS;
                             ++b_seq;
                         }
                     }
-                    const bool load_ws = UseWScaleTma && ((ks & kWsMask) == 0);
+                    const bool load_ws = UseWScaleTma && (term == 0) && ((ks & kWsMask) == 0);
                     int sc_slot = 0;
                     if (load_ws) {
                         sc_slot = ws_seq & 3;
@@ -1299,7 +1341,7 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
                             &sh.full[stage],
                             tx_a + (load_b ? kTxBCode : 0u) + (load_ws ? kTxBScale : 0u));
                         tma_load_3d(
-                            sh.a_codes[stage], ac_use, ks * 64, row_base, 0, &sh.full[stage]);
+                            sh.a_codes[stage], ac_use, ks * 64, row_base, term, &sh.full[stage]);
                         if (load_b) {
                             const int c0_b = Policy::kIsW4A8 ? ((ks & ~1) * 32) : (ks * 64);
                             tma_load_3d(
@@ -1323,20 +1365,24 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
                     if (a_sc_ok) {
                         copy_scale_stage<kScaleBytesStage>(
                             sh.a_scales[stage] + tid * kNvFp4ScaleSlotBytes,
-                            as_base + ks * kScaleBytesStage);
+                            as_base + (term ? a_scale_plane_stride : 0) + ks * kScaleBytesStage);
                     }
                     if constexpr (!UseWScaleTma) {
-                        if (wn0 < N) {
-                            copy_scale_stage<kScaleBytesStage>(
-                                sh.b_scales.cp[stage] + tid * kNvFp4ScaleSlotBytes,
-                                ws_e + static_cast<int64_t>(wn0) * ld_scale +
-                                    ks * kScaleBytesStage);
-                        }
-                        if (wn1 < N) {
-                            copy_scale_stage<kScaleBytesStage>(
-                                sh.b_scales.cp[stage] + (tid + 128) * kNvFp4ScaleSlotBytes,
-                                ws_e + static_cast<int64_t>(wn1) * ld_scale +
-                                    ks * kScaleBytesStage);
+                        if (load_b) {
+                            if (wn0 < N) {
+                                copy_scale_stage<kScaleBytesStage>(
+                                    sh.b_scales.cp[kTwoTerm ? b_slot : stage] +
+                                        tid * kNvFp4ScaleSlotBytes,
+                                    ws_e + static_cast<int64_t>(wn0) * ld_scale +
+                                        ks * kScaleBytesStage);
+                            }
+                            if (wn1 < N) {
+                                copy_scale_stage<kScaleBytesStage>(
+                                    sh.b_scales.cp[kTwoTerm ? b_slot : stage] +
+                                        (tid + 128) * kNvFp4ScaleSlotBytes,
+                                    ws_e + static_cast<int64_t>(wn1) * ld_scale +
+                                        ks * kScaleBytesStage);
+                            }
                         }
                     }
                     if constexpr (kScaleBytesStage >= 4) {
@@ -1439,14 +1485,16 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
             }
             if (live_cnt == 0) {
                 #pragma unroll 1
-                for (int ks = 0; ks < k_tiles; ++ks) {
+                for (int ks2 = 0; ks2 < k_tiles * Terms; ++ks2) {
+                    const int ks = kTwoTerm ? (ks2 >> 1) : ks2;
+                    const int term = kTwoTerm ? (ks2 & 1) : 0;
                     const int stage = g_ks % kNS;
-                    if constexpr (Policy::kIsW4A8) {
-                        if ((ks & 1) == 0) {
+                    if constexpr (kTwoTerm || Policy::kIsW4A8) {
+                        if (kTwoTerm ? (term == 0) : ((ks & 1) == 0)) {
                             ++b_seq;
                         }
                     }
-                    if (UseWScaleTma && ((ks & kWsMask) == 0)) {
+                    if (UseWScaleTma && (term == 0) && ((ks & kWsMask) == 0)) {
                         ++ws_seq;
                     }
                     tma_mbar_wait(&sh.full[stage], (g_ks / kNS) & 1u);
@@ -1463,24 +1511,26 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
                     [[maybe_unused]] int sc_slot = (ws_seq > 0) ? ((ws_seq - 1) & 3) : 0;
                     [[maybe_unused]] int b_slot = (b_seq > 0) ? ((b_seq - 1) % kNS) : 0;
                     #pragma unroll 1
-                    for (int ks = 0; ks < k_tiles; ++ks) {
+                    for (int ks2 = 0; ks2 < k_tiles * Terms; ++ks2) {
+                        const int ks = kTwoTerm ? (ks2 >> 1) : ks2;
+                        const int term = kTwoTerm ? (ks2 & 1) : 0;
                         const int stage = g_ks % kNS;
-                        if constexpr (Policy::kIsW4A8) {
-                            if ((ks & 1) == 0) {
+                        if constexpr (kTwoTerm || Policy::kIsW4A8) {
+                            if (kTwoTerm ? (term == 0) : ((ks & 1) == 0)) {
                                 b_slot = b_seq % kNS;
                                 ++b_seq;
                             }
                         }
                         if constexpr (UseWScaleTma) {
-                            if ((ks & kWsMask) == 0) {
+                            if ((term == 0) && ((ks & kWsMask) == 0)) {
                                 sc_slot = ws_seq & 3;
                                 ++ws_seq;
                             }
                         }
                         tma_mbar_wait(&sh.full[stage], (g_ks / kNS) & 1u);
                         const uint32_t a_base = smem_u32addr(sh.a_codes[stage]);
-                        const uint32_t b_base_sm =
-                            smem_u32addr(sh.b_codes[Policy::kIsW4A8 ? b_slot : stage]);
+                        const uint32_t b_base_sm = smem_u32addr(
+                            sh.b_codes[(kTwoTerm || Policy::kIsW4A8) ? b_slot : stage]);
 
                         #pragma unroll
                         for (int s = 0; s < 2; ++s) {
@@ -1508,7 +1558,8 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
                                     sfb1[p] = Policy::load_scale_step(
                                         bs_sc + (b_base[p] + 8 + g) * 16, s);
                                 } else {
-                                    const uint8_t* bs_sc = sh.b_scales.cp[stage];
+                                    const uint8_t* bs_sc =
+                                        sh.b_scales.cp[kTwoTerm ? b_slot : stage];
                                     sfb0[p] = Policy::load_scale_step(
                                         bs_sc + (b_base[p] + g) * kNvFp4ScaleSlotBytes, s);
                                     sfb1[p] = Policy::load_scale_step(
@@ -1650,6 +1701,7 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
     __syncthreads();
 
     const int ld_scale = K >> Policy::kScaleShift;
+    const int64_t a_scale_plane_stride = static_cast<int64_t>(M_total) * ld_scale;
     const int pair = kFused ? (N >> 1) : kCH;
     const int half2 = kFused ? pair : kCH;
     const int64_t scale_e_stride = static_cast<int64_t>(N) * ld_scale;
@@ -1697,73 +1749,84 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
 
             #pragma unroll 1
             for (int ks = s0; ks < s1; ++ks) {
-                const int stage = g_ks % kNS;
-                tma_mbar_wait(&sh.empty[stage], 1u ^ ((g_ks / kNS) & 1u));
-                const bool load_b = (!Policy::kIsW4A8) || (ks == s0) || ((ks & 1) == 0);
-                int b_slot = stage;
-                if constexpr (Policy::kIsW4A8) {
-                    if (load_b) {
-                        b_slot = b_seq % kNS;
-                        ++b_seq;
-                    }
-                }
-                const bool load_ws = UseWScaleTma && ((ks == s0) || ((ks & kWsMask) == 0));
-                int sc_slot = 0;
-                if (load_ws) {
-                    sc_slot = ws_seq & 3;
-                    ++ws_seq;
-                }
-                if (tid == 0) {
-                    constexpr uint32_t kTxACode = static_cast<uint32_t>(TileM * 64);
-                    constexpr uint32_t kTxBCode = 2u * 128u * 64u;
-                    constexpr uint32_t kTxBScale = 2u * 128u * 16u;
-                    tma_mbar_expect_tx(
-                        &sh.full[stage],
-                        kTxACode + (load_b ? kTxBCode : 0u) + (load_ws ? kTxBScale : 0u));
-                    tma_load_3d(sh.a_codes[stage], ac_map, ks * 64, row_base, 0, &sh.full[stage]);
-                    if (load_b) {
-                        const int c0_b = Policy::kIsW4A8 ? ((ks & ~1) * 32) : (ks * 64);
-                        tma_load_3d(sh.b_codes[b_slot], wc_map, c0_b, n0, e, &sh.full[stage]);
-                        tma_load_3d(
-                            sh.b_codes[b_slot] + 128 * 64, wc_map, c0_b, n0 + half2, e,
-                            &sh.full[stage]);
-                    }
-                    if constexpr (UseWScaleTma) {
-                        if (load_ws) {
-                            const int c0_sc = (ks & ~kWsMask) * kScaleBytesStage;
-                            tma_load_3d(
-                                sh.b_scales.tma[sc_slot], ws_map, c0_sc, n0, e, &sh.full[stage]);
-                            tma_load_3d(
-                                sh.b_scales.tma[sc_slot] + 128 * 16, ws_map, c0_sc, n0 + half2, e,
-                                &sh.full[stage]);
+                #pragma unroll
+                for (int term = 0; term < Terms; ++term) {
+                    const int stage = g_ks % kNS;
+                    tma_mbar_wait(&sh.empty[stage], 1u ^ ((g_ks / kNS) & 1u));
+                    const bool load_b =
+                        kTwoTerm ? (term == 0) : ((!Policy::kIsW4A8) || (ks == s0) || ((ks & 1) == 0));
+                    int b_slot = stage;
+                    if constexpr (kTwoTerm || Policy::kIsW4A8) {
+                        if (load_b) {
+                            b_slot = b_seq % kNS;
+                            ++b_seq;
                         }
                     }
-                }
-                if (a_sc_ok) {
-                    copy_scale_stage<kScaleBytesStage>(
-                        sh.a_scales[stage] + tid * kNvFp4ScaleSlotBytes,
-                        as_base + ks * kScaleBytesStage);
-                }
-                if constexpr (!UseWScaleTma) {
-                    if (tid < kTileN && wn0 < N) {
-                        copy_scale_stage<kScaleBytesStage>(
-                            sh.b_scales.cp[stage] + tid * kNvFp4ScaleSlotBytes,
-                            ws_e + static_cast<int64_t>(wn0) * ld_scale +
-                                ks * kScaleBytesStage);
+                    const bool load_ws =
+                        UseWScaleTma && (term == 0) && ((ks == s0) || ((ks & kWsMask) == 0));
+                    int sc_slot = 0;
+                    if (load_ws) {
+                        sc_slot = ws_seq & 3;
+                        ++ws_seq;
                     }
-                    if (wn1 < N) {
-                        copy_scale_stage<kScaleBytesStage>(
-                            sh.b_scales.cp[stage] + (tid + 128) * kNvFp4ScaleSlotBytes,
-                            ws_e + static_cast<int64_t>(wn1) * ld_scale +
-                                ks * kScaleBytesStage);
+                    if (tid == 0) {
+                        constexpr uint32_t kTxACode = static_cast<uint32_t>(TileM * 64);
+                        constexpr uint32_t kTxBCode = 2u * 128u * 64u;
+                        constexpr uint32_t kTxBScale = 2u * 128u * 16u;
+                        tma_mbar_expect_tx(
+                            &sh.full[stage],
+                            kTxACode + (load_b ? kTxBCode : 0u) + (load_ws ? kTxBScale : 0u));
+                        tma_load_3d(
+                            sh.a_codes[stage], ac_map, ks * 64, row_base, term, &sh.full[stage]);
+                        if (load_b) {
+                            const int c0_b = Policy::kIsW4A8 ? ((ks & ~1) * 32) : (ks * 64);
+                            tma_load_3d(sh.b_codes[b_slot], wc_map, c0_b, n0, e, &sh.full[stage]);
+                            tma_load_3d(
+                                sh.b_codes[b_slot] + 128 * 64, wc_map, c0_b, n0 + half2, e,
+                                &sh.full[stage]);
+                        }
+                        if constexpr (UseWScaleTma) {
+                            if (load_ws) {
+                                const int c0_sc = (ks & ~kWsMask) * kScaleBytesStage;
+                                tma_load_3d(
+                                    sh.b_scales.tma[sc_slot], ws_map, c0_sc, n0, e,
+                                    &sh.full[stage]);
+                                tma_load_3d(
+                                    sh.b_scales.tma[sc_slot] + 128 * 16, ws_map, c0_sc, n0 + half2,
+                                    e, &sh.full[stage]);
+                            }
+                        }
                     }
+                    if (a_sc_ok) {
+                        copy_scale_stage<kScaleBytesStage>(
+                            sh.a_scales[stage] + tid * kNvFp4ScaleSlotBytes,
+                            as_base + (term ? a_scale_plane_stride : 0) + ks * kScaleBytesStage);
+                    }
+                    if constexpr (!UseWScaleTma) {
+                        if (load_b) {
+                            if (tid < kTileN && wn0 < N) {
+                                copy_scale_stage<kScaleBytesStage>(
+                                    sh.b_scales.cp[kTwoTerm ? b_slot : stage] +
+                                        tid * kNvFp4ScaleSlotBytes,
+                                    ws_e + static_cast<int64_t>(wn0) * ld_scale +
+                                        ks * kScaleBytesStage);
+                            }
+                            if (wn1 < N) {
+                                copy_scale_stage<kScaleBytesStage>(
+                                    sh.b_scales.cp[kTwoTerm ? b_slot : stage] +
+                                        (tid + 128) * kNvFp4ScaleSlotBytes,
+                                    ws_e + static_cast<int64_t>(wn1) * ld_scale +
+                                        ks * kScaleBytesStage);
+                            }
+                        }
+                    }
+                    if constexpr (kScaleBytesStage >= 4) {
+                        tma_cp_mbar_arrive(&sh.full[stage]);
+                    } else {
+                        tma_mbar_arrive(&sh.full[stage]);
+                    }
+                    ++g_ks;
                 }
-                if constexpr (kScaleBytesStage >= 4) {
-                    tma_cp_mbar_arrive(&sh.full[stage]);
-                } else {
-                    tma_mbar_arrive(&sh.full[stage]);
-                }
-                ++g_ks;
             }
 
             pos = p_u + s1;
@@ -1863,22 +1926,25 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
         if (live_cnt == 0) {
             #pragma unroll 1
             for (int ks = s0; ks < s1; ++ks) {
-                const int stage = g_ks % kNS;
-                if constexpr (Policy::kIsW4A8) {
-                    if ((ks == s0) || ((ks & 1) == 0)) {
-                        ++b_seq;
+                #pragma unroll
+                for (int term = 0; term < Terms; ++term) {
+                    const int stage = g_ks % kNS;
+                    if constexpr (kTwoTerm || Policy::kIsW4A8) {
+                        if (kTwoTerm ? (term == 0) : ((ks == s0) || ((ks & 1) == 0))) {
+                            ++b_seq;
+                        }
                     }
+                    if (UseWScaleTma && (term == 0) && ((ks == s0) || ((ks & kWsMask) == 0))) {
+                        ++ws_seq;
+                    }
+                    tma_mbar_wait(&sh.full[stage], (g_ks / kNS) & 1u);
+                    tma_fence_async_reads();
+                    __syncwarp();
+                    if (c_lane == 0) {
+                        tma_mbar_arrive(&sh.empty[stage]);
+                    }
+                    ++g_ks;
                 }
-                if (UseWScaleTma && ((ks == s0) || ((ks & kWsMask) == 0))) {
-                    ++ws_seq;
-                }
-                tma_mbar_wait(&sh.full[stage], (g_ks / kNS) & 1u);
-                tma_fence_async_reads();
-                __syncwarp();
-                if (c_lane == 0) {
-                    tma_mbar_arrive(&sh.empty[stage]);
-                }
-                ++g_ks;
             }
         } else {
             const auto run_live = [&](const auto lm_tag) {
@@ -1887,78 +1953,86 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
                 [[maybe_unused]] int b_slot = (b_seq > 0) ? ((b_seq - 1) % kNS) : 0;
                 #pragma unroll 1
                 for (int ks = s0; ks < s1; ++ks) {
-                    const int stage = g_ks % kNS;
-                    if constexpr (Policy::kIsW4A8) {
-                        if ((ks == s0) || ((ks & 1) == 0)) {
-                            b_slot = b_seq % kNS;
-                            ++b_seq;
-                        }
-                    }
-                    if constexpr (UseWScaleTma) {
-                        if ((ks == s0) || ((ks & kWsMask) == 0)) {
-                            sc_slot = ws_seq & 3;
-                            ++ws_seq;
-                        }
-                    }
-                    tma_mbar_wait(&sh.full[stage], (g_ks / kNS) & 1u);
-
-                    const uint32_t a_base = smem_u32addr(sh.a_codes[stage]);
-                    const uint32_t b_base_sm =
-                        smem_u32addr(sh.b_codes[Policy::kIsW4A8 ? b_slot : stage]);
-
                     #pragma unroll
-                    for (int s = 0; s < 2; ++s) {
-                        uint32_t bf[4][4];
-                        uint32_t sfb0[4], sfb1[4];
-                        #pragma unroll
-                        for (int p = 0; p < 4; ++p) {
-                            if constexpr (Policy::kIsW4A8) {
-                                uint32_t bf_raw_p[4];
-                                const uint32_t b_off_ks = (ks & 1) ? b_off[1] : b_off[0];
-                                nvfp4_ldmatrix_x4_u32(
-                                    bf_raw_p, b_base_sm + b_off_ks + b_base[p] * 64);
-                                Policy::unpack_b_quad(bf_raw_p[s], bf[p][0], bf[p][1]);
-                                Policy::unpack_b_quad(bf_raw_p[2 + s], bf[p][2], bf[p][3]);
-                            } else {
-                                nvfp4_ldmatrix_x4_u32(
-                                    bf[p], b_base_sm + b_off[s] + b_base[p] * 64);
-                            }
-                            if constexpr (UseWScaleTma) {
-                                const uint8_t* bs_sc =
-                                    sh.b_scales.tma[sc_slot] + ((ks & kWsMask) * kScaleBytesStage);
-                                sfb0[p] = Policy::load_scale_step(bs_sc + (b_base[p] + g) * 16, s);
-                                sfb1[p] =
-                                    Policy::load_scale_step(bs_sc + (b_base[p] + 8 + g) * 16, s);
-                            } else {
-                                const uint8_t* bs_sc = sh.b_scales.cp[stage];
-                                sfb0[p] = Policy::load_scale_step(
-                                    bs_sc + (b_base[p] + g) * kNvFp4ScaleSlotBytes, s);
-                                sfb1[p] = Policy::load_scale_step(
-                                    bs_sc + (b_base[p] + 8 + g) * kNvFp4ScaleSlotBytes, s);
+                    for (int term = 0; term < Terms; ++term) {
+                        const int stage = g_ks % kNS;
+                        if constexpr (kTwoTerm || Policy::kIsW4A8) {
+                            if (kTwoTerm ? (term == 0) : ((ks == s0) || ((ks & 1) == 0))) {
+                                b_slot = b_seq % kNS;
+                                ++b_seq;
                             }
                         }
+                        if constexpr (UseWScaleTma) {
+                            if ((term == 0) && ((ks == s0) || ((ks & kWsMask) == 0))) {
+                                sc_slot = ws_seq & 3;
+                                ++ws_seq;
+                            }
+                        }
+                        tma_mbar_wait(&sh.full[stage], (g_ks / kNS) & 1u);
+
+                        const uint32_t a_base = smem_u32addr(sh.a_codes[stage]);
+                        const uint32_t b_base_sm = smem_u32addr(
+                            sh.b_codes[(kTwoTerm || Policy::kIsW4A8) ? b_slot : stage]);
+
                         #pragma unroll
-                        for (int m_i = 0; m_i < kLM; ++m_i) {
-                            uint32_t af[4];
-                            nvfp4_ldmatrix_x4_u32(af, a_base + a_off[s] + m_i * 16 * 64);
-                            const uint32_t sfa_s = Policy::load_scale_step(
-                                sh.a_scales[stage] + (sfa_row + m_i * 16) * kNvFp4ScaleSlotBytes,
-                                s);
+                        for (int s = 0; s < 2; ++s) {
+                            uint32_t bf[4][4];
+                            uint32_t sfb0[4], sfb1[4];
                             #pragma unroll
                             for (int p = 0; p < 4; ++p) {
-                                Policy::mma_inplace(
-                                    acc[m_i][2 * p], af, bf[p][0], bf[p][1], sfa_s, sfb0[p]);
-                                Policy::mma_inplace(
-                                    acc[m_i][2 * p + 1], af, bf[p][2], bf[p][3], sfa_s, sfb1[p]);
+                                if constexpr (Policy::kIsW4A8) {
+                                    uint32_t bf_raw_p[4];
+                                    const uint32_t b_off_ks = (ks & 1) ? b_off[1] : b_off[0];
+                                    nvfp4_ldmatrix_x4_u32(
+                                        bf_raw_p, b_base_sm + b_off_ks + b_base[p] * 64);
+                                    Policy::unpack_b_quad(bf_raw_p[s], bf[p][0], bf[p][1]);
+                                    Policy::unpack_b_quad(bf_raw_p[2 + s], bf[p][2], bf[p][3]);
+                                } else {
+                                    nvfp4_ldmatrix_x4_u32(
+                                        bf[p], b_base_sm + b_off[s] + b_base[p] * 64);
+                                }
+                                if constexpr (UseWScaleTma) {
+                                    const uint8_t* bs_sc =
+                                        sh.b_scales.tma[sc_slot] +
+                                        ((ks & kWsMask) * kScaleBytesStage);
+                                    sfb0[p] =
+                                        Policy::load_scale_step(bs_sc + (b_base[p] + g) * 16, s);
+                                    sfb1[p] = Policy::load_scale_step(
+                                        bs_sc + (b_base[p] + 8 + g) * 16, s);
+                                } else {
+                                    const uint8_t* bs_sc =
+                                        sh.b_scales.cp[kTwoTerm ? b_slot : stage];
+                                    sfb0[p] = Policy::load_scale_step(
+                                        bs_sc + (b_base[p] + g) * kNvFp4ScaleSlotBytes, s);
+                                    sfb1[p] = Policy::load_scale_step(
+                                        bs_sc + (b_base[p] + 8 + g) * kNvFp4ScaleSlotBytes, s);
+                                }
+                            }
+                            #pragma unroll
+                            for (int m_i = 0; m_i < kLM; ++m_i) {
+                                uint32_t af[4];
+                                nvfp4_ldmatrix_x4_u32(af, a_base + a_off[s] + m_i * 16 * 64);
+                                const uint32_t sfa_s = Policy::load_scale_step(
+                                    sh.a_scales[stage] +
+                                        (sfa_row + m_i * 16) * kNvFp4ScaleSlotBytes,
+                                    s);
+                                #pragma unroll
+                                for (int p = 0; p < 4; ++p) {
+                                    Policy::mma_inplace(
+                                        acc[m_i][2 * p], af, bf[p][0], bf[p][1], sfa_s, sfb0[p]);
+                                    Policy::mma_inplace(
+                                        acc[m_i][2 * p + 1], af, bf[p][2], bf[p][3], sfa_s,
+                                        sfb1[p]);
+                                }
                             }
                         }
+                        tma_fence_async_reads();
+                        __syncwarp();
+                        if (c_lane == 0) {
+                            tma_mbar_arrive(&sh.empty[stage]);
+                        }
+                        ++g_ks;
                     }
-                    tma_fence_async_reads();
-                    __syncwarp();
-                    if (c_lane == 0) {
-                        tma_mbar_arrive(&sh.empty[stage]);
-                    }
-                    ++g_ks;
                 }
             };
             tma_with_live<kMPerWarp>(live_cnt, run_live);
@@ -2140,6 +2214,14 @@ inline void ensure_smem(KernelT kernel, int smem_bytes)
 
 // Cross-TU launch entry points (compiled in parallel by bake_units)
 bool launch_moe_tma_nvfp4(
+    const uint8_t* a_code, const uint8_t* a_scale, const float* a_gs,
+    const uint8_t* w_code, const uint8_t* w_scale, const float* w_gs,
+    const int32_t* expert_offsets, const int32_t* token_ids, const float* routing_weights,
+    __nv_bfloat16* out, int num_experts, int M_total, int N, int K, int w_groups,
+    int tile_m, int g_ctas, int epilogue_mode, float act_p0, float act_p1,
+    StreamkWorkspace ws, cudaStream_t stream);
+
+bool launch_moe_tma_nvfp4_t2(
     const uint8_t* a_code, const uint8_t* a_scale, const float* a_gs,
     const uint8_t* w_code, const uint8_t* w_scale, const float* w_gs,
     const int32_t* expert_offsets, const int32_t* token_ids, const float* routing_weights,

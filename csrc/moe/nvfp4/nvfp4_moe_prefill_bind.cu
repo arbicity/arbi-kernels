@@ -73,19 +73,24 @@ void moe_gemm(
     int64_t fmt,
     double act_p0,
     double act_p1,
-    const std::optional<at::Tensor>& out_scale = std::nullopt)
+    const std::optional<at::Tensor>& out_scale = std::nullopt,
+    int64_t terms = 1)
 {
     TORCH_CHECK(
         fmt == kFmtNvFp4 || fmt == kFmtMxFp4 || fmt == kFmtMxFp8 || fmt == kFmtMxFp4W4A8,
         "fmt must be 0 (NVFP4), 1 (MXFP4), 2 (MXFP8), or 3 (MXFP4_W4A8)");
+    TORCH_CHECK(terms == 1 || terms == 2, "nvfp4_moe_gemm: terms must be 1 or 2, got ", terms);
+    TORCH_CHECK(
+        terms == 1 || fmt == kFmtNvFp4,
+        "nvfp4_moe_gemm: terms=2 is currently supported for fmt=0 (NVFP4)");
     const int scale_block_k = (fmt == kFmtNvFp4) ? 16 : 32;
     const int a_vpb = (fmt == kFmtMxFp8 || fmt == kFmtMxFp4W4A8) ? 1 : 2;
     const int w_vpb = (fmt == kFmtMxFp8) ? 1 : 2;
 
     TORCH_CHECK(a_code.is_cuda() && a_code.is_contiguous() && a_code.dtype() == at::kByte,
-                "a_code must be contiguous CUDA uint8 [M_total, K/a_vpb]");
+                "a_code must be contiguous CUDA uint8 [M_total, K/a_vpb] (or [2, M_total, K/a_vpb] for terms=2)");
     TORCH_CHECK(a_scale.is_cuda() && a_scale.is_contiguous() && a_scale.dtype() == at::kByte,
-                "a_scale must be contiguous CUDA uint8 [M_total, K/block_k]");
+                "a_scale must be contiguous CUDA uint8 [M_total, K/block_k] (or [2, M_total, K/block_k] for terms=2)");
     TORCH_CHECK(w_code.is_cuda() && w_code.is_contiguous() && w_code.dtype() == at::kByte,
                 "w_code must be contiguous CUDA uint8 [E, N, K/w_vpb]");
     TORCH_CHECK(w_scale.is_cuda() && w_scale.is_contiguous() && w_scale.dtype() == at::kByte,
@@ -103,10 +108,22 @@ void moe_gemm(
     const int num_experts = static_cast<int>(w_code.size(0));
     const int N = static_cast<int>(w_code.size(1));
     const int K = static_cast<int>(w_code.size(2) * w_vpb);
-    const int M_total = static_cast<int>(a_code.size(0));
+    int M_total = 0;
+    if (terms == 2) {
+        TORCH_CHECK(a_code.dim() == 3 && a_code.size(0) == 2 && a_code.size(2) * a_vpb == K,
+                    "terms=2 requires a_code shape [2, M_total, K/a_vpb]");
+        M_total = static_cast<int>(a_code.size(1));
+        TORCH_CHECK(a_scale.dim() == 3 && a_scale.size(0) == 2 && a_scale.size(1) == M_total &&
+                        a_scale.size(2) * scale_block_k == K,
+                    "terms=2 requires a_scale shape [2, M_total, K/block_k]");
+    } else {
+        TORCH_CHECK(a_code.dim() == 2 && a_code.size(1) * a_vpb == K, "a_code K mismatch");
+        M_total = static_cast<int>(a_code.size(0));
+        TORCH_CHECK(a_scale.dim() == 2 && a_scale.size(0) == M_total &&
+                        a_scale.size(1) * scale_block_k == K,
+                    "a_scale K mismatch");
+    }
     TORCH_CHECK(expert_offsets.numel() == num_experts + 1, "expert_offsets size mismatch");
-    TORCH_CHECK(a_code.size(1) * a_vpb == K, "a_code K mismatch");
-    TORCH_CHECK(a_scale.size(1) * scale_block_k == K, "a_scale K mismatch");
     TORCH_CHECK(w_scale.size(2) * scale_block_k == K, "w_scale K mismatch");
     TORCH_CHECK(K % 64 == 0, "K must be a multiple of 64");
 
@@ -177,9 +194,9 @@ void moe_gemm(
     TORCH_CHECK(fmt != kFmtMxFp4W4A8, "nvfp4_moe_gemm: MXFP4_W4A8 (fmt=3) not yet enabled; use fmt=0 (NVFP4) or fmt=2 (MXFP8)");
 
     using Policy = MmaPolicyNvFp4;
-    auto launch_reg_mode = [&]<int TM, int TN, int ST, int WM, int WN, int MB, int MODE>() {
+    auto launch_reg_mode = [&]<int TM, int TN, int ST, int WM, int WN, int MB, int MODE, int TR>() {
         constexpr int kSmem = nvfp4_reg_smem_bytes<TM, TN, ST>();
-        auto kernel = streamk_nvfp4_moe_reg_kernel<TM, TN, ST, WM, WN, MB, MODE, Policy>;
+        auto kernel = streamk_nvfp4_moe_reg_kernel<TM, TN, ST, WM, WN, MB, MODE, Policy, TR>;
         ensure_smem(kernel, kSmem);
         ARBI_PDL_LAUNCH(
             kernel, dim3(g_ctas), dim3(WM * WN * 32), kSmem, stream, a_code.data_ptr<uint8_t>(),
@@ -190,19 +207,36 @@ void moe_gemm(
     };
 
     auto launch_reg = [&]<int TM, int TN, int ST, int WM, int WN, int MB>() {
-        if (epilogue_mode == 0) {
-            launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 0>();
-        } else if (epilogue_mode == 1) {
-            launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 1>();
-        } else if (epilogue_mode == 2) {
-            launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 2>();
-        } else if (epilogue_mode == 3) {
-            launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 3>();
-        } else if (epilogue_mode == 4) {
-            launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 4>();
+        auto dispatch_tr = [&]<int TR>() {
+            if (epilogue_mode == 0) {
+                launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 0, TR>();
+            } else if (epilogue_mode == 1) {
+                launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 1, TR>();
+            } else if (epilogue_mode == 2) {
+                launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 2, TR>();
+            } else if (epilogue_mode == 3) {
+                launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 3, TR>();
+            } else if (epilogue_mode == 4) {
+                launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 4, TR>();
+            } else {
+                TORCH_CHECK(false, "Invalid epilogue_mode: ", epilogue_mode);
+            }
+        };
+        if (terms == 2) {
+            dispatch_tr.template operator()<2>();
         } else {
-            TORCH_CHECK(false, "Invalid epilogue_mode: ", epilogue_mode);
+            dispatch_tr.template operator()<1>();
         }
+    };
+
+    auto launch_tma = [&](int tm) -> bool {
+        auto fn = (terms == 2) ? &launch_moe_tma_nvfp4_t2 : &launch_moe_tma_nvfp4;
+        return fn(
+            a_code.data_ptr<uint8_t>(), a_scale.data_ptr<uint8_t>(), a_gs_ptr,
+            w_code.data_ptr<uint8_t>(), w_scale.data_ptr<uint8_t>(), w_gs_ptr,
+            expert_offsets.data_ptr<int32_t>(), tok_ids_ptr, route_w_ptr, out_ptr, num_experts,
+            M_total, N, K, w_groups, tm, g_ctas, static_cast<int>(epilogue_mode), act_p0_f,
+            act_p1_f, ws, stream);
     };
 
     if (tile_m == 16 && tile_n == 64 && tile_k == 128) {
@@ -210,34 +244,19 @@ void moe_gemm(
     } else if (tile_m == 32 && tile_n == 128 && tile_k == 128) {
         launch_reg.template operator()<32, 128, 3, 1, 4, 2>();
     } else if (tile_m == 32 && tile_n == 256 && tile_k == 128) {
-        if (!launch_moe_tma_nvfp4(
-                a_code.data_ptr<uint8_t>(), a_scale.data_ptr<uint8_t>(), a_gs_ptr,
-                w_code.data_ptr<uint8_t>(), w_scale.data_ptr<uint8_t>(), w_gs_ptr,
-                expert_offsets.data_ptr<int32_t>(), tok_ids_ptr, route_w_ptr, out_ptr, num_experts,
-                M_total, N, K, w_groups, 32, g_ctas, static_cast<int>(epilogue_mode), act_p0_f,
-                act_p1_f, ws, stream)) {
+        if (!launch_tma(32)) {
             launch_reg.template operator()<32, 128, 3, 1, 4, 2>();
         }
     } else if (tile_m == 64 && tile_n == 128 && tile_k == 128) {
         launch_reg.template operator()<64, 128, 3, 2, 4, 2>();
     } else if (tile_m == 64 && tile_n == 256 && tile_k == 128) {
-        if (!launch_moe_tma_nvfp4(
-                a_code.data_ptr<uint8_t>(), a_scale.data_ptr<uint8_t>(), a_gs_ptr,
-                w_code.data_ptr<uint8_t>(), w_scale.data_ptr<uint8_t>(), w_gs_ptr,
-                expert_offsets.data_ptr<int32_t>(), tok_ids_ptr, route_w_ptr, out_ptr, num_experts,
-                M_total, N, K, w_groups, 64, g_ctas, static_cast<int>(epilogue_mode), act_p0_f,
-                act_p1_f, ws, stream)) {
+        if (!launch_tma(64)) {
             launch_reg.template operator()<64, 256, 2, 2, 4, 2>();
         }
     } else if (tile_m == 128 && tile_n == 128 && tile_k == 128) {
         launch_reg.template operator()<128, 128, 3, 4, 2, 1>();
     } else if (tile_m == 128 && tile_n == 256 && tile_k == 128) {
-        if (!launch_moe_tma_nvfp4(
-                a_code.data_ptr<uint8_t>(), a_scale.data_ptr<uint8_t>(), a_gs_ptr,
-                w_code.data_ptr<uint8_t>(), w_scale.data_ptr<uint8_t>(), w_gs_ptr,
-                expert_offsets.data_ptr<int32_t>(), tok_ids_ptr, route_w_ptr, out_ptr, num_experts,
-                M_total, N, K, w_groups, 128, g_ctas, static_cast<int>(epilogue_mode), act_p0_f,
-                act_p1_f, ws, stream)) {
+        if (!launch_tma(128)) {
             launch_reg.template operator()<128, 256, 3, 2, 4, 1>();
         }
     } else {
@@ -334,8 +353,10 @@ static void launch_nvfp4_quant_impl(
     at::Tensor& out_code,
     at::Tensor& out_scale,
     at::Tensor& out_gs,
-    bool search)
+    bool search,
+    int64_t terms)
 {
+    TORCH_CHECK(terms == 1 || terms == 2, "nvfp4_quant: terms must be 1 or 2, got ", terms);
     TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.is_contiguous(),
                 "nvfp4_quant: x must be contiguous CUDA 2D [rows, K]");
     const int64_t rows = x.size(0);
@@ -345,10 +366,11 @@ static void launch_nvfp4_quant_impl(
                 ", got ", K);
     const int64_t out_rows = IsScatter ? (rows * top_k) : rows;
     TORCH_CHECK(out_code.is_cuda() && out_code.is_contiguous() && out_code.dtype() == at::kByte &&
-                    out_code.numel() == out_rows * (K / 2),
+                    out_code.numel() == terms * out_rows * (K / 2),
                 "nvfp4_quant: out_code shape/dtype mismatch");
     TORCH_CHECK(out_scale.is_cuda() && out_scale.is_contiguous() &&
-                    out_scale.dtype() == at::kByte && out_scale.numel() == out_rows * (K / 16),
+                    out_scale.dtype() == at::kByte &&
+                    out_scale.numel() == terms * out_rows * (K / 16),
                 "nvfp4_quant: out_scale shape/dtype mismatch");
     TORCH_CHECK(out_gs.is_cuda() && out_gs.is_contiguous() && out_gs.dtype() == at::kFloat &&
                     out_gs.numel() == out_rows,
@@ -361,32 +383,42 @@ static void launch_nvfp4_quant_impl(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const unsigned threads = quant_block_threads(K);
 
-    auto launch = [&]<typename SrcT>() {
+    auto launch = [&]<typename SrcT, int TR>() {
         if (threads <= 256) {
-            auto kernel = streamk_nvfp4_quant_kernel<SrcT, IsScatter, 256>;
+            auto kernel = streamk_nvfp4_quant_kernel<SrcT, IsScatter, 256, TR>;
             ARBI_PDL_LAUNCH(
                 kernel, dim3(static_cast<unsigned>(rows)), dim3(threads), 0, stream,
                 reinterpret_cast<const SrcT*>(x.data_ptr()), static_cast<int>(K), slot_pos_ptr,
-                static_cast<int>(top_k), valid_rows_ptr, out_code.data_ptr<uint8_t>(),
-                out_scale.data_ptr<uint8_t>(), out_gs.data_ptr<float>(), search);
+                static_cast<int>(top_k), valid_rows_ptr, static_cast<int>(out_rows),
+                out_code.data_ptr<uint8_t>(), out_scale.data_ptr<uint8_t>(),
+                out_gs.data_ptr<float>(), search);
         } else {
-            auto kernel = streamk_nvfp4_quant_kernel<SrcT, IsScatter, kQuantMaxThreads>;
+            auto kernel = streamk_nvfp4_quant_kernel<SrcT, IsScatter, kQuantMaxThreads, TR>;
             ARBI_PDL_LAUNCH(
                 kernel, dim3(static_cast<unsigned>(rows)), dim3(threads), 0, stream,
                 reinterpret_cast<const SrcT*>(x.data_ptr()), static_cast<int>(K), slot_pos_ptr,
-                static_cast<int>(top_k), valid_rows_ptr, out_code.data_ptr<uint8_t>(),
-                out_scale.data_ptr<uint8_t>(), out_gs.data_ptr<float>(), search);
+                static_cast<int>(top_k), valid_rows_ptr, static_cast<int>(out_rows),
+                out_code.data_ptr<uint8_t>(), out_scale.data_ptr<uint8_t>(),
+                out_gs.data_ptr<float>(), search);
         }
     };
 
-    if (x.scalar_type() == at::kBFloat16) {
-        launch.template operator()<__nv_bfloat16>();
-    } else if (x.scalar_type() == at::kHalf) {
-        launch.template operator()<__half>();
-    } else if (x.scalar_type() == at::kFloat) {
-        launch.template operator()<float>();
+    auto dispatch_src = [&]<int TR>() {
+        if (x.scalar_type() == at::kBFloat16) {
+            launch.template operator()<__nv_bfloat16, TR>();
+        } else if (x.scalar_type() == at::kHalf) {
+            launch.template operator()<__half, TR>();
+        } else if (x.scalar_type() == at::kFloat) {
+            launch.template operator()<float, TR>();
+        } else {
+            TORCH_CHECK(false, "nvfp4_quant: x must be bf16, fp16, or fp32");
+        }
+    };
+
+    if (terms == 2) {
+        dispatch_src.template operator()<2>();
     } else {
-        TORCH_CHECK(false, "nvfp4_quant: x must be bf16, fp16, or fp32");
+        dispatch_src.template operator()<1>();
     }
 }
 
@@ -397,13 +429,15 @@ void nvfp4_quant_scatter(
     at::Tensor& out_code,
     at::Tensor& out_scale,
     at::Tensor& out_gs,
-    bool search)
+    bool search,
+    int64_t terms = 1)
 {
     TORCH_CHECK(slot_pos.is_cuda() && slot_pos.is_contiguous() && slot_pos.dtype() == at::kInt &&
                     slot_pos.numel() == x.size(0) * top_k,
                 "nvfp4_quant_scatter: slot_pos must be contiguous CUDA int32 [T * top_k]");
     launch_nvfp4_quant_impl<true>(
-        x, slot_pos.data_ptr<int32_t>(), top_k, nullptr, out_code, out_scale, out_gs, search);
+        x, slot_pos.data_ptr<int32_t>(), top_k, nullptr, out_code, out_scale, out_gs, search,
+        terms);
 }
 
 void nvfp4_quant_rows(
@@ -412,7 +446,8 @@ void nvfp4_quant_rows(
     at::Tensor& out_code,
     at::Tensor& out_scale,
     at::Tensor& out_gs,
-    bool search)
+    bool search,
+    int64_t terms = 1)
 {
     const int32_t* valid_rows_ptr = nullptr;
     if (expert_offsets.has_value()) {
@@ -422,7 +457,7 @@ void nvfp4_quant_rows(
         valid_rows_ptr = expert_offsets->data_ptr<int32_t>() + (expert_offsets->numel() - 1);
     }
     launch_nvfp4_quant_impl<false>(
-        x, nullptr, 1, valid_rows_ptr, out_code, out_scale, out_gs, search);
+        x, nullptr, 1, valid_rows_ptr, out_code, out_scale, out_gs, search, terms);
 }
 
 void moe_combine(
@@ -499,16 +534,16 @@ void nvfp4_moe_gemm_meta(
     const at::Tensor&, const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
     at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double, double,
-    const std::optional<at::Tensor>&) {}
+    const std::optional<at::Tensor>&, int64_t) {}
 void nvfp4_moe_route_sort_meta(
     const at::Tensor&, const at::Tensor&, int64_t,
     at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&) {}
 void nvfp4_quant_scatter_meta(
     const at::Tensor&, const at::Tensor&, int64_t,
-    at::Tensor&, at::Tensor&, at::Tensor&, bool) {}
+    at::Tensor&, at::Tensor&, at::Tensor&, bool, int64_t) {}
 void nvfp4_quant_rows_meta(
     const at::Tensor&, const std::optional<at::Tensor>&,
-    at::Tensor&, at::Tensor&, at::Tensor&, bool) {}
+    at::Tensor&, at::Tensor&, at::Tensor&, bool, int64_t) {}
 void nvfp4_moe_combine_meta(
     const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const std::optional<at::Tensor>&, at::Tensor&) {}
@@ -522,17 +557,19 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m)
         "Tensor? w_gs, Tensor expert_offsets, Tensor? token_ids, Tensor? routing_weights, "
         "Tensor(a!) out, Tensor(b!) partial_acc, Tensor(c!) tree_counters, Tensor(d!) tree_slots, "
         "int tile_m, int tile_n, int tile_k, int grid_ctas, int epilogue_mode, int fmt=0, "
-        "float act_p0=0.0, float act_p1=0.0, Tensor(e!)? out_scale=None) -> ()");
+        "float act_p0=0.0, float act_p1=0.0, Tensor(e!)? out_scale=None, int terms=1) -> ()");
     m.def(
         "nvfp4_moe_route_sort(Tensor indices, Tensor weights, int n_experts, "
         "Tensor(a!) expert_offsets, Tensor(b!) slot_pos, Tensor(c!) sorted_token_ids, "
         "Tensor(d!) sorted_weights) -> ()");
     m.def(
         "nvfp4_quant_scatter(Tensor x, Tensor slot_pos, int top_k, "
-        "Tensor(a!) out_code, Tensor(b!) out_scale, Tensor(c!) out_gs, bool search=True) -> ()");
+        "Tensor(a!) out_code, Tensor(b!) out_scale, Tensor(c!) out_gs, bool search=True, "
+        "int terms=1) -> ()");
     m.def(
         "nvfp4_quant_rows(Tensor x, Tensor? expert_offsets, "
-        "Tensor(a!) out_code, Tensor(b!) out_scale, Tensor(c!) out_gs, bool search=True) -> ()");
+        "Tensor(a!) out_code, Tensor(b!) out_scale, Tensor(c!) out_gs, bool search=True, "
+        "int terms=1) -> ()");
     m.def(
         "nvfp4_moe_combine(Tensor y, Tensor slot_pos, Tensor weights, Tensor? shared, "
         "Tensor(a!) out) -> ()");
