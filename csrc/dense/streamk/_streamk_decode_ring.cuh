@@ -135,12 +135,26 @@ constexpr int kStageBatch = 4;
 template <int STEP_BYTES, int STAGES>
 __host__ __device__ constexpr int ring_bytes() { return kWarps * STAGES * STEP_BYTES; }
 
-// Staged activations: each row's int8 128-point blocks (32 words) and their scales; or, EXACT, each row's fp16
-// blocks (64 words), rows f16_row_words apart.
+// Staged activations: each row's int8 128-point blocks (32 words) and their scales (or group affine metadata);
+// or, EXACT, each row's fp16 blocks (64 words), rows f16_row_words apart.
 __host__ __device__ constexpr int f16_row_words(int slots) { return slots * 64 + 16; }
-__host__ __device__ constexpr int act_bytes(int rows, int slots, bool f16 = false)
+__host__ __device__ constexpr int act_bytes(int rows, int slots, bool f16 = false, int meta_floats = 1)
 {
-    return f16 ? rows * f16_row_words(slots) * 4 : rows * slots * (128 + 4);
+    return f16 ? rows * f16_row_words(slots) * 4 : rows * slots * (128 + 4 * meta_floats);
+}
+
+template <typename Loader>
+__host__ __device__ constexpr int loader_act_meta_floats()
+{
+    if constexpr (requires { Loader::kActMetaFloats; }) return Loader::kActMetaFloats;
+    else return 1;
+}
+
+template <typename Loader>
+__host__ __device__ constexpr bool loader_group_affine()
+{
+    if constexpr (requires { Loader::kGroupAffine; }) return Loader::kGroupAffine;
+    else return false;
 }
 
 __device__ __forceinline__ uint64_t evict_first_policy()
@@ -241,16 +255,16 @@ struct Plan {
 // only ever rises, so every plan made for it stays launchable.
 template <typename KernelT>
 inline Plan plan(KernelT kernel, int ring, int static_bytes, int rows, int N, int K, int sms, int max_per_sm,
-                 bool exact = false)
+                 bool exact = false, int meta_floats = 1)
 {
-    using Key = std::tuple<const void*, int, int, int, int, int, int, int, int, bool>;
+    using Key = std::tuple<const void*, int, int, int, int, int, int, int, int, bool, int>;
     static std::mutex mu;
     static std::map<Key, Plan> plans;
     static std::map<std::pair<const void*, int>, int> smem_limit;
     int dev = 0;
     cudaGetDevice(&dev);
     const void* fn = reinterpret_cast<const void*>(kernel);
-    const Key key{fn, dev, ring, static_bytes, rows, N, K, sms, max_per_sm, exact};
+    const Key key{fn, dev, ring, static_bytes, rows, N, K, sms, max_per_sm, exact, meta_floats};
     std::lock_guard<std::mutex> lock(mu);
     if (const auto it = plans.find(key); it != plans.end()) return it->second;
     auto allow = [&](int smem) {
@@ -261,14 +275,14 @@ inline Plan plan(KernelT kernel, int ring, int static_bytes, int rows, int N, in
         }
     };
     const int nk = K >> 7;
-    const int total = (N >> 7) * nk;
+    const int total = ((N + 127) >> 7) * nk;
     int optin = 0;
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     Plan out{0, 0, 0};
     for (int per_sm = max_per_sm; per_sm >= 1; --per_sm) {
         const int grid = std::min(total, sms * per_sm);
         const int slots = std::min(nk, (total + grid - 1) / grid);
-        const int smem = ring + act_bytes(rows, slots, exact);
+        const int smem = ring + act_bytes(rows, slots, exact, meta_floats);
         // Fewer CTAs stage longer shares: past the block's limit no lower occupancy launches either.
         if (smem + static_bytes > optin) break;
         int occ = 0;
@@ -283,7 +297,7 @@ inline Plan plan(KernelT kernel, int ring, int static_bytes, int rows, int N, in
 
 // Fewer than 16 units a SM: every CTA's share is a few steps long, so a launch's fixed costs (the activations'
 // staging, the arrival chain, another kernel's separate prep or tail) weigh most.
-inline bool short_shares(int N, int K, int sms) { return (N >> 7) * (K >> 7) < 16 * sms; }
+inline bool short_shares(int N, int K, int sms) { return ((N + 127) >> 7) * (K >> 7) < 16 * sms; }
 
 // Units of each share head the previous ring launch prefetches for this one.
 constexpr int kNextHeadUnits = 3;
@@ -336,10 +350,10 @@ inline constexpr bool kLoaderDirectWarpFinish = [] {
 }();
 
 template <typename Loader, int MF, int STAGES, int MINB, RingBody BODY = RingBody::DP4A, bool PREP = false,
-          typename OutT = __nv_bfloat16>
+          typename OutT = __nv_bfloat16, typename InT = __nv_bfloat16>
     requires DecodeWeightLoader<Loader>
 __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
-    const __nv_bfloat16* __restrict__ X,  // [MF, K] raw BF16 (PREP: the prepared rows, streamk_decode_ring_prep_kernel's)
+    const InT* __restrict__ X,            // [MF, K] raw BF16/FP16 (PREP: prepared rows)
     const Loader loader,
     float* __restrict__ partials,         // [N/128, MF, 128] zero at rest
     int* __restrict__ tile_done,          // [N/128] zero at rest
@@ -427,7 +441,9 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
                     if constexpr (EXACT) {
                         loader.stage_act_f16(raw[j], kt, lane, sX + m * rstride + sl * 64);
                     } else {
-                        loader.stage_act_i8(raw[j], kt, lane, sX + (m * slots_max + sl) * 32, sS + m * slots_max + sl);
+                        constexpr int kMeta = ring::loader_act_meta_floats<Loader>();
+                        loader.stage_act_i8(raw[j], kt, lane, sX + (m * slots_max + sl) * 32,
+                                            sS + (m * slots_max + sl) * kMeta);
                     }
                 }
             }
@@ -452,8 +468,16 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
         float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
         loader.finish4(v0, v1, v2, v3, col, lane);
         OutT* dst = C + static_cast<int64_t>(m) * N + col;
-        out_store2(dst, v0, v1);
-        out_store2(dst + 2, v2, v3);
+        if (col + 3 < N) {
+            out_store2(dst, v0, v1);
+            out_store2(dst + 2, v2, v3);
+        } else if (col < N) {
+            const float vals[4] = {v0, v1, v2, v3};
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                if (col + e < N) dst[e] = out_cast<OutT>(vals[e]);
+            }
+        }
     };
 
     // The MMA bodies: rows 8 rg .. 8 rg + 7's sums, lane (g, t) holding columns g, g + 8 of rows 8 rg + 2t, 2t + 1.
@@ -588,11 +612,15 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
                 iacc1[m] = half ? iacc1[m] + i1 : i1;
             }
         }
-        #pragma unroll
-        for (int m = 0; m < MF; ++m) {
-            const float sc = PREP ? (m < mrows ? __ldg(xs + kt * xs_stride + m) : 0.0f) : sS[m * slots_max + sl];
-            facc0[m] = fmaf(static_cast<float>(iacc0[m]), sc, facc0[m]);
-            facc1[m] = fmaf(static_cast<float>(iacc1[m]), sc, facc1[m]);
+        if constexpr (ring::loader_group_affine<Loader>()) {
+            loader.template accumulate_group_dp4a<MF>(stage, sS, slots_max, sl, lane, iacc0, iacc1, facc0, facc1);
+        } else {
+            #pragma unroll
+            for (int m = 0; m < MF; ++m) {
+                const float sc = PREP ? (m < mrows ? __ldg(xs + kt * xs_stride + m) : 0.0f) : sS[m * slots_max + sl];
+                facc0[m] = fmaf(static_cast<float>(iacc0[m]), sc, facc0[m]);
+                facc1[m] = fmaf(static_cast<float>(iacc1[m]), sc, facc1[m]);
+            }
         }
 
         if (kt == nk - 1 || i == nunits - 1) {
@@ -615,7 +643,12 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
                                 if (m < mrows) {
                                     float v0 = facc0[m], v1 = facc1[m];
                                     loader.finish2(v0, v1, col);
-                                    out_store2(C + static_cast<int64_t>(m) * N + col, v0, v1);
+                                    OutT* dst = C + static_cast<int64_t>(m) * N + col;
+                                    if (col + 1 < N) {
+                                        out_store2(dst, v0, v1);
+                                    } else if (col < N) {
+                                        dst[0] = out_cast<OutT>(v0);
+                                    }
                                 }
                             }
                         }
@@ -636,8 +669,16 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
                             float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
                             loader.finish4(v0, v1, v2, v3, col, lane);
                             OutT* dst = C + col;
-                            out_store2(dst, v0, v1);
-                            out_store2(dst + 2, v2, v3);
+                            if (col + 3 < N) {
+                                out_store2(dst, v0, v1);
+                                out_store2(dst + 2, v2, v3);
+                            } else if (col < N) {
+                                const float vals[4] = {v0, v1, v2, v3};
+                                #pragma unroll
+                                for (int e = 0; e < 4; ++e) {
+                                    if (col + e < N) dst[e] = out_cast<OutT>(vals[e]);
+                                }
+                            }
                         }
                         facc0[0] = 0.0f;
                         facc1[0] = 0.0f;
@@ -711,23 +752,24 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
 // where the fixed costs weigh more than a fourth CTA's extra loads in flight. From five rows the build is the
 // three-CTA one: launch_trellis_decode takes the ring there only on short shares, and the register file over
 // three CTAs keeps those rows' sums and decode state live, where four CTAs' budget serialises them.
-template <typename Loader, int ROWS, RingBody BODY = RingBody::DP4A, bool PREP = false, typename OutT = __nv_bfloat16>
+template <typename Loader, int ROWS, RingBody BODY = RingBody::DP4A, bool PREP = false,
+          typename OutT = __nv_bfloat16, typename InT = __nv_bfloat16>
     requires DecodeWeightLoader<Loader>
 [[nodiscard]] inline bool launch_decode_ring(
-    const Loader& loader, const __nv_bfloat16* X, float* partials, int* tile_done, OutT* C, int N, int K,
+    const Loader& loader, const InT* X, float* partials, int* tile_done, OutT* C, int N, int K,
     int sms, cudaStream_t stream, const ring::NextHeads& next = {}, const float* xs = nullptr, int xs_stride = 0,
     int rows = ROWS)
 {
     constexpr int kStages = 2, kMinBlocks = ROWS >= 5 && BODY == RingBody::DP4A ? 3 : 4;
-    auto kernel = streamk_decode_ring_kernel<Loader, ROWS, kStages, kMinBlocks, BODY, PREP, OutT>;
+    auto kernel = streamk_decode_ring_kernel<Loader, ROWS, kStages, kMinBlocks, BODY, PREP, OutT, InT>;
     const int per_sm = ring::short_shares(N, K, sms) ? 3 : 4;
     constexpr int kDirectSmemBytes =
         (!kLoaderDirectWarpFinish<Loader> && ROWS == 1 && !PREP && BODY == RingBody::DP4A) ? 512 : 4;
     const ring::Plan pl = ring::plan(kernel, ring::ring_bytes<Loader::kStripStepBytes, kStages>(),
         static_cast<int>(sizeof(typename Loader::Tables) + kDirectSmemBytes),
-        PREP ? 0 : ROWS, N, K, sms, per_sm, BODY == RingBody::F16_MMA);
+        PREP ? 0 : ROWS, N, K, sms, per_sm, BODY == RingBody::F16_MMA, ring::loader_act_meta_floats<Loader>());
     if (pl.grid == 0) return false;
-    const int num_tiles = N >> 7;
+    const int num_tiles = (N + 127) >> 7;
     const int nk = K >> 7;
     const int total = num_tiles * nk;
     // Programmatic Dependent Launch (sm_90+): on short shares (< 16 units/SM), release dependents

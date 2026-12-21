@@ -25,6 +25,7 @@ _EXTENSION_SOURCES: tuple[str, ...] = (
     "csrc/dense/wf_fp16_dense_decode_bind.cu",
     # Engine 2: Generalized dense prefill + exact dequant
     "csrc/dense/arbi_dense_prefill.cu",
+    "csrc/dense/fractional_q4_bind.cu",
     # Engine 3: Generalized routed-MoE decode (ARBI R=6..10 + EXL3 K=1..8/H=1..3 + dispatch hub)
     "csrc/moe/arbi_moe_decode_dispatch.cu",
     "csrc/moe/arbi_moe_decode_r6.cu",
