@@ -90,6 +90,73 @@ void* kernel_fq4(int R, int cb) {
     }
 }
 
+void* kernel_t1_gu(int R, int cb) {
+    switch (R) {
+        case 6: return arbi_moe_decode_t1_gu_r6(cb);
+        case 7: return arbi_moe_decode_t1_gu_r7(cb);
+        case 8: return arbi_moe_decode_t1_gu_r8(cb);
+        case 9: return arbi_moe_decode_t1_gu_r9(cb);
+        case 10: return arbi_moe_decode_t1_gu_r10(cb);
+        default: return nullptr;
+    }
+}
+
+void* kernel_t1_down(int R, int cb) {
+    switch (R) {
+        case 6: return arbi_moe_decode_t1_down_r6(cb);
+        case 7: return arbi_moe_decode_t1_down_r7(cb);
+        case 8: return arbi_moe_decode_t1_down_r8(cb);
+        case 9: return arbi_moe_decode_t1_down_r9(cb);
+        case 10: return arbi_moe_decode_t1_down_r10(cb);
+        default: return nullptr;
+    }
+}
+
+struct T1Workspace {
+    at::Tensor part_a;
+    at::Tensor ctr_a;
+    at::Tensor act_i8;
+    at::Tensor act_scale;
+    at::Tensor part_b;
+    at::Tensor ctr_b;
+    at::Tensor out_f32;
+    at::Tensor ctr_out;
+};
+
+T1Workspace& get_t1_workspace(int device, int topk, int nproj, int I, int Ho) {
+    static std::mutex mtx;
+    static std::map<int, T1Workspace> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    T1Workspace& ws = cache[device];
+    const auto opts_f = at::TensorOptions().device(at::kCUDA, device).dtype(at::kFloat);
+    const auto opts_i = at::TensorOptions().device(at::kCUDA, device).dtype(at::kInt);
+    const int64_t need_pa = static_cast<int64_t>(topk) * nproj * I;
+    const int64_t need_ca = static_cast<int64_t>(topk) * (I >> 7);
+    const int64_t need_ai = static_cast<int64_t>(topk) * (I >> 2);
+    const int64_t need_as = static_cast<int64_t>(topk) * (I >> 7);
+    const int64_t need_pb = static_cast<int64_t>(topk) * Ho;
+    const int64_t need_cb = static_cast<int64_t>(topk) * (Ho >> 7);
+    const int64_t need_of = static_cast<int64_t>(Ho);
+    const int64_t need_co = static_cast<int64_t>(Ho >> 7);
+    if (!ws.part_a.defined() || ws.part_a.numel() < need_pa)
+        ws.part_a = at::zeros({std::max<int64_t>(need_pa, 16 * 2 * 4096)}, opts_f);
+    if (!ws.ctr_a.defined() || ws.ctr_a.numel() < need_ca)
+        ws.ctr_a = at::zeros({std::max<int64_t>(need_ca, 16 * 64)}, opts_i);
+    if (!ws.act_i8.defined() || ws.act_i8.numel() < need_ai)
+        ws.act_i8 = at::empty({std::max<int64_t>(need_ai, 16 * 1024)}, opts_i);
+    if (!ws.act_scale.defined() || ws.act_scale.numel() < need_as)
+        ws.act_scale = at::empty({std::max<int64_t>(need_as, 16 * 64)}, opts_f);
+    if (!ws.part_b.defined() || ws.part_b.numel() < need_pb)
+        ws.part_b = at::zeros({std::max<int64_t>(need_pb, 16 * 8192)}, opts_f);
+    if (!ws.ctr_b.defined() || ws.ctr_b.numel() < need_cb)
+        ws.ctr_b = at::zeros({std::max<int64_t>(need_cb, 16 * 64)}, opts_i);
+    if (!ws.out_f32.defined() || ws.out_f32.numel() < need_of)
+        ws.out_f32 = at::zeros({std::max<int64_t>(need_of, 8192)}, opts_f);
+    if (!ws.ctr_out.defined() || ws.ctr_out.numel() < need_co)
+        ws.ctr_out = at::zeros({std::max<int64_t>(need_co, 64)}, opts_i);
+    return ws;
+}
+
 void* exl3_kernel_a(int r2, int cb) {
     switch (r2) {
         case 2: return exl3_moe_decode_kernel_a_k1(cb);
@@ -372,6 +439,108 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
                         ovf->device() == x.device(),
                     "arbi_moe_decode: ovf must be an int32 device counter");
         p.ovf = ovf->data_ptr<int>();
+    }
+
+    // Fast generalized T == 1 two-kernel PDL INT8 __dp4a MoE decode (4 CTAs/SM, tile-aligned
+    // zero-part_b whole-tile down path, zero build_runs/ticket/peak/exits; supports mixed Rg/Rd).
+    static const bool enable_t1 = env_int("ARBI_MOE_T1_DP4A", 1) != 0;
+    void* k_t1_gu = kernel_t1_gu(r_gu, cb);
+    void* k_t1_dn = kernel_t1_down(rd, cb);
+    if (p.bsz == 1 && k_t1_gu != nullptr && k_t1_dn != nullptr && enable_t1) {
+        T1Workspace& ws = get_t1_workspace(device, p.topk, nproj, p.I, p.Ho);
+        ArbiMoeT1Params tp = {};
+        tp.x = x.data_ptr();
+        tp.x_bf16 = p.x_bf16;
+        tp.sel = p.sel;
+        tp.rw = p.rw;
+        tp.rw_bf16 = p.rw_bf16;
+        tp.g_words = p.g_words;
+        tp.g_svh = p.g_svh;
+        tp.u_words = p.u_words;
+        tp.u_svh = p.u_svh;
+        tp.d_words = p.d_words;
+        tp.d_svh = p.d_svh;
+        tp.topk = p.topk;
+        tp.n_local = p.n_local;
+        tp.min_expert = p.min_expert;
+        tp.max_expert = p.max_expert;
+        tp.H = p.H;
+        tp.Hi = p.Hi;
+        tp.I = p.I;
+        tp.Ho = p.Ho;
+        tp.H_out = p.H_out;
+        tp.act = p.act;
+        tp.act_p0 = p.act_p0;
+        tp.act_p1 = p.act_p1;
+        tp.gated = p.gated;
+        tp.out_had = p.out_had;
+        tp.part_a = ws.part_a.data_ptr<float>();
+        tp.ctr_a = ws.ctr_a.data_ptr<int>();
+        tp.act_i8 = reinterpret_cast<uint32_t*>(ws.act_i8.data_ptr<int>());
+        tp.act_scale = ws.act_scale.data_ptr<float>();
+        tp.part_b = ws.part_b.data_ptr<float>();
+        tp.ctr_b = ws.ctr_b.data_ptr<int>();
+        tp.out_f32 = ws.out_f32.data_ptr<float>();
+        tp.ctr_out = ws.ctr_out.data_ptr<int>();
+        if (out.scalar_type() == at::kBFloat16) {
+            tp.out_bf16 = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+        } else if (out.scalar_type() == at::kHalf) {
+            tp.out_fp16 = reinterpret_cast<half*>(out.data_ptr());
+        } else {
+            tp.out_fp32 = out.data_ptr<float>();
+        }
+        if (sh_out.has_value()) {
+            if (sh_out->scalar_type() == at::kBFloat16) {
+                tp.sh_bf16 = reinterpret_cast<const __nv_bfloat16*>(sh_out->data_ptr());
+            } else if (sh_out->scalar_type() == at::kHalf) {
+                tp.sh_fp16 = reinterpret_cast<const half*>(sh_out->data_ptr());
+            } else {
+                tp.sh_fp32 = sh_out->data_ptr<float>();
+            }
+        }
+        if (residual.has_value()) {
+            tp.res_bf16 = reinterpret_cast<const __nv_bfloat16*>(residual->data_ptr());
+        }
+        tp.ovf = p.ovf;
+
+        const int sms = cached_num_sms(device);
+        const int max_grid = sms * 4;
+        auto pick_divisor = [](int nk, int base_tiles, int max_g) {
+            int best = 1;
+            for (int ks = nk; ks >= 1; --ks) {
+                if (nk % ks == 0 && base_tiles * ks <= max_g) {
+                    best = ks;
+                    break;
+                }
+            }
+            return best;
+        };
+
+        const int nk_a = p.Hi >> 7;
+        const int base_a = p.topk * nproj * (p.I >> 7);
+        const int t1_ksa = pick_divisor(nk_a, base_a, max_grid);
+        const int k_per_a = nk_a / t1_ksa;
+        const int grid_a = base_a * t1_ksa;
+        const size_t smem_a = static_cast<size_t>(8 * 2 * 128 * r_gu) +
+                              static_cast<size_t>(k_per_a) * (128 + 4);
+        const bool use_pdl_a = kernel_waits_cached(k_t1_gu);
+        ::arbi_pdl::launch_as(
+            use_pdl_a, reinterpret_cast<void (*)(const ArbiMoeT1Params, int, int)>(k_t1_gu),
+            dim3(grid_a), dim3(256), smem_a, stream, tp, t1_ksa, k_per_a);
+
+        const int nk_b = p.I >> 7;
+        const int base_b = p.topk * (p.Ho >> 7);
+        // Prefer ks_b == 1 (zero part_b / zero ctr_b whole-tile path) when base_b already
+        // saturates >= 75% of SMs; otherwise pick largest divisor fitting max_grid.
+        const int t1_ksb = (base_b * 4 >= sms * 3) ? 1 : pick_divisor(nk_b, base_b, max_grid);
+        const int k_per_b = nk_b / t1_ksb;
+        const int grid_b = base_b * t1_ksb;
+        const size_t smem_b = static_cast<size_t>(8 * 2 * 128 * rd);
+        const bool use_pdl_b = kernel_waits_cached(k_t1_dn);
+        ::arbi_pdl::launch_as(
+            use_pdl_b, reinterpret_cast<void (*)(const ArbiMoeT1Params, int, int)>(k_t1_dn),
+            dim3(grid_b), dim3(256), smem_b, stream, tp, t1_ksb, k_per_b);
+        return;
     }
 
     const bool full_ctr = ctr.numel() >= exl3_moe_coop2_ctr_len(slots_cap, p.I, p.Ho);

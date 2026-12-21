@@ -9,7 +9,9 @@
     void* arbi_moe_decode_kernel_a_r##R(int cb);   \
     void* arbi_moe_decode_kernel_b_r##R(int cb);   \
     void* arbi_moe_decode_kernel_f_r##R(int cb);   \
-    void* arbi_moe_decode_kernel_fq4_r##R(int cb);
+    void* arbi_moe_decode_kernel_fq4_r##R(int cb); \
+    void* arbi_moe_decode_t1_gu_r##R(int cb);      \
+    void* arbi_moe_decode_t1_down_r##R(int cb);
 
 ARBI_MOE_DECODE_INST_DECL(6)
 ARBI_MOE_DECODE_INST_DECL(7)
@@ -103,4 +105,10 @@ EXL3_MOE_DECODE_INST_DECL(h3)
             return cb == 3 ? (void*)exl3_moe_coop2_f_q4_kernel<ArbiTrellisFp16Policy<R, 3>> : nullptr; \
         else                                                                                        \
             return nullptr;                                                                         \
+    }                                                                                               \
+    void* arbi_moe_decode_t1_gu_r##R(int cb) {                                                      \
+        return cb == 3 ? (void*)arbi_moe_t1_gu_dp4a_kernel<R, 3> : nullptr;                         \
+    }                                                                                               \
+    void* arbi_moe_decode_t1_down_r##R(int cb) {                                                    \
+        return cb == 3 ? (void*)arbi_moe_t1_down_dp4a_kernel<R, 3> : nullptr;                       \
     }
