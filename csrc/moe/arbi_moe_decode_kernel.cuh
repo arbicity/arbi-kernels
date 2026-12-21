@@ -1537,6 +1537,7 @@ __device__ __forceinline__ void fused_mixture(const MoeCoop2Params& p)
     if (threadIdx.x == 0 && p.trace) trace_at(p, 3, (uint64_t) (n_a | (n_b << 16) | ((uint64_t) nu << 32)));
 
     // Last block out: every unit of the call is done; zero the queue and the run flags
+    arbi_pdl_release();
     __syncthreads();
     if (threadIdx.x == 0)
     {
@@ -1580,7 +1581,9 @@ template <class P>
 __global__ __launch_bounds__(THREADS, 2)
 void exl3_moe_coop2_f_kernel(const MoeCoop2Params p)
 {
-    fused_mixture<P, false>(p);
+    constexpr int SW = slice_words<P>();
+    constexpr bool kCanPair = (SW * 2 <= 128) && (ring_depth<P>() * 2 * SW <= RING_WORDS);
+    fused_mixture<P, kCanPair>(p);
 }
 
 // These constants match the host guard. Keep the runtime K split and

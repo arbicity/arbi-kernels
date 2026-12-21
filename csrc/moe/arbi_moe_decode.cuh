@@ -8,6 +8,7 @@
 
 #include "format/trellis_mma_policy.cuh"
 #include "moe/arbi_moe_decode_kernel.cuh"
+#include "moe/arbi_moe_decode_t1_dp4a.cuh"
 
 namespace arbi_kernels::moe {
 #include "moe/arbi_moe_decode_instances.cuh"
