@@ -168,6 +168,31 @@ struct ArbiTrellisWeightLoader {
             q1[1] = trellis_detail::decode_r8_hi<CODEBOOK>(w.z, l);
             q1[2] = trellis_detail::decode_r8_lo<CODEBOOK>(w.z, w.w, l);
             q1[3] = trellis_detail::decode_r8_hi<CODEBOOK>(w.w, l);
+        } else if constexpr (R_BITS == 10 && trellis_detail::state_bits<CODEBOOK>() == 20) {
+            // Pair of rows (2*p_row, 2*p_row+1) spans 5 contiguous u32 words (160 bits):
+            // even row has constant shift 16 (single PRMT), odd row has constant shift 0.
+            const int wb = 5 * p_row;
+            const uint32_t wp = p_row > 0 ? tile_u32[wb - 1]
+                                          : (trellis_detail::kCbRing<CODEBOOK> ? tile_u32[39] : 0u);
+            const uint32_t w0 = tile_u32[wb];
+            const uint32_t w1 = tile_u32[wb + 1];
+            const uint32_t w2 = tile_u32[wb + 2];
+            const uint32_t w3 = tile_u32[wb + 3];
+            const uint32_t w4 = tile_u32[wb + 4];
+            auto decode_r10_w20 = [&](uint32_t b0, uint32_t b1, uint32_t b2, uint32_t (&q)[4]) {
+                constexpr uint32_t kM = 0xFFFFFu;
+                q[0] = trellis_detail::decode_2states_i8x4<CODEBOOK>(
+                    (b0 >> 6) & kM, __funnelshift_r(b0, b1, 16) & kM, l);
+                q[1] = trellis_detail::decode_2states_i8x4<CODEBOOK>(
+                    __funnelshift_r(b0, b1, 26) & kM, (b1 >> 4) & kM, l);
+                q[2] = trellis_detail::decode_2states_i8x4<CODEBOOK>(
+                    __funnelshift_r(b1, b2, 14) & kM, __funnelshift_r(b1, b2, 24) & kM, l);
+                q[3] = trellis_detail::decode_2states_i8x4<CODEBOOK>(
+                    (b2 >> 2) & kM, b2 >> 12, l);
+            };
+            decode_r10_w20(__funnelshift_r(wp, w0, 16), __funnelshift_r(w0, w1, 16),
+                           __funnelshift_r(w1, w2, 16), q0);
+            decode_r10_w20(w2, w3, w4, q1);
         } else {
             const uint4 w0 = trellis_detail::decode_row16_u4<R_BITS, CODEBOOK>(tile_u32, 2 * p_row, l);
             const uint4 w1 = trellis_detail::decode_row16_u4<R_BITS, CODEBOOK>(tile_u32, 2 * p_row + 1, l);
@@ -226,6 +251,15 @@ struct ArbiTrellisWeightLoader {
         a[1] = i8x2_f16(c1, 0x5140u);
         a[2] = i8x2_f16(c0, 0x5342u);
         a[3] = i8x2_f16(c1, 0x5342u);
+    }
+
+    // Direct warp-local finish for 2 adjacent columns when no cross-warp output Hadamard is needed.
+    static constexpr bool kDirectWarpFinish = !OUT_HAD;
+    __device__ __forceinline__ void finish2(float& v0, float& v1, int col) const
+    {
+        const __half2 s01 = __ldg(reinterpret_cast<const __half2*>(w_scale + col));
+        v0 *= __low2float(s01);
+        v1 *= __high2float(s01);
     }
 
     // A row's columns col..col+3 of a finished tile, lane the tile's quarter-column index.
