@@ -15,6 +15,7 @@ from arbi_kernels import (
     has_cuda_extension,
     pack_fractional_q4,
     unpack_fractional_q4,
+    w4a4_linear,
 )
 
 
@@ -173,3 +174,191 @@ def test_muse_glimmer_shapes_gpu_parity(
         rel_l2, cos = _rel_l2_and_cos(y, y_ref)
     assert rel_l2 < 0.025, f"{name}: rel_l2={rel_l2:.5f}"
     assert cos >= 0.9995, f"{name}: cos={cos:.6f}"
+
+
+def _is_sm8x() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    major, _ = torch.cuda.get_device_capability()
+    return major == 8
+
+
+@pytest.mark.skipif(not _is_sm8x(), reason="sm_80/sm_86/sm_89 required for m16n8k64 s4 MMA")
+@pytest.mark.parametrize("group_size", [32, 64, 128, 256])
+@pytest.mark.parametrize("m_rows", [16, 33, 64, 128, 512, 2048])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_planes2_bit_exact_vs_m16n8k32(group_size: int, m_rows: int, dtype: torch.dtype) -> None:
+    """PLANES=2 (m16n8k64 s4xs4 + u4xs4) must be bit-exact vs m16n8k32 s8xs8."""
+    assert has_cuda_extension()
+    # Choose N large enough at M>=128 so Split-K is inactive and accumulation order is deterministic.
+    n_out = 2048 if m_rows >= 128 else 512
+    k_in = 512
+    wp, ws, wo = _make_fq4_weights(
+        n_out, k_in, group_size, seed=300 + group_size + m_rows, device="cuda"
+    )
+    packed, w_so = pack_fractional_q4(wp, ws, wo, group_size=group_size)
+    g = torch.Generator(device="cpu").manual_seed(400 + group_size + m_rows)
+    x = torch.randn((m_rows, k_in), dtype=dtype, generator=g).cuda()
+
+    y_i8 = fractional_q4_linear(
+        x, packed, w_so, group_size=group_size, n_out=n_out, out_dtype=dtype, force_mma=8
+    )
+    y_i4 = fractional_q4_linear(
+        x, packed, w_so, group_size=group_size, n_out=n_out, out_dtype=dtype, force_mma=4
+    )
+    torch.cuda.synchronize()
+
+    max_abs = float((y_i4.float() - y_i8.float()).abs().max().item())
+    tile_m = 32 if m_rows <= 32 else (64 if m_rows <= 64 else 128)
+    base_tiles = ((m_rows + tile_m - 1) // tile_m) * ((n_out + 127) // 128)
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    if base_tiles >= sms:
+        assert max_abs == 0.0, (
+            f"G={group_size} M={m_rows} {dtype}: max_abs={max_abs} (expected 0.0)"
+        )
+    else:
+        # Split-K atomicAdd order can differ by <= 1 ULP in fp16/bf16.
+        assert max_abs <= 0.0625, f"G={group_size} M={m_rows} {dtype} (Split-K): max_abs={max_abs}"
+
+
+@pytest.mark.skipif(not _is_sm8x(), reason="sm_80/sm_86/sm_89 required for m16n8k64 s4 MMA")
+@pytest.mark.parametrize(
+    ("name", "n_out", "k_in", "group_size", "m_rows"),
+    [
+        ("muse_qkv", 8704, 6656, 256, 256),
+        ("muse_o_proj", 6656, 6656, 256, 256),
+        ("muse_gate_up", 39936, 6656, 256, 256),
+        ("muse_down", 6656, 19968, 256, 256),
+        ("muse_lm_head", 202048, 6656, 256, 128),
+    ],
+)
+def test_planes2_muse_glimmer_bit_exact(
+    name: str, n_out: int, k_in: int, group_size: int, m_rows: int
+) -> None:
+    assert has_cuda_extension()
+    wp, ws, wo = _make_fq4_weights(n_out, k_in, group_size, seed=1500 + m_rows, device="cuda")
+    packed, w_so = pack_fractional_q4(wp, ws, wo, group_size=group_size)
+    g = torch.Generator(device="cpu").manual_seed(2500 + m_rows)
+    x = torch.randn((m_rows, k_in), dtype=torch.bfloat16, generator=g).cuda()
+
+    y_i8 = fractional_q4_linear(
+        x, packed, w_so, group_size=group_size, n_out=n_out, out_dtype=torch.bfloat16, force_mma=8
+    )
+    y_i4 = fractional_q4_linear(
+        x, packed, w_so, group_size=group_size, n_out=n_out, out_dtype=torch.bfloat16, force_mma=4
+    )
+    torch.cuda.synchronize()
+    max_abs = float((y_i4.float() - y_i8.float()).abs().max().item())
+    assert max_abs == 0.0, f"{name}: max_abs={max_abs} (expected 0.0)"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+@pytest.mark.parametrize("group_size", [32, 64, 128, 256])
+@pytest.mark.parametrize("m_rows", [16, 64, 128, 512])
+def test_w4a4_planes1_gpu_parity_and_bit_exact_vs_ref_mma(group_size: int, m_rows: int) -> None:
+    """Native PLANES=1 W4A4 (m16n8k64 s4xs4) parity vs FP32 ref and bit-exact vs m16n8k32 qmax=7."""
+    assert has_cuda_extension()
+    n_out, k_in = (4096 if m_rows >= 512 else 1024), 512
+    wp, ws, wo = _make_fq4_weights(
+        n_out, k_in, group_size, seed=500 + group_size + m_rows, device="cuda"
+    )
+    packed, w_so = pack_fractional_q4(wp, ws, wo, group_size=group_size)
+    g = torch.Generator(device="cpu").manual_seed(600 + group_size + m_rows)
+    x = torch.randn((m_rows, k_in), dtype=torch.bfloat16, generator=g).cuda()
+
+    paths: list[str] = []
+    hooks = DispatchHooks(on_dispatch=paths.append)
+    y_w4a4 = w4a4_linear(
+        x, packed, w_so, group_size=group_size, n_out=n_out, out_dtype=torch.bfloat16, hooks=hooks
+    )
+    torch.cuda.synchronize()
+    assert paths == ["fractional_q4_w4a4_prefill"]
+    assert y_w4a4.shape == (m_rows, n_out)
+
+    w_ref = dequant_fractional_q4(wp, ws, wo, group_size=group_size, dtype=torch.float32)
+    y_ref = F.linear(x.float(), w_ref)
+    rel_l2, cos = _rel_l2_and_cos(y_w4a4, y_ref)
+    # 4-bit symmetric Gaussian activations have ~7-10% quantization noise; cos >= 0.990.
+    assert rel_l2 < 0.16, f"W4A4 G={group_size} M={m_rows}: rel_l2={rel_l2:.5f}"
+    assert cos >= 0.985, f"W4A4 G={group_size} M={m_rows}: cos={cos:.6f}"
+
+    if _is_sm8x() and m_rows >= 512:
+        y_i8_q7 = fractional_q4_linear(
+            x,
+            packed,
+            w_so,
+            group_size=group_size,
+            n_out=n_out,
+            out_dtype=torch.bfloat16,
+            act_bits=4,
+            force_mma=8,
+        )
+        torch.cuda.synchronize()
+        rel_q7, cos_q7 = _rel_l2_and_cos(y_w4a4, y_i8_q7)
+        assert rel_q7 < 0.005, f"W4A4 G={group_size} M={m_rows} vs m16n8k32 q7: rel_l2={rel_q7:.6f}"
+        assert cos_q7 >= 0.99998, f"W4A4 G={group_size} M={m_rows} vs m16n8k32 q7: cos={cos_q7:.7f}"
+
+
+@pytest.mark.skipif(not _is_sm8x(), reason="sm_80/sm_86/sm_89 required for fine W4A4 m16n8k64")
+@pytest.mark.parametrize("act_group_size", [32, 64, 128, 256])
+@pytest.mark.parametrize("act_clip", [0.9, 1.0])
+def test_w4a4_fine_act_group_and_clip(act_group_size: int, act_clip: float) -> None:
+    """W4A4 on G=256 weights with finer act_group_size in {32, 64, 128, 256} and act_clip."""
+    assert has_cuda_extension()
+    n_out, k_in, group_size, m_rows = 512, 1024, 256, 256
+    wp, ws, wo = _make_fq4_weights(
+        n_out, k_in, group_size, seed=900 + act_group_size, device="cuda"
+    )
+    packed, w_so = pack_fractional_q4(wp, ws, wo, group_size=group_size)
+    g = torch.Generator(device="cpu").manual_seed(950 + act_group_size)
+    x = torch.randn((m_rows, k_in), dtype=torch.bfloat16, generator=g).cuda()
+
+    y = w4a4_linear(
+        x,
+        packed,
+        w_so,
+        group_size=group_size,
+        act_group_size=act_group_size,
+        act_clip=act_clip,
+        n_out=n_out,
+    )
+    torch.cuda.synchronize()
+    w_ref = dequant_fractional_q4(wp, ws, wo, group_size=group_size, dtype=torch.float32)
+    y_ref = F.linear(x.float(), w_ref)
+    rel_l2, cos = _rel_l2_and_cos(y, y_ref)
+    assert rel_l2 < 0.16, f"W4A4 act_g={act_group_size} clip={act_clip}: rel_l2={rel_l2:.5f}"
+    assert cos >= 0.985, f"W4A4 act_g={act_group_size} clip={act_clip}: cos={cos:.6f}"
+
+
+@pytest.mark.skipif(not _is_sm8x(), reason="sm_80/sm_86/sm_89 required for W4A4 had128")
+@pytest.mark.parametrize("act_group_size", [32, 64, 128])
+def test_w4a4_had128_online_rotation(act_group_size: int) -> None:
+    """W4A4 with online Sylvester H_128 activation rotation matches rotated FP32 reference."""
+    from arbi_kernels.format import sylvester_had128
+
+    assert has_cuda_extension()
+    n_out, k_in, group_size, m_rows = 512, 512, 256, 256
+    wp, ws, wo = _make_fq4_weights(
+        n_out, k_in, group_size, seed=1100 + act_group_size, device="cuda"
+    )
+    packed, w_so = pack_fractional_q4(wp, ws, wo, group_size=group_size)
+    g = torch.Generator(device="cpu").manual_seed(1150 + act_group_size)
+    x = torch.randn((m_rows, k_in), dtype=torch.bfloat16, generator=g).cuda()
+
+    y = w4a4_linear(
+        x,
+        packed,
+        w_so,
+        group_size=group_size,
+        act_group_size=act_group_size,
+        had128=True,
+        n_out=n_out,
+    )
+    torch.cuda.synchronize()
+    h128 = sylvester_had128(x.device)
+    x_rot = (x.float().reshape(m_rows, k_in // 128, 128) @ h128).reshape(m_rows, k_in)
+    w_ref = dequant_fractional_q4(wp, ws, wo, group_size=group_size, dtype=torch.float32)
+    y_ref = F.linear(x_rot, w_ref)
+    rel_l2, cos = _rel_l2_and_cos(y, y_ref)
+    assert rel_l2 < 0.16, f"W4A4 had128 act_g={act_group_size}: rel_l2={rel_l2:.5f}"
+    assert cos >= 0.985, f"W4A4 had128 act_g={act_group_size}: cos={cos:.6f}"

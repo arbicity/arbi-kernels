@@ -106,16 +106,14 @@ def unpack_fractional_q4(
     """Exact bit-for-bit inverse of :func:`pack_fractional_q4`."""
     _validate_group_size(group_size)
     if w_packed.ndim != 4 or w_packed.dtype != torch.uint8:
-        raise ValueError(f"Expected 4D uint8 w_packed, got {w_packed.dtype} {tuple(w_packed.shape)}")
+        raise ValueError(
+            f"Expected 4D uint8 w_packed, got {w_packed.dtype} {tuple(w_packed.shape)}"
+        )
     n_pad16 = int(w_packed.shape[0]) * 16
     k_in = int(w_packed.shape[1]) * 32
     lo = w_packed & 0x0F
     hi = (w_packed >> 4) & 0x0F
-    q = (
-        torch.stack((lo, hi), dim=-2)
-        .permute(0, 2, 1, 3, 4)
-        .reshape(n_pad16, k_in)[:n_out]
-    )
+    q = torch.stack((lo, hi), dim=-2).permute(0, 2, 1, 3, 4).reshape(n_pad16, k_in)[:n_out]
     weight_packed = (q[:, 0::2] | (q[:, 1::2] << 4)).contiguous()
     weight_scale = w_so[:, :n_out, 0].t().contiguous()
     weight_offset = w_so[:, :n_out, 1].t().contiguous()
@@ -157,9 +155,14 @@ def fractional_q4_linear(
     group_size: int = 256,
     n_out: int | None = None,
     out_dtype: torch.dtype | None = None,
+    act_bits: int = 8,
+    act_group_size: int | None = None,
+    act_clip: float = 1.0,
+    had128: bool = False,
+    force_mma: int = 0,
     hooks: DispatchHooks | None = None,
 ) -> torch.Tensor:
-    """Generalized ``fractional_q4`` (INT4w x INT8a -> INT32) linear forward.
+    """Generalized ``fractional_q4`` (W4A8 / native W4A4 ``m16n8k64``) linear forward.
 
     Accepts either:
     - **Pre-packed weights** from :func:`pack_fractional_q4`:
@@ -168,10 +171,31 @@ def fractional_q4_linear(
     - **Raw unpacked weights**:
       ``fractional_q4_linear(x, weight_packed, weight_scale, weight_offset, group_size=256)``.
 
+    Args:
+        act_bits: Activation bitwidth (``8`` for bit-exact W4A8 via 2-plane ``m16n8k64`` on
+            Ampere/Ada or ``m16n8k32`` on Hopper/Blackwell; ``4`` for native W4A4 ``s4 x s4``).
+        act_group_size: Optional activation quantization group size (``32``, ``64``, ``128``, or
+            ``256``; must be ``<= group_size``). Defaults to ``group_size``.
+        act_clip: Symmetric clipping ratio in ``(0, 1]`` applied to ``amax`` for ``act_bits=4``.
+        had128: If ``True``, apply online Sylvester ``H_128`` rotation to activations before
+            quantization (for use with ``H_128``-rotated weights).
+        force_mma: Backend override: ``0`` (auto), ``4`` (force ``m16n8k64`` on ``sm_80..89``),
+            or ``8`` (force ``m16n8k32`` ``s8 x s8``).
+
     Supports ``M = 1..4096+`` (arbitrary leading batch dimensions),
     ``group_size in {32, 64, 128, 256}``, and ``bfloat16`` / ``float16`` outputs.
     """
     g = _validate_group_size(group_size)
+    if act_bits not in (4, 8):
+        raise ValueError(f"act_bits must be 4 or 8, got {act_bits}")
+    act_g = g if act_group_size is None else _validate_group_size(act_group_size)
+    if act_g > g:
+        raise ValueError(f"act_group_size ({act_g}) must be <= group_size ({g})")
+    if not (0.0 < float(act_clip) <= 1.0):
+        raise ValueError(f"act_clip must be in (0, 1], got {act_clip}")
+    if force_mma not in (0, 4, 8):
+        raise ValueError(f"force_mma must be 0, 4, or 8, got {force_mma}")
+
     target_dtype = out_dtype or x.dtype
     orig_shape = x.shape
     k_in = int(orig_shape[-1])
@@ -211,13 +235,16 @@ def fractional_q4_linear(
                 weight_packed, weight_scale, weight_offset, group_size=g
             )
         if hooks is not None:
+            use_decode = (
+                act_bits == 8 and not had128 and act_g == g and 1 <= m_rows <= 7 and k_in % 128 == 0
+            )
             path = (
                 "fractional_q4_decode"
-                if (1 <= m_rows <= 7 and k_in % 128 == 0)
-                else "fractional_q4_prefill"
+                if use_decode
+                else ("fractional_q4_w4a4_prefill" if act_bits == 4 else "fractional_q4_prefill")
             )
             hooks.record_dispatch(path)
-            hooks.record_site("fractional_q4", f"g{g}", "w4a8_i8")
+            hooks.record_site("fractional_q4", f"g{g}", "w4a4_i4" if act_bits == 4 else "w4a8_i8")
         out = torch.empty((m_rows, n_resolved), dtype=target_dtype, device=x.device)
         ops.fractional_q4_linear(
             x_2d.contiguous(),
@@ -228,6 +255,11 @@ def fractional_q4_linear(
             None,
             None,
             out,
+            int(act_bits),
+            int(act_g),
+            float(act_clip),
+            bool(had128),
+            int(force_mma),
         )
         return out.reshape(*orig_shape[:-1], n_resolved)
 
@@ -242,4 +274,42 @@ def fractional_q4_linear(
     else:
         raw_wp, raw_ws, raw_wo = weight_packed, weight_scale, weight_offset
     w = dequant_fractional_q4(raw_wp, raw_ws, raw_wo, group_size=g, dtype=torch.float32)
-    return F.linear(x.float(), w).to(target_dtype)
+    x_ref = x.float()
+    if had128:
+        from arbi_kernels.format import sylvester_had128
+
+        h128 = sylvester_had128(x.device)
+        x_ref = (x_ref.reshape(-1, k_in // 128, 128) @ h128).reshape(*orig_shape)
+    return F.linear(x_ref, w).to(target_dtype)
+
+
+@torch.no_grad()
+def w4a4_linear(
+    x: torch.Tensor,
+    weight_packed: torch.Tensor,
+    weight_scale: torch.Tensor,
+    weight_offset: torch.Tensor | None = None,
+    *,
+    group_size: int = 256,
+    act_group_size: int | None = None,
+    act_clip: float = 1.0,
+    had128: bool = False,
+    n_out: int | None = None,
+    out_dtype: torch.dtype | None = None,
+    hooks: DispatchHooks | None = None,
+) -> torch.Tensor:
+    """Native ``W4A4`` (``m16n8k64`` ``s4 x s4``) linear forward for ``fractional_q4`` weights."""
+    return fractional_q4_linear(
+        x,
+        weight_packed,
+        weight_scale,
+        weight_offset,
+        group_size=group_size,
+        n_out=n_out,
+        out_dtype=out_dtype,
+        act_bits=4,
+        act_group_size=act_group_size,
+        act_clip=act_clip,
+        had128=had128,
+        hooks=hooks,
+    )

@@ -18,6 +18,7 @@ from arbi_kernels.fractional_q4 import (
     fractional_q4_linear,
     pack_fractional_q4,
     unpack_fractional_q4,
+    w4a4_linear,
 )
 from arbi_kernels.hooks import DispatchHooks
 from arbi_kernels.linear import linear_forward, prep_h128_int8
@@ -40,6 +41,7 @@ __all__ = [
     "pack_fractional_q4",
     "prep_h128_int8",
     "unpack_fractional_q4",
+    "w4a4_linear",
 ]
 
 
