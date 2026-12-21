@@ -340,6 +340,15 @@ __global__ __launch_bounds__(32) void streamk_decode_ring_prep_i8_kernel(
     loader.stage_act_i8(raw, kt, lane, out + (static_cast<int64_t>(m) * K >> 2) + kt * 32, scales + kt * stride + m);
 }
 
+template <typename Loader>
+inline constexpr bool kLoaderDirectWarpFinish = [] {
+    if constexpr (requires { Loader::kDirectWarpFinish; }) {
+        return Loader::kDirectWarpFinish && Loader::kColStride == 1;
+    } else {
+        return false;
+    }
+}();
+
 template <typename Loader, int MF, int STAGES, int MINB, RingBody BODY = RingBody::DP4A, bool PREP = false,
           typename OutT = __nv_bfloat16, typename InT = __nv_bfloat16>
     requires DecodeWeightLoader<Loader>
@@ -369,7 +378,9 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
     // past `rows` reading zeros and publishing nothing. Staged rows are always MF, so that build folds the bound.
     const int mrows = PREP ? rows : MF;
     __shared__ typename Loader::Tables tables;
-    constexpr int kDirectSmem = (MF == 1 && !PREP && BODY == RingBody::DP4A) ? 128 : 1;
+    constexpr bool kDirectWarp = kLoaderDirectWarpFinish<Loader> && BODY == RingBody::DP4A;
+    constexpr bool kWholeTileFast = kDirectWarp || (MF == 1 && !PREP && BODY == RingBody::DP4A);
+    constexpr int kDirectSmem = (!kDirectWarp && MF == 1 && !PREP && BODY == RingBody::DP4A) ? 128 : 1;
     __shared__ float sOut[kDirectSmem];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -620,36 +631,59 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
                 facc1[m] += __shfl_xor_sync(0xFFFFFFFFu, facc1[m], Loader::kSumXor0);
                 facc1[m] += __shfl_xor_sync(0xFFFFFFFFu, facc1[m], Loader::kSumXor1);
             }
-            if constexpr (MF == 1 && !PREP) {
+            if constexpr (kWholeTileFast) {
                 if (kt == nk - 1 && i >= nk - 1) {
-                    // Whole-tile zero-atomic fast path: this CTA owns all nk steps of `tile`.
-                    // Write directly to C via 512B sOut with zero global partial atomics and
-                    // zero tile_done traffic.
-                    if ((lane & (Loader::kSumXor0 | Loader::kSumXor1)) == 0) {
-                        sOut[c0] = facc0[0];
-                        sOut[c0 + Loader::kColStride] = facc1[0];
-                    }
-                    __syncthreads();
-                    if (warp == 0) {
-                        const float4 v = reinterpret_cast<const float4*>(sOut)[lane];
-                        const int col = tile * 128 + (lane << 2);
-                        float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
-                        loader.finish4(v0, v1, v2, v3, col, lane);
-                        OutT* dst = C + col;
-                        if (col + 3 < N) {
-                            out_store2(dst, v0, v1);
-                            out_store2(dst + 2, v2, v3);
-                        } else if (col < N) {
-                            const float vals[4] = {v0, v1, v2, v3};
+                    if constexpr (kDirectWarp) {
+                        // Zero-sync, zero-atomic warp-local whole-tile epilogue: each warp owns its
+                        // 16 columns and writes directly to C with no __syncthreads() or sOut traffic.
+                        if ((lane & (Loader::kSumXor0 | Loader::kSumXor1)) == 0) {
+                            const int col = tile * 128 + c0;
                             #pragma unroll
-                            for (int e = 0; e < 4; ++e) {
-                                if (col + e < N) dst[e] = out_cast<OutT>(vals[e]);
+                            for (int m = 0; m < MF; ++m) {
+                                if (m < mrows) {
+                                    float v0 = facc0[m], v1 = facc1[m];
+                                    loader.finish2(v0, v1, col);
+                                    OutT* dst = C + static_cast<int64_t>(m) * N + col;
+                                    if (col + 1 < N) {
+                                        out_store2(dst, v0, v1);
+                                    } else if (col < N) {
+                                        dst[0] = out_cast<OutT>(v0);
+                                    }
+                                }
                             }
                         }
+                        #pragma unroll
+                        for (int m = 0; m < MF; ++m) { facc0[m] = 0.0f; facc1[m] = 0.0f; }
+                    } else {
+                        // Whole-tile zero-atomic fast path with cross-warp finish4 (e.g. dual Hadamard):
+                        // write directly to C via 512B sOut with zero global partial atomics and
+                        // zero tile_done traffic.
+                        if ((lane & (Loader::kSumXor0 | Loader::kSumXor1)) == 0) {
+                            sOut[c0] = facc0[0];
+                            sOut[c0 + Loader::kColStride] = facc1[0];
+                        }
+                        __syncthreads();
+                        if (warp == 0) {
+                            const float4 v = reinterpret_cast<const float4*>(sOut)[lane];
+                            const int col = tile * 128 + (lane << 2);
+                            float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
+                            loader.finish4(v0, v1, v2, v3, col, lane);
+                            OutT* dst = C + col;
+                            if (col + 3 < N) {
+                                out_store2(dst, v0, v1);
+                                out_store2(dst + 2, v2, v3);
+                            } else if (col < N) {
+                                const float vals[4] = {v0, v1, v2, v3};
+                                #pragma unroll
+                                for (int e = 0; e < 4; ++e) {
+                                    if (col + e < N) dst[e] = out_cast<OutT>(vals[e]);
+                                }
+                            }
+                        }
+                        facc0[0] = 0.0f;
+                        facc1[0] = 0.0f;
+                        if (i < nunits - 1) __syncthreads();
                     }
-                    facc0[0] = 0.0f;
-                    facc1[0] = 0.0f;
-                    if (i < nunits - 1) __syncthreads();
                     if (++kt == nk) { kt = 0; ++tile; }
                     if (++sl == nk) sl = 0;
                     continue;
@@ -672,7 +706,7 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
         if (++sl == nk) sl = 0;
     }
     ring::cp_async_wait<0>();
-    if constexpr (MF == 1 && !PREP && BODY == RingBody::DP4A) {
+    if constexpr (kWholeTileFast) {
         if (kt_first == 0 && (u1 % nk) == 0) {
             // Every tile in this share was finished directly via the whole-tile path.
             if (pdl_mode == 1 || pdl_mode == 2) arbi_pdl_release();
@@ -694,7 +728,7 @@ __global__ __launch_bounds__(256, MINB) void streamk_decode_ring_kernel(
         bool last = false;
         if (t <= tile_last) {
             const int cnt = min(u1, (t + 1) * nk) - max(u0, t * nk);
-            if constexpr (MF == 1 && !PREP && BODY == RingBody::DP4A) {
+            if constexpr (kWholeTileFast) {
                 if (cnt < nk) last = ring::arrive(tile_done[t], cnt) + cnt == nk;
             } else {
                 last = ring::arrive(tile_done[t], cnt) + cnt == nk;
@@ -729,8 +763,10 @@ template <typename Loader, int ROWS, RingBody BODY = RingBody::DP4A, bool PREP =
     constexpr int kStages = 2, kMinBlocks = ROWS >= 5 && BODY == RingBody::DP4A ? 3 : 4;
     auto kernel = streamk_decode_ring_kernel<Loader, ROWS, kStages, kMinBlocks, BODY, PREP, OutT, InT>;
     const int per_sm = ring::short_shares(N, K, sms) ? 3 : 4;
+    constexpr int kDirectSmemBytes =
+        (!kLoaderDirectWarpFinish<Loader> && ROWS == 1 && !PREP && BODY == RingBody::DP4A) ? 512 : 4;
     const ring::Plan pl = ring::plan(kernel, ring::ring_bytes<Loader::kStripStepBytes, kStages>(),
-        static_cast<int>(sizeof(typename Loader::Tables) + ((ROWS == 1 && !PREP && BODY == RingBody::DP4A) ? 512 : 4)),
+        static_cast<int>(sizeof(typename Loader::Tables) + kDirectSmemBytes),
         PREP ? 0 : ROWS, N, K, sms, per_sm, BODY == RingBody::F16_MMA, ring::loader_act_meta_floats<Loader>());
     if (pl.grid == 0) return false;
     const int num_tiles = (N + 127) >> 7;
