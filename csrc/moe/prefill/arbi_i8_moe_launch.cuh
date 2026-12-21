@@ -147,42 +147,53 @@ __device__ __forceinline__ void arbi_i8_moe_body(const I8MoeSeg seg, int M, int 
     // skipped, and a band whose first m-tile is empty ends the walk: every later
     // item lies in a later band. A tile is computed exactly as by the column
     // walk, so the walk moves no bit.
+    arbi_pdl_wait();
+    const int n_tiles = N / TILE_N;
     if constexpr (WALK == 1)
     {
+        // Hole-free linear mt-major walk: every real (mt, z, nt) item sits in a
+        // contiguous prefix [0, mt_actual * cols), so the first empty tile_expert[mt]
+        // immediately terminates the walk with optimal 1-tile load balance and all
+        // n_tiles * n_proj CTAs of the same m-tile co-resident in L2.
         for (int j = 0;; ++j)
         {
             const int w = (int) blockIdx.x + j * (int) gridDim.x;
             if (w >= seg.items) break;
-            int u, z, mt, nt, b0;
-            arbi_i8_walk_tile<true>(seg, w, seg.mt_max, u, z, mt, nt, b0);
-            const int e0 = seg.tile_expert[b0];
-            if (e0 < 0 || e0 >= seg.n_experts) break;
+            int mt, rem;
+            arbi_i8_walk_divmod(w, seg.per_band, seg.inv_per_band, mt, rem);
             const int e = seg.tile_expert[mt];
-            if (e < 0 || e >= seg.n_experts) continue;
+            if (e < 0 || e >= seg.n_experts) break;
+            int z = 0, nt = rem;
+            if (seg.splits > 1) arbi_i8_walk_divmod(rem, n_tiles, seg.inv_ntiles, z, nt);
             const uint32_t* B = (const uint32_t*) seg.B_ptrs[z][e];
             const half* svh = (const half*) seg.svh_ptrs[z][e];
-            arbi_i8_gemm_body<EXL3_I8_BODY_ARGS, SPLIT>(
+            arbi_i8_gemm_body<EXL3_I8_BODY_ARGS, SPLIT, false, false, false, false, OutC,
+                              /*SKIP_PDL_WAIT=*/true>(
                 seg.A[z], B, seg.a_scale[z], seg.C[z], svh, M, K, N, ldc, nt_full, w_scale, a_ld,
                 nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                nullptr, seg.tile_row0[mt], nt * TILE_N, seg.a_lo);
+                nullptr, seg.tile_row0[mt], nt * TILE_N, seg.a_lo, nullptr, 0, 0, 0, 0, 0,
+                j == 0);
             __syncthreads();
         }
         return;
     }
-    const int n_tiles = N / TILE_N;
     const int nt = (int) blockIdx.x % n_tiles;
     const int stride = (int) gridDim.x / n_tiles;
     const int z = (int) blockIdx.z;
+    bool first_tile = true;
     for (int mt = (int) blockIdx.x / n_tiles; mt < seg.mt_max; mt += stride)
     {
         const int e = seg.tile_expert[mt];
         if (e < 0 || e >= seg.n_experts) break;
         const uint32_t* B = (const uint32_t*) seg.B_ptrs[z][e];
         const half* svh = (const half*) seg.svh_ptrs[z][e];
-        arbi_i8_gemm_body<EXL3_I8_BODY_ARGS, SPLIT>(
+        arbi_i8_gemm_body<EXL3_I8_BODY_ARGS, SPLIT, false, false, false, false, OutC,
+                          /*SKIP_PDL_WAIT=*/true>(
             seg.A[z], B, seg.a_scale[z], seg.C[z], svh, M, K, N, ldc, nt_full, w_scale, a_ld,
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            nullptr, seg.tile_row0[mt], nt * TILE_N, seg.a_lo);
+            nullptr, seg.tile_row0[mt], nt * TILE_N, seg.a_lo, nullptr, 0, 0, 0, 0, 0,
+            first_tile);
+        first_tile = false;
         // The body ends in its epilogue's shared-memory staging; the next
         // tile's prologue writes the same bytes.
         __syncthreads();
@@ -205,6 +216,7 @@ void arbi_i8_moe_kernel(const I8MoeSeg seg, int M, int K, int N, int ldc, int nt
                         float w_scale, int a_ld)
 {
     arbi_i8_moe_body<BITS, CB, TILE_M, TILE_N, TILE_K, WARPS_M, WARPS_N, STAGES, SWIZZLE, NULL_DECODE, SHFL_NB, ELIDE_CLAMP, DBUF, FOLD_HAD, FOLD_F32, GROUP_SCALE, GROUP_W, ACC_MODE, ILV, WGROUP_W, WU8, WMIN, WIFOLD, WMIN2, MIN2_MODE, WSIGNED, WD_W, MIN2_ZUP, MINBLK, STREAM_K, WMIN2_U8, BAHEAD, WARPSPEC, WQB, EPI, FOLDV, MIN2_TAIL, SPLIT, WALK>(seg, M, K, N, ldc, nt_full, w_scale, a_ld);
+    arbi_pdl_release();
 }
 
 //: The same launch with a residency floor in its bounds (`MINBLK` CTAs per SM), for the
@@ -226,6 +238,7 @@ void arbi_i8_moe_kernel_mb(const I8MoeSeg seg, int M, int K, int N, int ldc, int
                            float w_scale, int a_ld)
 {
     arbi_i8_moe_body<BITS, CB, TILE_M, TILE_N, TILE_K, WARPS_M, WARPS_N, STAGES, SWIZZLE, NULL_DECODE, SHFL_NB, ELIDE_CLAMP, DBUF, FOLD_HAD, FOLD_F32, GROUP_SCALE, GROUP_W, ACC_MODE, ILV, WGROUP_W, WU8, WMIN, WIFOLD, WMIN2, MIN2_MODE, WSIGNED, WD_W, MIN2_ZUP, MINBLK, STREAM_K, WMIN2_U8, BAHEAD, WARPSPEC, WQB, EPI, FOLDV, MIN2_TAIL, SPLIT, WALK>(seg, M, K, N, ldc, nt_full, w_scale, a_ld);
+    arbi_pdl_release();
 }
 
 //: ONE EXPERT, NO TABLES: a dense linear on the split operands
@@ -455,7 +468,10 @@ static inline int arbi_i8_moe_walk(I8MoeSeg& seg, int n_tiles, int n_proj, int r
         seg.band = 0;
         return rows * n_tiles;
     }
-    arbi_i8_band_plan(seg, m_tiles, n_tiles, resident);
+    seg.band = 1;
+    seg.per_band = cols;
+    seg.inv_band = 1.0f;
+    seg.inv_per_band = 1.0f / (float) cols;
     return grid;
 }
 
@@ -483,7 +499,19 @@ static inline int arbi_i8_moe_walk(I8MoeSeg& seg, int n_tiles, int n_proj, int r
         constexpr bool _ONE = decltype(_one)::value;                                          \
         constexpr int _WALK = decltype(_walk)::value;                                         \
         constexpr bool _MB = _SP && (TM) >= 64;                                               \
-        constexpr int _ST = (ST);                                                             \
+        constexpr int _STAGE_BYTES = (TM * TK) * (_SP ? 2 : 1) +                              \
+                                     ((TK / 16) * (TN / 16) * (4 * tile_words<BI, CBI>())) +  \
+                                     (((GS) && (BA) == 2) ? (TM) * 4 : 0);                    \
+        /* 3-stage cp.async pipeline for ARBI trellis MoE where occupancy is preserved:          */ \
+        /* (a) 2 CTAs/SM still fit in 99 KB (shapes 98, 94, and 85 at R<=8), OR                  */ \
+        /* (b) 2 CTAs/SM already exceed 99 KB at 2 stages (e.g. shape 111 at R>=9) or 512T CTA.  */ \
+        constexpr int _ST = (is_arbi_trellis_cb(CBI) && !_SP &&                               \
+                             ((3 * _STAGE_BYTES <= 49152) ||                                  \
+                              (2 * (2 * _STAGE_BYTES + 256) > 101376 &&                       \
+                               3 * _STAGE_BYTES + 256 <= 98304) ||                            \
+                              (32 * (WM_) * (WN_) >= 512 && 3 * _STAGE_BYTES <= 98304)))      \
+                                ? 3                                                           \
+                                : (ST);                                                       \
         /* two CTAs per SM where the register file allows it at 128 per thread */             \
         constexpr int _MINB = 32 * (WM_) * (WN_) <= 256 ? 2 : 1;                              \
         auto kern = [] {                                                                      \
@@ -587,12 +615,14 @@ static inline int arbi_i8_moe_walk(I8MoeSeg& seg, int n_tiles, int n_proj, int r
                                               EXL3_I8_FOLDV, false, _SP, 1>;                  \
             }();                                                                              \
             arbi_i8_moe_set_smem((const void*) _kb, smem, _threads);                          \
-            _kb<<<dim3((unsigned) _grid, 1, 1), _threads, smem, stream>>>(                    \
-                _seg, M, K, N, ldc, nt_full, w_scale, a_ld);                                  \
+            ARBI_PDL_LAUNCH(_kb, dim3((unsigned) _grid, 1, 1), dim3((unsigned) _threads),     \
+                            (size_t) smem, stream, _seg, M, K, N, ldc, nt_full, w_scale,      \
+                            a_ld);                                                            \
             return;                                                                           \
         }                                                                                     \
         dim3 grid((unsigned) _grid, 1, (unsigned) n_proj);                                    \
-        kern<<<grid, _threads, smem, stream>>>(_seg, M, K, N, ldc, nt_full, w_scale, a_ld);   \
+        ARBI_PDL_LAUNCH(kern, grid, dim3((unsigned) _threads), (size_t) smem, stream, _seg,   \
+                        M, K, N, ldc, nt_full, w_scale, a_ld);                                \
         }                                                                                     \
         };                                                                                    \
         constexpr bool _SPLIT_OK = (BA) == 1 &&                                               \
@@ -893,7 +923,14 @@ EXL3_I8_MOE_DISPATCH_LINKAGE void EXL3_I8_MOE_DISPATCH_NAME(EXL3_I8_MOE_DISPATCH
         case 118: LAUNCHC(32, 128, 128, 1, 4, 2, 8, false, false, true, false, true, true, true, 128, 2); break;
 #endif
 #if EXL3_I8_SV(111)
+#if defined(EXL3_I8_TU_ARBI)
+        // ARBI w20lloyd-tb: 1x8 warps (256T, WNT=1, WMT=8) cuts fp accumulators in half (64 vs
+        // 128 regs), eliminates register spills, doubles warps/SM (16 vs 8 at R<=8, 8 vs 4 at
+        // R>=9), keeps 1x B-decode reuse across all 128 rows, and enables hoisted load_B for all R.
+        case 111: LAUNCHC(128, 128, 128, 1, 8, 2, 8, false, false, true, false, true, true, true, 128, 2); break;
+#else
         case 111: LAUNCHC(128, 128, 128, 1, 4, 2, 8, false, false, true, false, true, true, true, 128, 2); break;
+#endif
 #endif
         default:
             TORCH_CHECK(false, "grouped int8 GEMM: shape_id ", shape_id, " is not on the MoE "

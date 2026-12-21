@@ -32,6 +32,7 @@
 // activation. The down output gets the same treatment against the product's
 // peak, undone in the combine. Identity on every row below the threshold.
 #pragma once
+#include "common/pdl.cuh"
 
 // One CTA per row; each warp owns up to MOE_PREP_BLOCKS_PER_WARP 128-blocks of
 // it, strided by the warp count. A row of at most MOE_PREP_MAX_WARPS blocks
@@ -223,6 +224,7 @@ void moe_layout_kernel(const int64_t* __restrict__ indices, int slots, int n_exp
     const int t = threadIdx.x;
     if (t < n_experts) count[t] = 0;
     __syncthreads();
+    arbi_pdl_wait();
     for (int s = t; s < slots; s += blockDim.x)
     {
         const int64_t e = indices[s];
@@ -259,6 +261,7 @@ void moe_layout_kernel(const int64_t* __restrict__ indices, int slots, int n_exp
         const int64_t e = indices[s];
         slot_pos[s] = (e >= 0 && e < n_experts) ? start[e] + atomicAdd(&count[e], 1) : -1;
     }
+    arbi_pdl_release();
 }
 
 // ---------------------------------------------------------------------------
@@ -289,6 +292,7 @@ void moe_prep_in_kernel(const T* __restrict__ x, int size_k, const int64_t* __re
                       (ONE && BPW <= MOE_DENSE_PREP_MAX_BLOCKS_PER_WARP),
                   "a warp holds one block or MOE_PREP_BLOCKS_PER_WARP of them; only the dense "
                   "prep holds more");
+    if constexpr (ONE) arbi_pdl_wait();
     __shared__ float sh[MOE_PREP_MAX_WARPS];
     const int tok = (int) blockIdx.x;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -313,7 +317,8 @@ void moe_prep_in_kernel(const T* __restrict__ x, int size_k, const int64_t* __re
         }
         else
         {
-            const T* xp = x + (size_t) tok * size_k + (b << 7) + (lane << 2);
+            const uint2 raw = *reinterpret_cast<const uint2*>(x + (size_t) tok * size_k + (b << 7) + (lane << 2));
+            const T* xp = reinterpret_cast<const T*>(&raw);
             #pragma unroll
             for (int i = 0; i < 4; ++i) xv[i] = __half2float(__float2half_rn(to_f32<T>(xp[i])));
         }
@@ -322,6 +327,7 @@ void moe_prep_in_kernel(const T* __restrict__ x, int size_k, const int64_t* __re
         x23[j] = __floats2half2_rn(xv[2], xv[3]);
     }
     const float r = moe_pow2_range(moe_block_max(pk, sh, nwarps));
+    if constexpr (!ONE) arbi_pdl_wait();  // x + row_range reduction overlapped with moe_layout tail
     for (int k = 0; k < top_k; ++k)
     {
         int row, e = 0;
@@ -353,6 +359,7 @@ void moe_prep_in_kernel(const T* __restrict__ x, int size_k, const int64_t* __re
             }
         }
     }
+    arbi_pdl_release();
 }
 
 // ---------------------------------------------------------------------------
@@ -385,8 +392,9 @@ void moe_prep_dn_kernel(const half* __restrict__ gate, const half* __restrict__ 
 {
     __shared__ float sh[MOE_PREP_MAX_WARPS];
     const int slot = (int) blockIdx.x;
+    arbi_pdl_wait();
     const int row = slot_pos[slot];
-    if (row < 0) return;
+    if (row < 0) { arbi_pdl_release(); return; }
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int nwarps = blockDim.x >> 5;
     const int nblocks = size_k >> 7;
@@ -400,13 +408,18 @@ void moe_prep_dn_kernel(const half* __restrict__ gate, const half* __restrict__ 
         const int b = warp + j * nwarps;
         if (b >= nblocks) break;
         const size_t off = (size_t) row * size_k + (b << 7) + (lane << 2);
+        const uint2 up_raw = *reinterpret_cast<const uint2*>(up + off);
+        const half* up_h = reinterpret_cast<const half*>(&up_raw);
+        uint2 gate_raw{};
+        if (gate != nullptr) gate_raw = *reinterpret_cast<const uint2*>(gate + off);
+        const half* gate_h = reinterpret_cast<const half*>(&gate_raw);
         #pragma unroll
         for (int i = 0; i < 4; ++i)
         {
-            const float u = __half2float(up[off + i]) * inv_r;
+            const float u = __half2float(up_h[i]) * inv_r;
             if (gate != nullptr)
             {
-                const float g = __half2float(gate[off + i]) * inv_r;
+                const float g = __half2float(gate_h[i]) * inv_r;
                 if (act == MOE_PREP_ACT_SOFTCAP)
                     m[j][i] = (act_p0 * tanhf(g / act_p0)) * sigmoid_f32(g) * (act_p1 * tanhf(u / act_p1));
                 else if (act == MOE_PREP_ACT_POST_SILU_CLIP)
@@ -437,11 +450,13 @@ void moe_prep_dn_kernel(const half* __restrict__ gate, const half* __restrict__ 
     {
         const int b = warp + j * nwarps;
         if (b >= nblocks) break;
-        const half* sp = (const half*) suh[e] + (b << 7) + (lane << 2);
+        const uint2 sp_raw = *reinterpret_cast<const uint2*>((const half*) suh[e] + (b << 7) + (lane << 2));
+        const half* sp = reinterpret_cast<const half*>(&sp_raw);
         const float u[4] = {__half2float(sp[0]), __half2float(sp[1]), __half2float(sp[2]),
                             __half2float(sp[3])};
         moe_rot_quant_store_scaled(m[j], u, row, b, lane, size_k, out, scale, ld, mul, lo_plane);
     }
+    arbi_pdl_release();
 }
 
 // ---------------------------------------------------------------------------
@@ -455,6 +470,7 @@ void moe_combine_kernel(const half* __restrict__ y, int hidden, const int* __res
                         const O* __restrict__ shared)
 {
     const int tok = (int) blockIdx.x;
+    arbi_pdl_wait();
     for (int c = threadIdx.x * 2; c < hidden; c += blockDim.x * 2)
     {
         float s0 = 0.0f, s1 = 0.0f;
@@ -475,6 +491,7 @@ void moe_combine_kernel(const half* __restrict__ y, int hidden, const int* __res
         out[(size_t) tok * hidden + c] = from_f32<O>(s0);
         out[(size_t) tok * hidden + c + 1] = from_f32<O>(s1);
     }
+    arbi_pdl_release();
 }
 
 // ---------------------------------------------------------------------------
@@ -518,7 +535,7 @@ void moe_layout(const at::Tensor& indices, int64_t n_experts, at::IntArrayRef cl
                 "moe_layout: slot_pos must be int32, one per slot");
     const at::cuda::OptionalCUDAGuard guard(indices.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    moe_layout_kernel<<<1, MOE_LAYOUT_THREADS, 0, stream>>>(
+    ARBI_PDL_LAUNCH(moe_layout_kernel, dim3(1), dim3(MOE_LAYOUT_THREADS), 0, stream,
         indices.data_ptr<int64_t>(), (int) indices.numel(), (int) n_experts, cls,
         tile_expert.data_ptr<int>(), tile_row0.data_ptr<int>(), slot_pos.data_ptr<int>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -604,8 +621,9 @@ void moe_prep_in(const at::Tensor& x, const at::Tensor& indices, const at::Tenso
     int8_t* o1 = nproj > 1 ? (int8_t*) out[1].data_ptr() : nullptr;
     float* c1 = nproj > 1 ? scale[1].data_ptr<float>() : nullptr;
 #define MOE_IN_LAUNCH_BPW(T, NP, BPW)                                                          \
-    moe_prep_in_kernel<T, NP, false, BPW><<<(unsigned) tokens, threads, 0, stream>>>(         \
-        (const T*) x.data_ptr(), (int) size_k, indices.data_ptr<int64_t>(),                   \
+    ARBI_PDL_LAUNCH((moe_prep_in_kernel<T, NP, false, BPW>), dim3((unsigned) tokens),          \
+                    dim3((unsigned) threads), 0, stream,                                       \
+        (const T*) x.data_ptr(), (int) size_k, indices.data_ptr<int64_t>(),                    \
         slot_pos.data_ptr<int>(), (int) indices.size(1), suh_ptrs[0].data_ptr<int64_t>(), s1,  \
         (int8_t*) out[0].data_ptr(), o1, scale[0].data_ptr<float>(), c1, (int) rows,           \
         row_range.data_ptr<float>(), split ? (size_t) (rows * size_k) : 0, (int) size_k)
@@ -669,12 +687,13 @@ void moe_prep_dn(const c10::optional<at::Tensor>& gate, const at::Tensor& up,
     const int64_t slots = indices.numel();
     if (slots == 0) return;
 #define MOE_DN_LAUNCH_BPW(WT, BPW)                                                             \
-    moe_prep_dn_kernel<WT, BPW><<<(unsigned) slots, moe_prep_warps(size_k) * WARP, 0, stream>>>( \
-        gate.has_value() ? (const half*) gate->data_ptr() : nullptr,                          \
-        (const half*) up.data_ptr(), (int) size_k, indices.data_ptr<int64_t>(),               \
+    ARBI_PDL_LAUNCH((moe_prep_dn_kernel<WT, BPW>), dim3((unsigned) slots),                     \
+                    dim3((unsigned) (moe_prep_warps(size_k) * WARP)), 0, stream,               \
+        gate.has_value() ? (const half*) gate->data_ptr() : nullptr,                           \
+        (const half*) up.data_ptr(), (int) size_k, indices.data_ptr<int64_t>(),                \
         (const WT*) weights.data_ptr(), slot_pos.data_ptr<int>(), suh_ptrs.data_ptr<int64_t>(), \
-        (int8_t*) out.data_ptr(), scale.data_ptr<float>(), (int) rows,                        \
-        row_range.data_ptr<float>(), row_range_out.data_ptr<float>(),                         \
+        (int8_t*) out.data_ptr(), scale.data_ptr<float>(), (int) rows,                         \
+        row_range.data_ptr<float>(), row_range_out.data_ptr<float>(),                          \
         split ? (size_t) (rows * size_k) : 0, (int) act, (float) act_p0, (float) act_p1)
 #define MOE_DN_LAUNCH(WT)                                                                      \
     do {                                                                                       \
@@ -709,9 +728,9 @@ void moe_combine(const at::Tensor& y, const at::Tensor& slot_pos, const at::Tens
     if (tokens == 0) return;
     const int top_k = (int) (slot_pos.numel() / tokens);
 #define MOE_COMBINE_LAUNCH(O)                                                                  \
-    moe_combine_kernel<O><<<(unsigned) tokens, 256, 0, stream>>>(                             \
-        (const half*) y.data_ptr(), (int) hidden, slot_pos.data_ptr<int>(), top_k,            \
-        row_range.data_ptr<float>(), (O*) out.data_ptr(),                                     \
+    ARBI_PDL_LAUNCH((moe_combine_kernel<O>), dim3((unsigned) tokens), dim3(256), 0, stream,    \
+        (const half*) y.data_ptr(), (int) hidden, slot_pos.data_ptr<int>(), top_k,             \
+        row_range.data_ptr<float>(), (O*) out.data_ptr(),                                      \
         shared.has_value() ? (const O*) shared->data_ptr() : nullptr)
     if (out.scalar_type() == at::kBFloat16) MOE_COMBINE_LAUNCH(__nv_bfloat16);
     else if (out.scalar_type() == at::kHalf) MOE_COMBINE_LAUNCH(half);
