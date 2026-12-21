@@ -29,7 +29,8 @@ template <int BITS, int CB, int TILE_M, int TILE_N, int TILE_K, int WARPS_M, int
           bool STREAM_K, bool WMIN2_U8, int BAHEAD = 0, bool WARPSPEC = false,
           int WQB = 8, int EPI = 0, int FOLDV = 0,
           bool MIN2_TAIL = false, int SPLIT = 0, bool LORA = false,
-          bool IDV2 = false, bool SPLITK = false, bool RANGED = false, class Output = OutC>
+          bool IDV2 = false, bool SPLITK = false, bool RANGED = false, class Output = OutC,
+          bool SKIP_PDL_WAIT = false>
 __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, const uint32_t* __restrict__ B,
                          const float* __restrict__ a_scale, Output C,
                          const half* __restrict__ svh,
@@ -48,7 +49,8 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
                          int seg_bm = -1, int seg_bn = 0, size_t a_lo = 0,
                          const float* __restrict__ row_range = nullptr,
                          int store_m = 0, int store_n = 0,
-                         int sk_z = 0, int sk_s = 0, int sk_u = 0)
+                         int sk_z = 0, int sk_s = 0, int sk_u = 0,
+                         bool load_grid = true)
 {
     // ---- THE RANGED STORE (RANGED) ----------------------------------------
     // A caller whose A-prep ranged each row down by a power of two
@@ -95,8 +97,8 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
     //: the kernel before it: on the plain k loop nothing ahead of the prologue reads an
     //: activation operand or writes global memory, so its weight traffic overlaps that
     //: kernel's tail. Every other form waits at entry. No-op below sm_90.
-    constexpr bool PDL_EARLY_W = arbi_pdl_arch() && !STREAM_K && !WMIN && !WMIN2 && !WARPSPEC && !LORA && !RANGED;
-    if constexpr (!PDL_EARLY_W) arbi_pdl_wait();
+    constexpr bool PDL_EARLY_W = !SKIP_PDL_WAIT && arbi_pdl_arch() && !STREAM_K && !WMIN && !WMIN2 && !WARPSPEC && !LORA && !RANGED;
+    if constexpr (!SKIP_PDL_WAIT && !PDL_EARLY_W) arbi_pdl_wait();
     static_assert(!SPLIT || (ACC_MODE == 1 && GROUP_SCALE && GROUP_W == TILE_K && !DBUF
                              && ILV == 0 && BAHEAD == 0 && !STREAM_K && !WARPSPEC
                              && WGROUP_W == 0 && !WMIN && !WMIN2 && !NULL_DECODE
@@ -353,11 +355,14 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
     const int grp = lane >> 2, tid = lane & 3;
     if constexpr (GRID_WORDS > 0)
     {
-        //: cooperative, coalesced, before any stage is issued; the barrier is
-        //: the one thing the fill adds to a CTA's life and it is paid once.
-        const uint32_t* g_table = gguf_grid_ranks<CB>::table();
-        for (int i = t; i < GRID_WORDS; i += THREADS) sGrid[i] = g_table[i];
-        __syncthreads();
+        if (load_grid)
+        {
+            //: cooperative, coalesced, before any stage is issued; the barrier is
+            //: the one thing the fill adds to a CTA's life and it is paid once.
+            const uint32_t* g_table = gguf_grid_ranks<CB>::table();
+            for (int i = t; i < GRID_WORDS; i += THREADS) sGrid[i] = g_table[i];
+            __syncthreads();
+        }
     }
 
     // CTA rasterisation swizzle (CUTLASS `GemmIdentityThreadblockSwizzle`).
@@ -831,13 +836,17 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
     // out not to need it.  Nothing between TILE_M 16 and 128 is constrained by
     // any measurement, which is exactly why the bound is 16 and not something
     // larger.
-    constexpr bool HOIST_STAGING = !(STAGE_SCALE && TILE_M <= 16) && !is_arbi_trellis_cb(CB);
+    constexpr bool HOIST_STAGING = !(STAGE_SCALE && TILE_M <= 16);
+    constexpr bool ARBI_HOIST_B = is_arbi_trellis_cb(CB) && (B_KT_STEP != 0 || THREADS >= 256);
     constexpr int A_HELD = HOIST_STAGING ? (A_MT_STEP ? 1 : A_STEPS) : 1;
-    constexpr int B_HELD = HOIST_STAGING ? (B_KT_STEP ? 1 : B_STEPS) : 1;
+    constexpr int B_HELD = is_arbi_trellis_cb(CB)
+                               ? (ARBI_HOIST_B ? (B_KT_STEP ? 1 : B_STEPS) : 1)
+                               : (HOIST_STAGING ? (B_KT_STEP ? 1 : B_STEPS) : 1);
     int a_off[A_HELD];
     int b_off[B_HELD];
     const int a_step = A_MT_STEP * k32_total * 512;
-    const int b_step = B_KT_STEP * nt_full * TILE_WORDS;
+    const int b_step = is_arbi_trellis_cb(CB) ? (B_KT_STEP * TILE_WORDS)
+                                             : (B_KT_STEP * nt_full * TILE_WORDS);
     #pragma unroll
     for (int p = 0; p < A_HELD; ++p)
     {
@@ -845,12 +854,35 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
         const int mt = c / A_ROW_CHUNKS;
         a_off[p] = mt * k32_total * 512 + (c - mt * A_ROW_CHUNKS) * 16;
     }
-    #pragma unroll
-    for (int p = 0; p < B_HELD; ++p)
+    if constexpr (is_arbi_trellis_cb(CB))
     {
-        const int c = t + p * THREADS;
-        const int kt = c / B_ROW_CHUNKS;
-        b_off[p] = kt * nt_full * TILE_WORDS + (c - kt * B_ROW_CHUNKS) * 4;
+        if constexpr (ARBI_HOIST_B)
+        {
+            constexpr int TILE_CHUNKS = TILE_WORDS / 4;
+            const int k16_total = K >> 4;
+            #pragma unroll
+            for (int p = 0; p < B_HELD; ++p)
+            {
+                const int c = t + p * THREADS;
+                if constexpr (B_CHUNKS % THREADS != 0)
+                    if (c >= B_CHUNKS) { b_off[p] = 0; continue; }
+                const int tile_idx = c / TILE_CHUNKS;
+                const int chunk = c - tile_idx * TILE_CHUNKS;
+                const int kt = tile_idx / NT16;
+                const int nt = tile_idx - kt * NT16;
+                b_off[p] = (nt * k16_total + kt) * TILE_WORDS + chunk * 4;
+            }
+        }
+    }
+    else
+    {
+        #pragma unroll
+        for (int p = 0; p < B_HELD; ++p)
+        {
+            const int c = t + p * THREADS;
+            const int kt = c / B_ROW_CHUNKS;
+            b_off[p] = kt * nt_full * TILE_WORDS + (c - kt * B_ROW_CHUNKS) * 4;
+        }
     }
 
     // Stage loaders.  A is contiguous over (k32) for a fixed m-tile; B is
@@ -906,19 +938,44 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
             // in the mainloop's K-major layout ((kt) * NT16 + nt) * TILE_WORDS so the rest of the
             // mainloop is 100% unchanged. Each tile is TILE_WORDS / 4 = R whole 16-byte chunks.
             static_assert(TILE_WORDS % 4 == 0, "ARBI trellis tile is whole 16-byte chunks");
-            constexpr int TILE_CHUNKS = TILE_WORDS / 4;
-            const int kt_0 = it * KT16;
             const int k16_total = K >> 4;
-            for (int c = t; c < B_CHUNKS; c += THREADS)
+            if constexpr (ARBI_HOIST_B)
             {
-                const int tile_idx = c / TILE_CHUNKS;
-                const int chunk = c - tile_idx * TILE_CHUNKS;
-                const int kt = tile_idx / NT16;
-                const int nt = tile_idx - kt * NT16;
-                const uint32_t* src =
-                    B + ((size_t) (block_n / 16 + nt) * k16_total + (kt_0 + kt)) * TILE_WORDS
-                    + chunk * 4;
-                cp_async16(sB(stage) + (size_t) c * 4, src);
+                const uint32_t* base =
+                    B + ((size_t) (block_n / 16) * k16_total + (size_t) (it * KT16)) * TILE_WORDS;
+                int off = b_off[0];
+                #pragma unroll
+                for (int p = 0; p < B_STEPS; ++p)
+                {
+                    const int c = t + p * THREADS;
+                    if constexpr (B_CHUNKS % THREADS != 0)
+                        if (c >= B_CHUNKS) continue;
+                    if constexpr (B_HELD == 1)
+                    {
+                        cp_async16(sB(stage) + (size_t) c * 4, base + off);
+                        off += b_step;
+                    }
+                    else
+                    {
+                        cp_async16(sB(stage) + (size_t) c * 4, base + b_off[p]);
+                    }
+                }
+            }
+            else
+            {
+                constexpr int TILE_CHUNKS = TILE_WORDS / 4;
+                const int kt_0 = it * KT16;
+                for (int c = t; c < B_CHUNKS; c += THREADS)
+                {
+                    const int tile_idx = c / TILE_CHUNKS;
+                    const int chunk = c - tile_idx * TILE_CHUNKS;
+                    const int kt = tile_idx / NT16;
+                    const int nt = tile_idx - kt * NT16;
+                    const uint32_t* src =
+                        B + ((size_t) (block_n / 16 + nt) * k16_total + (kt_0 + kt)) * TILE_WORDS
+                        + chunk * 4;
+                    cp_async16(sB(stage) + (size_t) c * 4, src);
+                }
             }
         }
         else if constexpr (HOIST_STAGING)
