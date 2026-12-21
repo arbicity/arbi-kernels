@@ -26,6 +26,7 @@
 #include "dense/streamk/_streamk_trellis_prefill_exact.cuh"
 #include "dense/streamk/_streamk_trellis_split.h"
 #include "common/had128.cuh"
+#include "common/pdl.cuh"
 
 namespace arbi::streamk {
 
@@ -112,7 +113,7 @@ static void launch_trellis_prefill_256(
             constexpr int smem = tp::dp_smem_bytes<R_BITS>();
             auto kernel = tp::gemm_dp_kernel<R_BITS, DUAL_HAD, CODEBOOK, ACT, OutT>;
             _ensure_trellis_smem(kernel, dev, smem);
-            kernel<<<plan.dp_tiles, tp::kThreads, smem, stream>>>(
+            ARBI_PDL_LAUNCH(kernel, dim3(static_cast<unsigned>(plan.dp_tiles)), dim3(tp::kThreads), smem, stream,
                 A, a_scale, w_main, w_scale, C, M, N, K, grid_m, grid_n, a_scale_stride);
         } else {
             TORCH_CHECK(false, "trellis prefill: no whole-tile kernel fits this width's group form");
@@ -122,7 +123,7 @@ static void launch_trellis_prefill_256(
         constexpr int smem = tp::sk_smem_bytes<R_BITS, ACT>();
         auto kernel = tp::gemm_sk_kernel<R_BITS, DUAL_HAD, CODEBOOK, ACT, OutT>;
         _ensure_trellis_smem(kernel, dev, smem);
-        kernel<<<plan.sk_ctas, tp::kThreads, smem, stream>>>(
+        ARBI_PDL_LAUNCH(kernel, dim3(static_cast<unsigned>(plan.sk_ctas)), dim3(tp::kThreads), smem, stream,
             A, a_scale, w_main, w_scale, partials_i32, tile_done, C, M, N, K, grid_m, grid_n, plan.dp_tiles,
             a_scale_stride);
     }

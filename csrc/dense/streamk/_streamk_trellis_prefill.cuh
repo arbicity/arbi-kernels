@@ -34,6 +34,7 @@
 
 #include <type_traits>
 
+#include "common/pdl.cuh"
 #include "_streamk_out_store.cuh"
 #include "_streamk_trellis_zerodrain.cuh"
 
@@ -112,6 +113,18 @@ struct FragOffsets;
 struct FragOffsetsC;
 template <int ACT>
 using FragOffsetsFor = std::conditional_t<ACT == kActRow, FragOffsets, FragOffsetsC>;
+template <int ACT, int R_BITS = 0>
+__host__ __device__ constexpr bool sk_compact_offsets()
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    // On Blackwell (sm_120), R=6/9/10 in gemm_sk_kernel spill 68-80B stores / 100-132B loads at 255 regs
+    // with the 16-reg FragOffsets table; FragOffsetsC (2 regs) frees 14 regs and achieves 0 spills.
+    if constexpr (ACT == kActRow && (R_BITS == 6 || R_BITS == 9 || R_BITS == 10)) return true;
+#endif
+    return ACT != kActRow;
+}
+template <int ACT, int R_BITS = 0>
+using SkFragOffsetsFor = std::conditional_t<sk_compact_offsets<ACT, R_BITS>(), FragOffsetsC, FragOffsets>;
 
 template <class SC>
 __device__ __forceinline__ void issue_scales(SC& s, const float* __restrict__ a_scale, const half* __restrict__ w_scale,
@@ -519,6 +532,10 @@ __host__ __device__ constexpr int dp_w_issue_at(int h)
 template <int R_BITS, int CODEBOOK>
 __host__ __device__ constexpr bool sk_quarter_per_row()
 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    // On Blackwell (sm_120), decoding q2+q3 together on R=6/10 increases register pressure and spills.
+    if constexpr (kCbRing<CODEBOOK> && (R_BITS == 6 || R_BITS == 10)) return true;
+#endif
     if constexpr (kCbRing<CODEBOOK> && (R_BITS == 6 || R_BITS == 10)) return false;
     return R_BITS != 12;
 }
@@ -570,9 +587,9 @@ template <int R_BITS, int CODEBOOK>
 __host__ __device__ constexpr SkASchedule sk_a_schedule()
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    // On Blackwell (sm_120), R=8 kSkASpread spills 64B stores / 96B loads; kSkAMid achieves
-    // 0 spills (254 regs) with SA=2 (matching host sk_smem_bytes).
-    if constexpr (R_BITS == 8) return kSkAMid;
+    // On Blackwell (sm_120), R=8 kSkASpread and R=9/10 kSkABarrier spill 64-68B stores / 96-100B loads;
+    // kSkAMid achieves 0 spills (<=254 regs) with SA=2 (matching host sk_smem_bytes).
+    if constexpr (R_BITS == 8 || R_BITS == 9 || R_BITS == 10) return kSkAMid;
 #endif
     if constexpr (kCbRing<CODEBOOK> && R_BITS == 10) return kSkABarrier;
     return sk_a_schedule<R_BITS>();
@@ -738,9 +755,11 @@ void gemm_dp_kernel(
     // Commit groups: W[0..kAW-1], A[0], A[1], then per iteration j: W[j + kAW] at its start and A[j + 2] at
     // its middle. Tile t's row r0 is decoded in the second k-step of iteration t - 3 and row r1 in the first
     // of t - 2; both are stored in the middle of t - 2 and read from the middle of t - 1.
-    issue_scales(sScale, a_scale, w_scale, M, N, row0, bn, tid);
+    // On sm_90+ (PDL), prefetch constant weights W[0..kAW-1] before waiting on the preceding kernel (prep).
     #pragma unroll
     for (int j = 0; j < kAW; ++j) issue_w(j);
+    arbi_pdl_wait();
+    issue_scales(sScale, a_scale, w_scale, M, N, row0, bn, tid);
     issue_a(0, true);
     cp_async_commit_g();
     issue_a(1, true);
@@ -926,6 +945,7 @@ void gemm_dp_kernel(
     cp_async_wait_g<0>();
     __syncthreads();
     epilogue<DUAL_HAD, OutT>(acc, smem_raw, sScale, C, M, N, row0, bn, warp, lane);
+    arbi_pdl_release();
 }
 
 // Stream-K kernel rings: two A stages (three in the block form, whose A fragments are read up to the end of
@@ -979,6 +999,7 @@ void gemm_sk_kernel(
     if constexpr (kLut) sLut[tid] = codebook_lut<CODEBOOK>()[tid];
     // Every warp's first decode reads table entries the other warps wrote.
     __syncthreads();
+    arbi_pdl_wait();
     const int8_t* lut = kLut ? sLut : nullptr;
     const int warp = tid >> 5, lane = tid & 31;
     const int wm = warp >> 1, wn = warp & 1;
@@ -993,7 +1014,7 @@ void gemm_sk_kernel(
     const int dec_o1 = dec_p1 * kTileK + swz(dec_p1, dec_kq);
     const uint32_t sA_u = smem_u32(sA_base);
     const uint32_t sB_u = smem_u32(sB_base);
-    const FragOffsetsFor<ACT> off(wm, wn, lane);
+    const SkFragOffsetsFor<ACT, R_BITS> off(wm, wn, lane);
 
     const int bid = static_cast<int>(blockIdx.x);
     // This CTA's K steps [w_cur, w_end) of the stream-K tiles' sk_work.
@@ -1275,6 +1296,7 @@ void gemm_sk_kernel(
         __syncthreads();
         w_cur += n_k;
     } while (w_cur < w_end);
+    arbi_pdl_release();
 }
 
 }  // namespace arbi::streamk::trellis_prefill
