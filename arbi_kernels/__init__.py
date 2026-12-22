@@ -20,6 +20,13 @@ from arbi_kernels.fractional_q4 import (
     unpack_fractional_q4,
     w4a4_linear,
 )
+from arbi_kernels.gdn import (
+    GDN_CHUNK_SIZE,
+    chunk_gated_delta_rule_fwd,
+    gdn_qkv_l2norm_fwd,
+    prepare_chunk_indices,
+    recurrent_gated_delta_rule_fwd,
+)
 from arbi_kernels.hooks import DispatchHooks
 from arbi_kernels.int4_group import (
     awq_int4_dense_decode,
@@ -41,18 +48,24 @@ from arbi_kernels.moe import moe_forward, nvfp4_moe_prefill
 NVFP4_MOE_FUSED_SHARED_F16 = True
 #: True when ``nvfp4_w4a16_moe_decode`` supports dense FP8 E4M3FN ``sh_w13_code``/``sh_w2_code`` fused shared experts.
 NVFP4_MOE_FUSED_SHARED_FP8 = True
+#: True when first-party GDN (``chunk_gated_delta_rule_fwd``) kernels are exported.
+HAS_GDN_KERNELS = True
 
 __all__ = [
     "FORMAT_VERSION",
+    "GDN_CHUNK_SIZE",
+    "HAS_GDN_KERNELS",
     "NVFP4_MOE_FUSED_SHARED_F16",
     "NVFP4_MOE_FUSED_SHARED_FP8",
     "DispatchHooks",
     "awq_int4_dense_decode",
+    "chunk_gated_delta_rule_fwd",
     "dequant",
     "dequant_fractional_q4",
     "dequant_int4_tiles",
     "fp8_w8a16_dense_decode",
     "fractional_q4_linear",
+    "gdn_qkv_l2norm_fwd",
     "gptq_int4_dense_decode",
     "has_cuda_extension",
     "linear_forward",
@@ -61,6 +74,8 @@ __all__ = [
     "nvfp4_w4a16_dense_decode",
     "pack_fractional_q4",
     "prep_h128_int8",
+    "prepare_chunk_indices",
+    "recurrent_gated_delta_rule_fwd",
     "repack_awq_int4_tiles",
     "repack_gptq_int4_tiles",
     "repack_int4_tiles",
