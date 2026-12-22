@@ -32,9 +32,13 @@ from arbi_kernels.int4_group import (
     awq_int4_dense_decode,
     dequant_int4_tiles,
     gptq_int4_dense_decode,
+    int4_ring_dense_decode,
     repack_awq_int4_tiles,
+    repack_awq_to_int4_ring,
     repack_gptq_int4_tiles,
+    repack_gptq_to_int4_ring,
     repack_int4_tiles,
+    repack_int4_to_ring,
 )
 from arbi_kernels.linear import (
     fp8_w8a16_dense_decode,
@@ -55,11 +59,14 @@ NVFP4_MOE_FUSED_SHARED_F16 = True
 NVFP4_MOE_FUSED_SHARED_FP8 = True
 #: True when first-party GDN (``chunk_gated_delta_rule_fwd``) kernels are exported.
 HAS_GDN_KERNELS = True
+#: True when zero-sync M=1 W4A16 GEMV + M=2..16 transposed m16n8k16 INT4 ring is exported.
+HAS_INT4_RING_W4A16_DECODE = True
 
 __all__ = [
     "FORMAT_VERSION",
     "GDN_CHUNK_SIZE",
     "HAS_GDN_KERNELS",
+    "HAS_INT4_RING_W4A16_DECODE",
     "NVFP4_MOE_FUSED_SHARED_F16",
     "NVFP4_MOE_FUSED_SHARED_FP8",
     "DispatchHooks",
@@ -73,6 +80,7 @@ __all__ = [
     "gdn_qkv_l2norm_fwd",
     "gptq_int4_dense_decode",
     "has_cuda_extension",
+    "int4_ring_dense_decode",
     "linear_forward",
     "mamba2_ssd_decode",
     "mamba2_ssd_prefill",
@@ -85,8 +93,11 @@ __all__ = [
     "prepare_chunk_indices",
     "recurrent_gated_delta_rule_fwd",
     "repack_awq_int4_tiles",
+    "repack_awq_to_int4_ring",
     "repack_gptq_int4_tiles",
+    "repack_gptq_to_int4_ring",
     "repack_int4_tiles",
+    "repack_int4_to_ring",
     "unpack_fractional_q4",
     "w4a4_linear",
 ]
