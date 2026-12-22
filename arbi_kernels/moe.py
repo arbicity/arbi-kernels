@@ -250,6 +250,7 @@ def moe_forward(
             tile_expert,
             tile_row0,
             slot_pos,
+            True,
         )
         tables = []
         off = 0
@@ -260,13 +261,12 @@ def moe_forward(
         g_w, g_s = _ptr_table(g_main), _ptr_table(g_scale)
         u_w, u_s = _ptr_table(u_main), _ptr_table(u_scale)
         d_w, d_s = _ptr_table(d_main), _ptr_table(d_scale)
-        suh_in = _ones_suh_ptrs(dev, hidden, n_exp)
         suh_dn = _ones_suh_ptrs(dev, inter, n_exp)
 
         a_in = torch.empty(p_max * hidden, dtype=torch.int8, device=dev)
         s_in = torch.empty((hidden // 128, p_max), dtype=torch.float32, device=dev)
         row_range = torch.empty(p_max, dtype=torch.float32, device=dev)
-        ops.moe_prep_in(x.contiguous(), idx, slot_pos, [suh_in], [a_in], [s_in], row_range, False)
+        ops.moe_prep_in(x.contiguous(), idx, slot_pos, [], [a_in], [s_in], row_range, False, True)
 
         mid_g = torch.empty((p_max, inter), dtype=torch.float16, device=dev)
         mid_u = torch.empty((p_max, inter), dtype=torch.float16, device=dev)
@@ -314,6 +314,7 @@ def moe_forward(
             act_id,
             0.0,
             0.0,
+            True,
         )
         del mid_g, mid_u, row_range
 
