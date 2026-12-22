@@ -52,6 +52,12 @@ from arbi_kernels.mamba2 import (
     mamba2_ssd_verify_scan,
 )
 from arbi_kernels.moe import moe_forward, nvfp4_moe_prefill
+from arbi_kernels.sparse_lmhead import (
+    DEFAULT_SPARSE_LMHEAD_MAX_ALLOWED,
+    bitmask_to_allowed_ids,
+    sparse_lmhead_bf16,
+    sparse_lmhead_nvfp4,
+)
 from arbi_kernels.wf_moe import bf16_moe_forward, fp8_moe_forward
 
 #: True when ``nvfp4_w4a16_moe_decode`` supports dense FP16 ``sh_w13_code``/``sh_w2_code`` fused shared experts.
@@ -64,6 +70,7 @@ HAS_GDN_KERNELS = True
 HAS_INT4_RING_W4A16_DECODE = True
 
 __all__ = [
+    "DEFAULT_SPARSE_LMHEAD_MAX_ALLOWED",
     "FORMAT_VERSION",
     "GDN_CHUNK_SIZE",
     "HAS_GDN_KERNELS",
@@ -73,6 +80,7 @@ __all__ = [
     "DispatchHooks",
     "awq_int4_dense_decode",
     "bf16_moe_forward",
+    "bitmask_to_allowed_ids",
     "chunk_gated_delta_rule_fwd",
     "dequant",
     "dequant_fractional_q4",
@@ -101,6 +109,8 @@ __all__ = [
     "repack_gptq_to_int4_ring",
     "repack_int4_tiles",
     "repack_int4_to_ring",
+    "sparse_lmhead_bf16",
+    "sparse_lmhead_nvfp4",
     "unpack_fractional_q4",
     "w4a4_linear",
 ]
