@@ -82,11 +82,11 @@ __host__ __device__ __forceinline__ void decode_u4x8_lsb(uint32_t x, uint32_t (&
     v[3] = u4_pair_to_h2((x >> 24) & 0xFu, (x >> 28) & 0xFu);
 }
 
-//: AWQ reverse-order nibble permutation `{0, 4, 1, 5, 2, 6, 3, 7}`.
+//: AWQ reverse-order nibble permutation `{0, 4, 1, 5, 2, 6, 3, 7}` as a branchless bit rotate.
 __host__ __device__ constexpr int awq_nibble_shift(int col8)
 {
-    constexpr int kOrder[8] = {0, 4, 1, 5, 2, 6, 3, 7};
-    return 4 * kOrder[col8 & 7];
+    const int c = col8 & 7;
+    return 4 * (((c & 1) << 2) | (c >> 1));
 }
 
 //: Extract column `col8` (0..7) from an AWQ-packed int32 word.
