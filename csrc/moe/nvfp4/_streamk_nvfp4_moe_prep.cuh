@@ -151,6 +151,175 @@ __global__ __launch_bounds__(512, 1) void streamk_moe_route_sort_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Multi-CTA Routing & Expert-Offset Kernels for Large Prefill (slots > 4096)
+//     32 CTAs parallel histogram -> 1 CTA prefix scan -> 32 CTAs parallel scatter.
+//     Zero host syncs, CUDAGraph-safe (uses cached static per-device scratch).
+// ---------------------------------------------------------------------------
+constexpr int kRouteMultiCtas = 32;
+
+template <typename IdxT>
+__global__ __launch_bounds__(256, 2) void streamk_moe_route_hist_kernel(
+    const IdxT* __restrict__ indices,
+    int slots,
+    int n_experts,
+    int32_t* __restrict__ block_counts)
+{
+    __shared__ int sh_count[kMaxRouteExperts];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int cta = static_cast<int>(blockIdx.x);
+    const int n_ctas = static_cast<int>(gridDim.x);
+
+    arbi_pdl_wait();
+
+    for (int e = tid; e < n_experts; e += 256) {
+        sh_count[e] = 0;
+    }
+    __syncthreads();
+
+    const int chunk = (slots + n_ctas - 1) / n_ctas;
+    const int s0 = cta * chunk;
+    const int s1 = (s0 + chunk < slots) ? (s0 + chunk) : slots;
+    for (int s = s0 + tid; s < s1; s += 256) {
+        const int64_t e = static_cast<int64_t>(indices[s]);
+        if (e >= 0 && e < n_experts) {
+            atomicAdd(&sh_count[e], 1);
+        }
+    }
+    __syncthreads();
+
+    int32_t* dst = block_counts + static_cast<int64_t>(cta) * n_experts;
+    for (int e = tid; e < n_experts; e += 256) {
+        dst[e] = sh_count[e];
+    }
+    arbi_pdl_release();
+}
+
+template <int MaxExperts = kMaxRouteExperts>
+__global__ __launch_bounds__(256, 1) void streamk_moe_route_scan_kernel(
+    int n_experts,
+    int n_ctas,
+    int32_t* __restrict__ block_counts,
+    int32_t* __restrict__ expert_offsets)
+{
+    __shared__ int sh_tot[MaxExperts];
+    __shared__ int sh_warp[32];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    constexpr int nwarps = 8;
+
+    arbi_pdl_wait();
+
+    for (int e = tid; e < n_experts; e += 256) {
+        int sum = 0;
+        for (int c = 0; c < n_ctas; ++c) {
+            const int64_t idx = static_cast<int64_t>(c) * n_experts + e;
+            const int v = block_counts[idx];
+            block_counts[idx] = sum;
+            sum += v;
+        }
+        sh_tot[e] = sum;
+    }
+    __syncthreads();
+
+    int running = 0;
+    for (int base = 0; base < n_experts; base += 256) {
+        const int e = base + tid;
+        const int val = (e < n_experts) ? sh_tot[e] : 0;
+        int x = val;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int n = __shfl_up_sync(0xffffffffu, x, off);
+            if (lane >= off) {
+                x += n;
+            }
+        }
+        if (lane == 31) {
+            sh_warp[warp] = x;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            int w = (lane < nwarps) ? sh_warp[lane] : 0;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int n = __shfl_up_sync(0xffffffffu, w, off);
+                if (lane >= off) {
+                    w += n;
+                }
+            }
+            if (lane < nwarps) {
+                sh_warp[lane] = w;
+            }
+        }
+        __syncthreads();
+        const int warp_prefix = (warp > 0) ? sh_warp[warp - 1] : 0;
+        const int excl = running + warp_prefix + x - val;
+        if (e < n_experts) {
+            expert_offsets[e] = excl;
+            for (int c = 0; c < n_ctas; ++c) {
+                block_counts[static_cast<int64_t>(c) * n_experts + e] += excl;
+            }
+        }
+        running += sh_warp[nwarps - 1];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        expert_offsets[n_experts] = running;
+    }
+    arbi_pdl_release();
+}
+
+template <typename IdxT, typename WT>
+__global__ __launch_bounds__(256, 2) void streamk_moe_route_scatter_kernel(
+    const IdxT* __restrict__ indices,
+    const WT* __restrict__ weights,
+    int slots,
+    int top_k,
+    int n_experts,
+    const int32_t* __restrict__ expert_offsets,
+    const int32_t* __restrict__ block_offsets,
+    int32_t* __restrict__ slot_pos,
+    int32_t* __restrict__ sorted_token_ids,
+    float* __restrict__ sorted_weights)
+{
+    __shared__ int sh_cursor[kMaxRouteExperts];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int cta = static_cast<int>(blockIdx.x);
+    const int n_ctas = static_cast<int>(gridDim.x);
+
+    arbi_pdl_wait();
+
+    const int32_t* src = block_offsets + static_cast<int64_t>(cta) * n_experts;
+    for (int e = tid; e < n_experts; e += 256) {
+        sh_cursor[e] = src[e];
+    }
+    __syncthreads();
+
+    const int chunk = (slots + n_ctas - 1) / n_ctas;
+    const int s0 = cta * chunk;
+    const int s1 = (s0 + chunk < slots) ? (s0 + chunk) : slots;
+    for (int s = s0 + tid; s < s1; s += 256) {
+        const int64_t e = static_cast<int64_t>(indices[s]);
+        if (e >= 0 && e < n_experts) {
+            const int pos = atomicAdd(&sh_cursor[e], 1);
+            slot_pos[s] = pos;
+            sorted_token_ids[pos] = s / top_k;
+            sorted_weights[pos] = scalar_to_f32(weights[s]);
+        } else {
+            slot_pos[s] = -1;
+        }
+    }
+    if (cta == 0) {
+        const int running = expert_offsets[n_experts];
+        for (int pos = running + tid; pos < slots; pos += 256) {
+            sorted_token_ids[pos] = -1;
+            sorted_weights[pos] = 0.0f;
+        }
+    }
+    arbi_pdl_release();
+}
+
+// ---------------------------------------------------------------------------
 // 2. Hardware Blackwell NVFP4 Quantization Primitives (sm_120a / sm_121a)
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float prep_ue4m3_value(int b)
@@ -388,13 +557,16 @@ __device__ __forceinline__ float prep_cta_max(float v, float* sh)
     for (int off = 16; off > 0; off >>= 1) {
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
     }
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+    if (nwarps <= 1) {
+        return v;
+    }
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     if (lane == 0) {
         sh[warp] = v;
     }
     __syncthreads();
-    const int nwarps = static_cast<int>(blockDim.x) >> 5;
     float m = 0.0f;
     #pragma unroll
     for (int w = 0; w < 32; ++w) {
@@ -403,6 +575,140 @@ __device__ __forceinline__ float prep_cta_max(float v, float* sh)
         }
     }
     return m;
+}
+
+// Fast 4-rows-per-CTA (1 warp/row, zero __syncthreads) quant_rows for K <= 512.
+template <typename SrcT, int Terms = 1>
+__global__ __launch_bounds__(128) void streamk_nvfp4_quant_rows_warp_kernel(
+    const SrcT* __restrict__ x,
+    int rows,
+    int K,
+    const int32_t* __restrict__ valid_rows_ptr,
+    uint8_t* __restrict__ out_code,
+    uint8_t* __restrict__ out_scale,
+    float* __restrict__ out_gs,
+    bool search)
+{
+    static_assert(Terms == 1 || Terms == 2, "Terms must be 1 or 2");
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int b = static_cast<int>(threadIdx.x) & 31;
+    const int row = static_cast<int>(blockIdx.x) * 4 + warp;
+
+    arbi_pdl_wait();
+
+    if (row >= rows || (valid_rows_ptr != nullptr && row >= *valid_rows_ptr)) {
+        arbi_pdl_release();
+        return;
+    }
+
+    const int n_blocks = K >> 4;
+    const bool mine = (b < n_blocks);
+    float v[16];
+    float blk_amax = 0.0f;
+    if (mine) {
+        prep_load16_f32<SrcT>(x + static_cast<size_t>(row) * K + (b << 4), v);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            blk_amax = fmaxf(blk_amax, fabsf(v[i]));
+        }
+    }
+
+    float row_amax = blk_amax;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        row_amax = fmaxf(row_amax, __shfl_xor_sync(0xffffffffu, row_amax, off));
+    }
+    const float gs = (row_amax > 0.0f) ? (row_amax * (1.0f / (6.0f * 448.0f))) : 1.0f;
+
+    uint64_t packed8 = 0ull;
+    uint8_t sb_u8 = 0u;
+    uint64_t packed8_1 = 0ull;
+    uint8_t sb_u8_1 = 0u;
+    if (mine) {
+        const float inv_gs = 1.0f / gs;
+        const float want = blk_amax * inv_gs / 6.0f;
+        int sb = prep_ue4m3_ceil(want);
+        float step = prep_ue4m3_value(sb) * gs;
+        const float inv = (blk_amax > 0.0f && step != 0.0f) ? (1.0f / step) : 0.0f;
+        if (search && blk_amax > 0.0f && sb > 1) {
+            const float e_hi = prep_e2m1_err16(v, step, inv, &packed8);
+            const float lower = prep_ue4m3_value(sb - 1) * gs;
+            if (lower > 0.0f) {
+                uint64_t packed_lo = 0ull;
+                const float e_lo = prep_e2m1_err16(v, lower, 1.0f / lower, &packed_lo);
+                if (e_lo < e_hi) {
+                    --sb;
+                    step = lower;
+                    packed8 = packed_lo;
+                }
+            }
+        } else {
+            uint8_t bytes[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                bytes[i] = prep_cvt_f32x2_to_e2m1x2(v[2 * i] * inv, v[2 * i + 1] * inv);
+            }
+            packed8 = *reinterpret_cast<const uint64_t*>(bytes);
+        }
+        sb_u8 = static_cast<uint8_t>(inv != 0.0f ? sb : 0);
+
+        if constexpr (Terms == 2) {
+            float r_amax = 0.0f;
+            if (inv != 0.0f && step > 0.0f) {
+                const uint8_t* bytes0 = reinterpret_cast<const uint8_t*>(&packed8);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float2 q = prep_cvt_e2m1x2_to_f32x2(bytes0[i]);
+                    v[2 * i] -= q.x * step;
+                    v[2 * i + 1] -= q.y * step;
+                    r_amax = fmaxf(r_amax, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+                }
+            }
+            const float want1 = r_amax * inv_gs / 6.0f;
+            int sb1 = prep_ue4m3_ceil(want1);
+            float step1 = prep_ue4m3_value(sb1) * gs;
+            const float inv1 = (r_amax > 0.0f && step1 != 0.0f) ? (1.0f / step1) : 0.0f;
+            if (search && r_amax > 0.0f && sb1 > 1) {
+                const float e_hi1 = prep_e2m1_err16(v, step1, inv1, &packed8_1);
+                const float lower1 = prep_ue4m3_value(sb1 - 1) * gs;
+                if (lower1 > 0.0f) {
+                    uint64_t packed_lo1 = 0ull;
+                    const float e_lo1 = prep_e2m1_err16(v, lower1, 1.0f / lower1, &packed_lo1);
+                    if (e_lo1 < e_hi1) {
+                        --sb1;
+                        packed8_1 = packed_lo1;
+                    }
+                }
+            } else if (inv1 != 0.0f) {
+                uint8_t bytes1[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    bytes1[i] = prep_cvt_f32x2_to_e2m1x2(v[2 * i] * inv1, v[2 * i + 1] * inv1);
+                }
+                packed8_1 = *reinterpret_cast<const uint64_t*>(bytes1);
+            }
+            sb_u8_1 = static_cast<uint8_t>(inv1 != 0.0f ? sb1 : 0);
+        }
+    }
+
+    const size_t code_stride = static_cast<size_t>(K >> 1);
+    const size_t scale_stride = static_cast<size_t>(n_blocks);
+    const size_t code_plane_stride = static_cast<size_t>(rows) * code_stride;
+    const size_t scale_plane_stride = static_cast<size_t>(rows) * scale_stride;
+    if (mine) {
+        reinterpret_cast<uint64_t*>(out_code + static_cast<size_t>(row) * code_stride)[b] = packed8;
+        out_scale[static_cast<size_t>(row) * scale_stride + b] = sb_u8;
+        if constexpr (Terms == 2) {
+            reinterpret_cast<uint64_t*>(
+                out_code + code_plane_stride + static_cast<size_t>(row) * code_stride)[b] =
+                packed8_1;
+            out_scale[scale_plane_stride + static_cast<size_t>(row) * scale_stride + b] = sb_u8_1;
+        }
+    }
+    if (b == 0) {
+        out_gs[row] = gs;
+    }
+    arbi_pdl_release();
 }
 
 // ---------------------------------------------------------------------------

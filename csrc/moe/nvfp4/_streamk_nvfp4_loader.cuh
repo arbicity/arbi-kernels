@@ -2841,7 +2841,7 @@ struct RegFusedSiluMulBf16Epilogue {
         const float inv_gc = Softcap ? (1.0f / gate_cap) : 0.0f;
         const float inv_uc = Softcap ? (1.0f / up_cap) : 0.0f;
         auto apply_act = [&](float g_val, float u_val) -> float {
-            const float sig = 1.0f / (1.0f + expf(-g_val));
+            const float sig = 1.0f / (1.0f + __expf(-g_val));
             if constexpr (Softcap) {
                 const float sg = gate_cap * tanhf(g_val * inv_gc);
                 const float su = up_cap * tanhf(u_val * inv_uc);
@@ -2933,72 +2933,91 @@ struct RegWeightedScatterAddBf16Epilogue {
         const bool out_vec2_ok =
             ((reinterpret_cast<uintptr_t>(out) & 3u) == 0u) && ((N & 1) == 0);
 
-        #pragma unroll
-        for (int m_i = 0; m_i < kMPerWarp; ++m_i) {
-            if (m_i >= m_per_warp_lim) {
-                break;
-            }
-            const int r0 = m0 + m_i * 16 + g;
-            const int r1 = r0 + 8;
-            const int gr0 = row_base + r0;
-            const int gr1 = row_base + r1;
-            const int dst0 = (r0 < m_valid) ? token_ids[gr0] : -1;
-            const int dst1 = (r1 < m_valid) ? token_ids[gr1] : -1;
-            if (dst0 < 0 && dst1 < 0) {
-                continue;
-            }
-            const float rw0 =
-                (dst0 >= 0)
-                    ? ((a_gs != nullptr ? a_gs[gr0] : 1.0f) *
-                       (routing_weights != nullptr ? routing_weights[gr0] : 1.0f))
-                    : 0.0f;
-            const float rw1 =
-                (dst1 >= 0)
-                    ? ((a_gs != nullptr ? a_gs[gr1] : 1.0f) *
-                       (routing_weights != nullptr ? routing_weights[gr1] : 1.0f))
-                    : 0.0f;
-
+        auto emit_rows = [&](auto vec2_fast_tag) {
+            constexpr bool kVec2Fast = decltype(vec2_fast_tag)::value;
             #pragma unroll
-            for (int nb = 0; nb < kNBlksPerWarp; ++nb) {
-                const int n = n_base + (nb << 3);
-                if (n >= N) {
+            for (int m_i = 0; m_i < kMPerWarp; ++m_i) {
+                if (m_i >= m_per_warp_lim) {
                     break;
                 }
-                const float wg =
-                    (w_gs != nullptr && w_groups > 1)
-                        ? w_gs[static_cast<int64_t>(expert) * w_groups + (n / per_group)]
-                        : wg_single;
-                if (dst0 >= 0) {
-                    const int64_t off = static_cast<int64_t>(dst0) * N + n;
-                    const float s0 = rw0 * wg;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                    if (out_vec2_ok ||
-                        (n + 1 < N && ((reinterpret_cast<uintptr_t>(out + off) & 3u) == 0u))) {
-                        red_add_bf162(out + off, acc[m_i][nb][0] * s0, acc[m_i][nb][1] * s0);
-                    } else {
-                        atomicAdd(out + off, __float2bfloat16_rn(acc[m_i][nb][0] * s0));
-                        if (n + 1 < N) {
-                            atomicAdd(out + off + 1, __float2bfloat16_rn(acc[m_i][nb][1] * s0));
-                        }
-                    }
-#endif
+                const int r0 = m0 + m_i * 16 + g;
+                const int r1 = r0 + 8;
+                const int gr0 = row_base + r0;
+                const int gr1 = row_base + r1;
+                const int dst0 = (r0 < m_valid) ? token_ids[gr0] : -1;
+                const int dst1 = (r1 < m_valid) ? token_ids[gr1] : -1;
+                if (dst0 < 0 && dst1 < 0) {
+                    continue;
                 }
-                if (dst1 >= 0) {
-                    const int64_t off = static_cast<int64_t>(dst1) * N + n;
-                    const float s1 = rw1 * wg;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                    if (out_vec2_ok ||
-                        (n + 1 < N && ((reinterpret_cast<uintptr_t>(out + off) & 3u) == 0u))) {
-                        red_add_bf162(out + off, acc[m_i][nb][2] * s1, acc[m_i][nb][3] * s1);
-                    } else {
-                        atomicAdd(out + off, __float2bfloat16_rn(acc[m_i][nb][2] * s1));
-                        if (n + 1 < N) {
-                            atomicAdd(out + off + 1, __float2bfloat16_rn(acc[m_i][nb][3] * s1));
-                        }
+                const float rw0 =
+                    (dst0 >= 0)
+                        ? ((a_gs != nullptr ? a_gs[gr0] : 1.0f) *
+                           (routing_weights != nullptr ? routing_weights[gr0] : 1.0f))
+                        : 0.0f;
+                const float rw1 =
+                    (dst1 >= 0)
+                        ? ((a_gs != nullptr ? a_gs[gr1] : 1.0f) *
+                           (routing_weights != nullptr ? routing_weights[gr1] : 1.0f))
+                        : 0.0f;
+                __nv_bfloat16* p0 =
+                    (dst0 >= 0) ? (out + static_cast<int64_t>(dst0) * N + n_base) : nullptr;
+                __nv_bfloat16* p1 =
+                    (dst1 >= 0) ? (out + static_cast<int64_t>(dst1) * N + n_base) : nullptr;
+                const float s0_single = rw0 * wg_single;
+                const float s1_single = rw1 * wg_single;
+
+                #pragma unroll
+                for (int nb = 0; nb < kNBlksPerWarp; ++nb) {
+                    const int col_off = nb << 3;
+                    const int n = n_base + col_off;
+                    if (n >= N) {
+                        break;
                     }
+                    const float s0 =
+                        (w_gs != nullptr && w_groups > 1)
+                            ? (rw0 * w_gs[static_cast<int64_t>(expert) * w_groups + (n / per_group)])
+                            : s0_single;
+                    const float s1 =
+                        (w_gs != nullptr && w_groups > 1)
+                            ? (rw1 * w_gs[static_cast<int64_t>(expert) * w_groups + (n / per_group)])
+                            : s1_single;
+                    if (p0 != nullptr) {
+                        __nv_bfloat16* q0 = p0 + col_off;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        if constexpr (kVec2Fast) {
+                            red_add_bf162(q0, acc[m_i][nb][0] * s0, acc[m_i][nb][1] * s0);
+                        } else if (n + 1 < N && ((reinterpret_cast<uintptr_t>(q0) & 3u) == 0u)) {
+                            red_add_bf162(q0, acc[m_i][nb][0] * s0, acc[m_i][nb][1] * s0);
+                        } else {
+                            atomicAdd(q0, __float2bfloat16_rn(acc[m_i][nb][0] * s0));
+                            if (n + 1 < N) {
+                                atomicAdd(q0 + 1, __float2bfloat16_rn(acc[m_i][nb][1] * s0));
+                            }
+                        }
 #endif
+                    }
+                    if (p1 != nullptr) {
+                        __nv_bfloat16* q1 = p1 + col_off;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        if constexpr (kVec2Fast) {
+                            red_add_bf162(q1, acc[m_i][nb][2] * s1, acc[m_i][nb][3] * s1);
+                        } else if (n + 1 < N && ((reinterpret_cast<uintptr_t>(q1) & 3u) == 0u)) {
+                            red_add_bf162(q1, acc[m_i][nb][2] * s1, acc[m_i][nb][3] * s1);
+                        } else {
+                            atomicAdd(q1, __float2bfloat16_rn(acc[m_i][nb][2] * s1));
+                            if (n + 1 < N) {
+                                atomicAdd(q1 + 1, __float2bfloat16_rn(acc[m_i][nb][3] * s1));
+                            }
+                        }
+#endif
+                    }
                 }
             }
+        };
+        if (out_vec2_ok) {
+            emit_rows(std::true_type{});
+        } else {
+            emit_rows(std::false_type{});
         }
     }
 };
@@ -3160,6 +3179,40 @@ static_assert(sizeof(NvFp4TmaShared<128, 3, 64>) <= 99 * 1024, "NvFp4TmaShared<1
 static_assert(sizeof(NvFp4TmaShared<64, 3, 256>) <= 99 * 1024, "NvFp4TmaShared<64,3,256> <= 99 KiB");
 static_assert(sizeof(NvFp4TmaShared<64, 3, 64>) <= 99 * 1024, "NvFp4TmaShared<64,3,64> <= 99 KiB");
 static_assert(sizeof(NvFp4TmaShared<32, 3, 256>) <= 99 * 1024, "NvFp4TmaShared<32,3,256> <= 99 KiB");
+
+constexpr int kMoeSmemMaxExperts = 512;
+
+// All-TMA (a_code + b_code + a_scale + b_scale) shared memory layout for
+// streamk_nvfp4_tma_moe_dp_fast_kernel:
+//   - Terms=1: NS=3 stages, a_scales[3][TileM * 16], b_scales[3][256 * 16]
+//   - Terms=2: TileM=32/64 uses NS=3, TileM=128 uses NS=2; both terms in same stage
+//     so B codes & scales are loaded ONCE per K-step and reused across both terms.
+template <int TileM, int NS, int Terms>
+struct alignas(128) NvFp4TmaMoeDpShared {
+    static_assert(TileM == 32 || TileM == 64 || TileM == 128);
+    static_assert(NS == 2 || NS == 3);
+    static_assert(Terms == 1 || Terms == 2);
+    static constexpr int kStages = NS;
+    static constexpr int kTileM = TileM;
+    static constexpr int kTileN = 256;
+    static constexpr int kTerms = Terms;
+
+    alignas(128) uint8_t a_codes[NS][Terms * TileM * kNvFp4CodeBytesStage];
+    alignas(128) uint8_t b_codes[NS][kTileN * kNvFp4CodeBytesStage];
+    alignas(128) uint8_t a_scales[NS][Terms * TileM * 16];
+    alignas(128) uint8_t b_scales[NS][kTileN * 16];
+    alignas(8) uint64_t full[NS];
+    alignas(8) uint64_t empty[NS];
+    long long s_wsum[16];
+    int s_eoff[kMoeSmemMaxExperts];
+};
+
+static_assert(sizeof(NvFp4TmaMoeDpShared<128, 3, 1>) <= 99 * 1024, "DpShared<128,3,1> <= 99 KiB");
+static_assert(sizeof(NvFp4TmaMoeDpShared<64, 3, 1>) <= 99 * 1024, "DpShared<64,3,1> <= 99 KiB");
+static_assert(sizeof(NvFp4TmaMoeDpShared<32, 3, 1>) <= 99 * 1024, "DpShared<32,3,1> <= 99 KiB");
+static_assert(sizeof(NvFp4TmaMoeDpShared<128, 2, 2>) <= 99 * 1024, "DpShared<128,2,2> <= 99 KiB");
+static_assert(sizeof(NvFp4TmaMoeDpShared<64, 3, 2>) <= 99 * 1024, "DpShared<64,3,2> <= 99 KiB");
+static_assert(sizeof(NvFp4TmaMoeDpShared<32, 3, 2>) <= 99 * 1024, "DpShared<32,3,2> <= 99 KiB");
 
 namespace detail {
 
