@@ -458,27 +458,6 @@ static void streamk_arbi_dense_trellis_zerodrain_impl(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void streamk_arbi_dense_trellis_gemv_m1(
-    at::Tensor X, at::Tensor w_main, at::Tensor w_scale, at::Tensor C, int64_t r_bits, int64_t codebook_id)
-{
-    c10::cuda::CUDAGuard guard(X.device());
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    const int K = static_cast<int>(X.size(1));
-    const int N = static_cast<int>(C.size(1));
-    const int grid_x = N >> 4;
-    DISPATCH_TRELLIS_R(r_bits, {
-        DISPATCH_TRELLIS_CB(codebook_id, {
-            trellis_2d_l16_dense_gemv_m1_kernel<R_BITS, CODEBOOK><<<grid_x, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(X.data_ptr<at::BFloat16>()),
-                w_main.data_ptr<uint8_t>(),
-                reinterpret_cast<const half*>(w_scale.data_ptr<at::Half>()),
-                reinterpret_cast<__nv_bfloat16*>(C.data_ptr<at::BFloat16>()),
-                N, K);
-        });
-    });
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
 void streamk_arbi_moe_trellis_gemv(
     at::Tensor X, at::Tensor src_idx, at::Tensor expert_ids,
     at::Tensor w_main, at::Tensor w_scale, at::Tensor C, int64_t r_bits, int64_t codebook_id)
@@ -831,7 +810,6 @@ void streamk_arbi_prep_exact_bf16_meta(int64_t, at::Tensor, at::Tensor, at::Tens
 void streamk_arbi_prep_group_int8_meta(int64_t, at::Tensor, at::Tensor, at::Tensor, double, at::Tensor, at::Tensor) {}
 void streamk_arbi_dense_trellis_exact_gemm_meta(
     at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, int64_t, bool, int64_t) {}
-void streamk_arbi_dense_trellis_gemv_m1_meta(at::Tensor, at::Tensor, at::Tensor, at::Tensor, int64_t, int64_t) {}
 void streamk_arbi_moe_trellis_gemv_meta(
     at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, int64_t, int64_t) {}
 
@@ -855,9 +833,6 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
         "Tensor(a!) partials_f32, Tensor(b!) tile_done, Tensor(c!) C, "
         "int r_bits, bool dual_had, int codebook_id=3) -> ()");
     m.def(
-        "dense_trellis_gemv_m1(Tensor X, Tensor w_main, Tensor w_scale, "
-        "Tensor(a!) C, int r_bits, int codebook_id=3) -> ()");
-    m.def(
         "moe_trellis_gemv(Tensor X, Tensor src_idx, Tensor expert_ids, Tensor w_main, "
         "Tensor w_scale, Tensor(a!) C, int r_bits, int codebook_id=3) -> ()");
 }
@@ -870,7 +845,6 @@ TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
     m.impl("prep_group_int8", &arbi::streamk::streamk_arbi_prep_group_int8);
     m.impl("prep_h128_int8", &arbi::streamk::streamk_arbi_prep_h128_int8);
     m.impl("dense_trellis_exact_gemm", &arbi::streamk::streamk_arbi_dense_trellis_exact_gemm);
-    m.impl("dense_trellis_gemv_m1", &arbi::streamk::streamk_arbi_dense_trellis_gemv_m1);
     m.impl("moe_trellis_gemv", &arbi::streamk::streamk_arbi_moe_trellis_gemv);
 }
 
@@ -882,6 +856,5 @@ TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m) {
     m.impl("prep_group_int8", &arbi::streamk::streamk_arbi_prep_group_int8_meta);
     m.impl("prep_h128_int8", &arbi::streamk::streamk_arbi_prep_h128_int8_meta);
     m.impl("dense_trellis_exact_gemm", &arbi::streamk::streamk_arbi_dense_trellis_exact_gemm_meta);
-    m.impl("dense_trellis_gemv_m1", &arbi::streamk::streamk_arbi_dense_trellis_gemv_m1_meta);
     m.impl("moe_trellis_gemv", &arbi::streamk::streamk_arbi_moe_trellis_gemv_meta);
 }
