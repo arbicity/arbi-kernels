@@ -70,6 +70,7 @@ _EXTENSION_SOURCES: tuple[str, ...] = (
     "csrc/moe/nvfp4/nvfp4_moe_tma.cu",
     "csrc/moe/nvfp4/nvfp4_moe_tma_t2.cu",
     "csrc/moe/nvfp4/nvfp4_moe_prefill_bind.cu",
+    "csrc/moe/nvfp4/fused_quant_bind.cu",
     "csrc/moe/nvfp4/nvfp4_w4a16_moe_bind.cu",
     "csrc/moe/nvfp4/mxfp8_w8a16_moe_bind.cu",
     # Engine 6: GGUF grouped-MoE transposed Stream-K decode

@@ -17,6 +17,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -311,6 +312,74 @@ __device__ __forceinline__ void prep_load16_f32<float>(const float* __restrict__
         out[4 * i + 2] = f.z;
         out[4 * i + 3] = f.w;
     }
+}
+
+template <typename DstT>
+__device__ __forceinline__ void prep_store16_f32(DstT* __restrict__ ptr, const float* in);
+
+template <>
+__device__ __forceinline__ void prep_store16_f32<__nv_bfloat16>(
+    __nv_bfloat16* __restrict__ ptr, const float* in)
+{
+    uint4 v0, v1;
+    __nv_bfloat162* b0 = reinterpret_cast<__nv_bfloat162*>(&v0);
+    __nv_bfloat162* b1 = reinterpret_cast<__nv_bfloat162*>(&v1);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        b0[i] = __float22bfloat162_rn(make_float2(in[2 * i], in[2 * i + 1]));
+        b1[i] = __float22bfloat162_rn(make_float2(in[8 + 2 * i], in[8 + 2 * i + 1]));
+    }
+    *reinterpret_cast<uint4*>(ptr) = v0;
+    *reinterpret_cast<uint4*>(ptr + 8) = v1;
+}
+
+template <>
+__device__ __forceinline__ void prep_store16_f32<__half>(
+    __half* __restrict__ ptr, const float* in)
+{
+    uint4 v0, v1;
+    __half2* h0 = reinterpret_cast<__half2*>(&v0);
+    __half2* h1 = reinterpret_cast<__half2*>(&v1);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        h0[i] = __float22half2_rn(make_float2(in[2 * i], in[2 * i + 1]));
+        h1[i] = __float22half2_rn(make_float2(in[8 + 2 * i], in[8 + 2 * i + 1]));
+    }
+    *reinterpret_cast<uint4*>(ptr) = v0;
+    *reinterpret_cast<uint4*>(ptr + 8) = v1;
+}
+
+template <>
+__device__ __forceinline__ void prep_store16_f32<float>(float* __restrict__ ptr, const float* in)
+{
+    float4* p4 = reinterpret_cast<float4*>(ptr);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        p4[i] = make_float4(in[4 * i + 0], in[4 * i + 1], in[4 * i + 2], in[4 * i + 3]);
+    }
+}
+
+__device__ __forceinline__ float prep_cta_sum(float v, float* sh)
+{
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if (lane == 0) {
+        sh[warp] = v;
+    }
+    __syncthreads();
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+    float s = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 32; ++w) {
+        if (w < nwarps) {
+            s += sh[w];
+        }
+    }
+    return s;
 }
 
 __device__ __forceinline__ float prep_cta_max(float v, float* sh)
@@ -644,9 +713,9 @@ __device__ __forceinline__ uint16_t prep_cvt_f32x2_to_e4m3x2(float a, float b)
     asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(out) : "f"(b), "f"(a));
     return out;
 #else
-    (void)a;
-    (void)b;
-    return 0u;
+    const __nv_fp8_storage_t lo = __nv_cvt_float_to_fp8(a, __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8_storage_t hi = __nv_cvt_float_to_fp8(b, __NV_SATFINITE, __NV_E4M3);
+    return static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8);
 #endif
 }
 
@@ -732,6 +801,575 @@ __global__ __launch_bounds__(MaxThreads) void streamk_mxfp8_quant_kernel(
             if ((b & 1) == 0) {
                 out_scale[static_cast<size_t>(row) * scale_stride + (b >> 1)] = sbyte;
             }
+        }
+    }
+
+    arbi_pdl_release();
+}
+
+// ---------------------------------------------------------------------------
+// 6. Arch #11: Epilogue-Fused RMSNorm+Quant & SwiGLU+Quant (NVFP4 & FP8)
+//    Eliminates intermediate BF16 HBM round-trips and extra kernel launches.
+// ---------------------------------------------------------------------------
+template <int Terms>
+__device__ __forceinline__ void prep_quant16_nvfp4(
+    float* v,
+    float blk_amax,
+    float gs,
+    bool search,
+    uint64_t& packed8,
+    uint8_t& sb_u8,
+    uint64_t& packed8_1,
+    uint8_t& sb_u8_1)
+{
+    const float inv_gs = 1.0f / gs;
+    const float want = blk_amax * inv_gs / 6.0f;
+    int sb = prep_ue4m3_ceil(want);
+    float step = prep_ue4m3_value(sb) * gs;
+    const float inv = (blk_amax > 0.0f && step != 0.0f) ? (1.0f / step) : 0.0f;
+    if (search && blk_amax > 0.0f && sb > 1) {
+        const float e_hi = prep_e2m1_err16(v, step, inv, &packed8);
+        const float lower = prep_ue4m3_value(sb - 1) * gs;
+        if (lower > 0.0f) {
+            uint64_t packed_lo = 0ull;
+            const float e_lo = prep_e2m1_err16(v, lower, 1.0f / lower, &packed_lo);
+            if (e_lo < e_hi) {
+                --sb;
+                step = lower;
+                packed8 = packed_lo;
+            }
+        }
+    } else {
+        uint8_t bytes[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            bytes[i] = prep_cvt_f32x2_to_e2m1x2(v[2 * i] * inv, v[2 * i + 1] * inv);
+        }
+        packed8 = *reinterpret_cast<const uint64_t*>(bytes);
+    }
+    sb_u8 = static_cast<uint8_t>(inv != 0.0f ? sb : 0);
+
+    if constexpr (Terms == 2) {
+        float r_amax = 0.0f;
+        if (inv != 0.0f && step > 0.0f) {
+            const uint8_t* bytes0 = reinterpret_cast<const uint8_t*>(&packed8);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float2 q = prep_cvt_e2m1x2_to_f32x2(bytes0[i]);
+                v[2 * i] -= q.x * step;
+                v[2 * i + 1] -= q.y * step;
+                r_amax = fmaxf(r_amax, fmaxf(fabsf(v[2 * i]), fabsf(v[2 * i + 1])));
+            }
+        }
+        const float want1 = r_amax * inv_gs / 6.0f;
+        int sb1 = prep_ue4m3_ceil(want1);
+        float step1 = prep_ue4m3_value(sb1) * gs;
+        const float inv1 = (r_amax > 0.0f && step1 != 0.0f) ? (1.0f / step1) : 0.0f;
+        if (search && r_amax > 0.0f && sb1 > 1) {
+            const float e_hi1 = prep_e2m1_err16(v, step1, inv1, &packed8_1);
+            const float lower1 = prep_ue4m3_value(sb1 - 1) * gs;
+            if (lower1 > 0.0f) {
+                uint64_t packed_lo1 = 0ull;
+                const float e_lo1 = prep_e2m1_err16(v, lower1, 1.0f / lower1, &packed_lo1);
+                if (e_lo1 < e_hi1) {
+                    --sb1;
+                    packed8_1 = packed_lo1;
+                }
+            }
+        } else if (inv1 != 0.0f) {
+            uint8_t bytes1[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                bytes1[i] = prep_cvt_f32x2_to_e2m1x2(v[2 * i] * inv1, v[2 * i + 1] * inv1);
+            }
+            packed8_1 = *reinterpret_cast<const uint64_t*>(bytes1);
+        }
+        sb_u8_1 = static_cast<uint8_t>(inv1 != 0.0f ? sb1 : 0);
+    }
+}
+
+// 6a. Fused [Optional Residual Add] + RMSNorm + NVFP4 Quant (1 CTA/row, zero BF16 HBM round-trip)
+template <typename SrcT, typename WT, bool HasResidual, int MaxThreads, int Terms = 1>
+__global__ __launch_bounds__(MaxThreads) void streamk_add_rmsnorm_nvfp4_quant_kernel(
+    const SrcT* __restrict__ x,
+    SrcT* __restrict__ residual,  // in-place updated to residual + x when HasResidual
+    const WT* __restrict__ norm_weight,
+    int K,
+    int out_rows,
+    float eps,
+    float weight_offset,
+    uint8_t* __restrict__ out_code,
+    uint8_t* __restrict__ out_scale,
+    float* __restrict__ out_gs,
+    bool search)
+{
+    static_assert(Terms == 1 || Terms == 2, "Terms must be 1 or 2");
+    __shared__ float sh_sum[32];
+    __shared__ float sh_max[32];
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(threadIdx.x);
+    const int n_blocks = K >> 4;
+    const bool mine = (b < n_blocks);
+
+    arbi_pdl_wait();
+
+    float v[16];
+    float sq = 0.0f;
+    if (mine) {
+        const size_t off = static_cast<size_t>(row) * K + (b << 4);
+        prep_load16_f32<SrcT>(x + off, v);
+        if constexpr (HasResidual) {
+            float r[16];
+            prep_load16_f32<SrcT>(residual + off, r);
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                v[i] += r[i];
+            }
+            prep_store16_f32<SrcT>(residual + off, v);
+        }
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            sq = fmaf(v[i], v[i], sq);
+        }
+    }
+
+    const float total_sq = prep_cta_sum(sq, sh_sum);
+    const float inv_rms = rsqrtf(total_sq / static_cast<float>(K) + eps);
+
+    float blk_amax = 0.0f;
+    if (mine) {
+        float w[16];
+        prep_load16_f32<WT>(norm_weight + (b << 4), w);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            v[i] = v[i] * inv_rms * (w[i] + weight_offset);
+            blk_amax = fmaxf(blk_amax, fabsf(v[i]));
+        }
+    }
+
+    const float row_amax = prep_cta_max(blk_amax, sh_max);
+    const float gs = (row_amax > 0.0f) ? (row_amax * (1.0f / (6.0f * 448.0f))) : 1.0f;
+
+    if (mine) {
+        uint64_t packed8 = 0ull;
+        uint8_t sb_u8 = 0u;
+        uint64_t packed8_1 = 0ull;
+        uint8_t sb_u8_1 = 0u;
+        prep_quant16_nvfp4<Terms>(v, blk_amax, gs, search, packed8, sb_u8, packed8_1, sb_u8_1);
+
+        const size_t code_stride = static_cast<size_t>(K >> 1);
+        const size_t scale_stride = static_cast<size_t>(n_blocks);
+        reinterpret_cast<uint64_t*>(out_code + static_cast<size_t>(row) * code_stride)[b] = packed8;
+        out_scale[static_cast<size_t>(row) * scale_stride + b] = sb_u8;
+        if constexpr (Terms == 2) {
+            const size_t code_plane_stride = static_cast<size_t>(out_rows) * code_stride;
+            const size_t scale_plane_stride = static_cast<size_t>(out_rows) * scale_stride;
+            reinterpret_cast<uint64_t*>(
+                out_code + code_plane_stride + static_cast<size_t>(row) * code_stride)[b] =
+                packed8_1;
+            out_scale[scale_plane_stride + static_cast<size_t>(row) * scale_stride + b] = sb_u8_1;
+        }
+    }
+    if (b == 0) {
+        out_gs[row] = gs;
+    }
+
+    arbi_pdl_release();
+}
+
+// 6b. Fused SwiGLU + NVFP4 Quant (1 CTA/row, reads [gate | up] or separate gate/up once)
+template <typename SrcT, bool HasSeparateUp, int MaxThreads, int Terms = 1>
+__global__ __launch_bounds__(MaxThreads) void streamk_swiglu_nvfp4_quant_kernel(
+    const SrcT* __restrict__ x,
+    const SrcT* __restrict__ up,
+    int I,
+    const int32_t* __restrict__ valid_rows_ptr,
+    int out_rows,
+    float clamp_limit,
+    uint8_t* __restrict__ out_code,
+    uint8_t* __restrict__ out_scale,
+    float* __restrict__ out_gs,
+    bool search)
+{
+    static_assert(Terms == 1 || Terms == 2, "Terms must be 1 or 2");
+    __shared__ float sh_max[32];
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(threadIdx.x);
+
+    arbi_pdl_wait();
+
+    if (valid_rows_ptr != nullptr && row >= *valid_rows_ptr) {
+        arbi_pdl_release();
+        return;
+    }
+
+    const int n_blocks = I >> 4;
+    const bool mine = (b < n_blocks);
+    float v[16];
+    float blk_amax = 0.0f;
+    if (mine) {
+        float g[16];
+        float u[16];
+        if constexpr (HasSeparateUp) {
+            const size_t off = static_cast<size_t>(row) * I + (b << 4);
+            prep_load16_f32<SrcT>(x + off, g);
+            prep_load16_f32<SrcT>(up + off, u);
+        } else {
+            const size_t row_off = static_cast<size_t>(row) * (2 * I);
+            prep_load16_f32<SrcT>(x + row_off + (b << 4), g);
+            prep_load16_f32<SrcT>(x + row_off + I + (b << 4), u);
+        }
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            float gi = g[i];
+            float ui = u[i];
+            if (clamp_limit > 0.0f) {
+                gi = fminf(gi, clamp_limit);
+                ui = fmaxf(-clamp_limit, fminf(clamp_limit, ui));
+            }
+            const float s = gi / (1.0f + __expf(-gi));
+            v[i] = s * ui;
+            blk_amax = fmaxf(blk_amax, fabsf(v[i]));
+        }
+    }
+
+    const float row_amax = prep_cta_max(blk_amax, sh_max);
+    const float gs = (row_amax > 0.0f) ? (row_amax * (1.0f / (6.0f * 448.0f))) : 1.0f;
+
+    if (mine) {
+        uint64_t packed8 = 0ull;
+        uint8_t sb_u8 = 0u;
+        uint64_t packed8_1 = 0ull;
+        uint8_t sb_u8_1 = 0u;
+        prep_quant16_nvfp4<Terms>(v, blk_amax, gs, search, packed8, sb_u8, packed8_1, sb_u8_1);
+
+        const size_t code_stride = static_cast<size_t>(I >> 1);
+        const size_t scale_stride = static_cast<size_t>(n_blocks);
+        reinterpret_cast<uint64_t*>(out_code + static_cast<size_t>(row) * code_stride)[b] = packed8;
+        out_scale[static_cast<size_t>(row) * scale_stride + b] = sb_u8;
+        if constexpr (Terms == 2) {
+            const size_t code_plane_stride = static_cast<size_t>(out_rows) * code_stride;
+            const size_t scale_plane_stride = static_cast<size_t>(out_rows) * scale_stride;
+            reinterpret_cast<uint64_t*>(
+                out_code + code_plane_stride + static_cast<size_t>(row) * code_stride)[b] =
+                packed8_1;
+            out_scale[scale_plane_stride + static_cast<size_t>(row) * scale_stride + b] = sb_u8_1;
+        }
+    }
+    if (b == 0) {
+        out_gs[row] = gs;
+    }
+
+    arbi_pdl_release();
+}
+
+// 6c. Fused [Optional Residual Add] + [Optional RMSNorm] + Per-Token Dynamic FP8 E4M3FN Quant
+//     SinglePass=true (K <= 16384): 1 HBM read of x, 0 BF16 round-trips.
+//     SinglePass=false (K > 16384): multi-chunk CTA loop for arbitrarily wide K.
+template <typename SrcT, typename WT, bool HasResidual, bool HasNorm, bool SinglePass, int MaxThreads>
+__global__ __launch_bounds__(MaxThreads) void streamk_add_rmsnorm_fp8_quant_kernel(
+    const SrcT* __restrict__ x,
+    SrcT* __restrict__ residual,
+    const WT* __restrict__ norm_weight,
+    int K,
+    float eps,
+    float weight_offset,
+    uint8_t* __restrict__ out_fp8,
+    float* __restrict__ out_scale)
+{
+    __shared__ float sh_sum[32];
+    __shared__ float sh_max[32];
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(threadIdx.x);
+    const int n_blocks = K >> 4;
+
+    arbi_pdl_wait();
+
+    if constexpr (SinglePass) {
+        const bool mine = (b < n_blocks);
+        float v[16];
+        float blk_amax = 0.0f;
+        if constexpr (HasNorm) {
+            float sq = 0.0f;
+            if (mine) {
+                const size_t off = static_cast<size_t>(row) * K + (b << 4);
+                prep_load16_f32<SrcT>(x + off, v);
+                if constexpr (HasResidual) {
+                    float r[16];
+                    prep_load16_f32<SrcT>(residual + off, r);
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        v[i] += r[i];
+                    }
+                    prep_store16_f32<SrcT>(residual + off, v);
+                }
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    sq = fmaf(v[i], v[i], sq);
+                }
+            }
+            const float total_sq = prep_cta_sum(sq, sh_sum);
+            const float inv_rms = rsqrtf(total_sq / static_cast<float>(K) + eps);
+            if (mine) {
+                float w[16];
+                prep_load16_f32<WT>(norm_weight + (b << 4), w);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    v[i] = v[i] * inv_rms * (w[i] + weight_offset);
+                    blk_amax = fmaxf(blk_amax, fabsf(v[i]));
+                }
+            }
+        } else {
+            if (mine) {
+                const size_t off = static_cast<size_t>(row) * K + (b << 4);
+                prep_load16_f32<SrcT>(x + off, v);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    blk_amax = fmaxf(blk_amax, fabsf(v[i]));
+                }
+            }
+        }
+
+        const float row_amax = prep_cta_max(blk_amax, sh_max);
+        const float sa = fmaxf(row_amax * (1.0f / 448.0f), 1e-6f);
+        const float inv_sa = 1.0f / sa;
+
+        if (mine) {
+            uint16_t out16[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                out16[i] = prep_cvt_f32x2_to_e4m3x2(v[2 * i] * inv_sa, v[2 * i + 1] * inv_sa);
+            }
+            reinterpret_cast<uint4*>(out_fp8 + static_cast<size_t>(row) * K)[b] =
+                *reinterpret_cast<const uint4*>(out16);
+        }
+        if (b == 0) {
+            out_scale[row] = sa;
+        }
+    } else {
+        float inv_rms = 1.0f;
+        if constexpr (HasNorm) {
+            float sq = 0.0f;
+            for (int c = b; c < n_blocks; c += static_cast<int>(blockDim.x)) {
+                float v[16];
+                const size_t off = static_cast<size_t>(row) * K + (c << 4);
+                prep_load16_f32<SrcT>(x + off, v);
+                if constexpr (HasResidual) {
+                    float r[16];
+                    prep_load16_f32<SrcT>(residual + off, r);
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        v[i] += r[i];
+                    }
+                }
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    sq = fmaf(v[i], v[i], sq);
+                }
+            }
+            const float total_sq = prep_cta_sum(sq, sh_sum);
+            inv_rms = rsqrtf(total_sq / static_cast<float>(K) + eps);
+        }
+
+        float blk_amax = 0.0f;
+        for (int c = b; c < n_blocks; c += static_cast<int>(blockDim.x)) {
+            float v[16];
+            const size_t off = static_cast<size_t>(row) * K + (c << 4);
+            prep_load16_f32<SrcT>(x + off, v);
+            if constexpr (HasNorm && HasResidual) {
+                float r[16];
+                prep_load16_f32<SrcT>(residual + off, r);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    v[i] += r[i];
+                }
+            }
+            if constexpr (HasNorm) {
+                float w[16];
+                prep_load16_f32<WT>(norm_weight + (c << 4), w);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    v[i] = v[i] * inv_rms * (w[i] + weight_offset);
+                    blk_amax = fmaxf(blk_amax, fabsf(v[i]));
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    blk_amax = fmaxf(blk_amax, fabsf(v[i]));
+                }
+            }
+        }
+        const float row_amax = prep_cta_max(blk_amax, sh_max);
+        const float sa = fmaxf(row_amax * (1.0f / 448.0f), 1e-6f);
+        const float inv_sa = 1.0f / sa;
+
+        for (int c = b; c < n_blocks; c += static_cast<int>(blockDim.x)) {
+            float v[16];
+            const size_t off = static_cast<size_t>(row) * K + (c << 4);
+            prep_load16_f32<SrcT>(x + off, v);
+            if constexpr (HasNorm && HasResidual) {
+                float r[16];
+                prep_load16_f32<SrcT>(residual + off, r);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    v[i] += r[i];
+                }
+                prep_store16_f32<SrcT>(residual + off, v);
+            }
+            if constexpr (HasNorm) {
+                float w[16];
+                prep_load16_f32<WT>(norm_weight + (c << 4), w);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) {
+                    v[i] = v[i] * inv_rms * (w[i] + weight_offset);
+                }
+            }
+            uint16_t out16[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                out16[i] = prep_cvt_f32x2_to_e4m3x2(v[2 * i] * inv_sa, v[2 * i + 1] * inv_sa);
+            }
+            reinterpret_cast<uint4*>(out_fp8 + static_cast<size_t>(row) * K)[c] =
+                *reinterpret_cast<const uint4*>(out16);
+        }
+        if (b == 0) {
+            out_scale[row] = sa;
+        }
+    }
+
+    arbi_pdl_release();
+}
+
+// 6d. Fused SwiGLU + Per-Token Dynamic FP8 E4M3FN Quant (1 CTA/row)
+template <typename SrcT, bool HasSeparateUp, bool SinglePass, int MaxThreads>
+__global__ __launch_bounds__(MaxThreads) void streamk_swiglu_fp8_quant_kernel(
+    const SrcT* __restrict__ x,
+    const SrcT* __restrict__ up,
+    int I,
+    float clamp_limit,
+    uint8_t* __restrict__ out_fp8,
+    float* __restrict__ out_scale)
+{
+    __shared__ float sh_max[32];
+
+    const int row = static_cast<int>(blockIdx.x);
+    const int b = static_cast<int>(threadIdx.x);
+    const int n_blocks = I >> 4;
+
+    arbi_pdl_wait();
+
+    if constexpr (SinglePass) {
+        const bool mine = (b < n_blocks);
+        float v[16];
+        float blk_amax = 0.0f;
+        if (mine) {
+            float g[16];
+            float u[16];
+            if constexpr (HasSeparateUp) {
+                const size_t off = static_cast<size_t>(row) * I + (b << 4);
+                prep_load16_f32<SrcT>(x + off, g);
+                prep_load16_f32<SrcT>(up + off, u);
+            } else {
+                const size_t row_off = static_cast<size_t>(row) * (2 * I);
+                prep_load16_f32<SrcT>(x + row_off + (b << 4), g);
+                prep_load16_f32<SrcT>(x + row_off + I + (b << 4), u);
+            }
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                float gi = g[i];
+                float ui = u[i];
+                if (clamp_limit > 0.0f) {
+                    gi = fminf(gi, clamp_limit);
+                    ui = fmaxf(-clamp_limit, fminf(clamp_limit, ui));
+                }
+                const float s = gi / (1.0f + __expf(-gi));
+                v[i] = s * ui;
+                blk_amax = fmaxf(blk_amax, fabsf(v[i]));
+            }
+        }
+        const float row_amax = prep_cta_max(blk_amax, sh_max);
+        const float sa = fmaxf(row_amax * (1.0f / 448.0f), 1e-6f);
+        const float inv_sa = 1.0f / sa;
+
+        if (mine) {
+            uint16_t out16[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                out16[i] = prep_cvt_f32x2_to_e4m3x2(v[2 * i] * inv_sa, v[2 * i + 1] * inv_sa);
+            }
+            reinterpret_cast<uint4*>(out_fp8 + static_cast<size_t>(row) * I)[b] =
+                *reinterpret_cast<const uint4*>(out16);
+        }
+        if (b == 0) {
+            out_scale[row] = sa;
+        }
+    } else {
+        float blk_amax = 0.0f;
+        for (int c = b; c < n_blocks; c += static_cast<int>(blockDim.x)) {
+            float g[16];
+            float u[16];
+            if constexpr (HasSeparateUp) {
+                const size_t off = static_cast<size_t>(row) * I + (c << 4);
+                prep_load16_f32<SrcT>(x + off, g);
+                prep_load16_f32<SrcT>(up + off, u);
+            } else {
+                const size_t row_off = static_cast<size_t>(row) * (2 * I);
+                prep_load16_f32<SrcT>(x + row_off + (c << 4), g);
+                prep_load16_f32<SrcT>(x + row_off + I + (c << 4), u);
+            }
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                float gi = g[i];
+                float ui = u[i];
+                if (clamp_limit > 0.0f) {
+                    gi = fminf(gi, clamp_limit);
+                    ui = fmaxf(-clamp_limit, fminf(clamp_limit, ui));
+                }
+                const float s = gi / (1.0f + __expf(-gi));
+                blk_amax = fmaxf(blk_amax, fabsf(s * ui));
+            }
+        }
+        const float row_amax = prep_cta_max(blk_amax, sh_max);
+        const float sa = fmaxf(row_amax * (1.0f / 448.0f), 1e-6f);
+        const float inv_sa = 1.0f / sa;
+
+        for (int c = b; c < n_blocks; c += static_cast<int>(blockDim.x)) {
+            float g[16];
+            float u[16];
+            float v[16];
+            if constexpr (HasSeparateUp) {
+                const size_t off = static_cast<size_t>(row) * I + (c << 4);
+                prep_load16_f32<SrcT>(x + off, g);
+                prep_load16_f32<SrcT>(up + off, u);
+            } else {
+                const size_t row_off = static_cast<size_t>(row) * (2 * I);
+                prep_load16_f32<SrcT>(x + row_off + (c << 4), g);
+                prep_load16_f32<SrcT>(x + row_off + I + (c << 4), u);
+            }
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                float gi = g[i];
+                float ui = u[i];
+                if (clamp_limit > 0.0f) {
+                    gi = fminf(gi, clamp_limit);
+                    ui = fmaxf(-clamp_limit, fminf(clamp_limit, ui));
+                }
+                const float s = gi / (1.0f + __expf(-gi));
+                v[i] = s * ui;
+            }
+            uint16_t out16[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                out16[i] = prep_cvt_f32x2_to_e4m3x2(v[2 * i] * inv_sa, v[2 * i + 1] * inv_sa);
+            }
+            reinterpret_cast<uint4*>(out_fp8 + static_cast<size_t>(row) * I)[c] =
+                *reinterpret_cast<const uint4*>(out16);
+        }
+        if (b == 0) {
+            out_scale[row] = sa;
         }
     }
 
