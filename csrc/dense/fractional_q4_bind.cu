@@ -23,6 +23,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "dense/fractional_q4_decode_tc.cuh"
 #include "dense/fractional_q4_prefill.cuh"
 #include "dense/fractional_q4_prefill_i4.cuh"
 #include "dense/streamk/_streamk_decode_ring.cuh"
@@ -87,6 +88,94 @@ ScratchBuffers& device_scratch(int dev)
     static std::unordered_map<int, ScratchBuffers> pool;
     std::lock_guard<std::mutex> lock(mu);
     return pool[dev];
+}
+
+struct Fq4StreamkWs {
+    at::Tensor partial_acc;
+    at::Tensor tree_counters;
+    at::Tensor tree_slots;
+    int max_ctas = 0;
+    int sm_count = 0;
+};
+
+Fq4StreamkWs& get_fq4_tc_ws(int device)
+{
+    static std::mutex mtx;
+    static std::map<int, Fq4StreamkWs> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    Fq4StreamkWs& ws = cache[device];
+    if (ws.max_ctas == 0) {
+        cudaDeviceProp prop{};
+        C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+        ws.sm_count = std::max(1, prop.multiProcessorCount);
+        ws.max_ctas = ws.sm_count * 2;
+        constexpr int kSlotElems = 16 * 64;
+        const auto opt = at::TensorOptions().device(at::kCUDA, device);
+        ws.partial_acc = at::empty({2 * ws.max_ctas, kSlotElems}, opt.dtype(at::kFloat));
+        ws.tree_counters = at::zeros(
+            {static_cast<int64_t>(arbi::streamk::StreamkWorkspace::tree_counter_elems(ws.max_ctas))},
+            opt.dtype(at::kInt));
+        ws.tree_slots = at::zeros(
+            {static_cast<int64_t>(arbi::streamk::StreamkWorkspace::tree_slot_elems(ws.max_ctas))},
+            opt.dtype(at::kInt));
+    }
+    return ws;
+}
+
+template <int GroupSize, typename InT, typename OutT>
+void launch_fq4_decode_tc(
+    const InT* x_ptr,
+    const uint8_t* w_packed,
+    const half2* w_so,
+    const __half* w_zp,
+    OutT* out_ptr,
+    int M,
+    int N,
+    int K,
+    int N_pad16,
+    Fq4StreamkWs& ws_buf,
+    cudaStream_t stream)
+{
+    const int n_tiles = (N + 63) / 64;
+    const int k_tiles = (K + 127) / 128;
+    const int64_t total_work = static_cast<int64_t>(n_tiles) * static_cast<int64_t>(k_tiles);
+    const int grid = static_cast<int>(
+        std::min<int64_t>(static_cast<int64_t>(ws_buf.max_ctas), total_work));
+    const arbi::streamk::StreamkWorkspace ws{
+        ws_buf.partial_acc.data_ptr<float>(),
+        ws_buf.tree_counters.data_ptr<int32_t>(),
+        ws_buf.tree_slots.data_ptr<int32_t>(),
+        ws_buf.max_ctas,
+        16 * 64,
+    };
+    const bool has_zp = (w_zp != nullptr);
+    if (M <= 8) {
+        constexpr size_t kSmemBytes = sizeof(arbi::fq4_tc::Fq4DecodeTcShared<8>);
+        if (!has_zp) {
+            auto kernel = arbi::fq4_tc::fractional_q4_decode_tc_kernel<GroupSize, InT, OutT, 8, false>;
+            ARBI_PDL_LAUNCH(
+                kernel, dim3(static_cast<unsigned>(grid)), dim3(256u), kSmemBytes, stream,
+                x_ptr, w_packed, w_so, nullptr, out_ptr, M, N, K, N_pad16, ws);
+        } else {
+            auto kernel = arbi::fq4_tc::fractional_q4_decode_tc_kernel<GroupSize, InT, OutT, 8, true>;
+            ARBI_PDL_LAUNCH(
+                kernel, dim3(static_cast<unsigned>(grid)), dim3(256u), kSmemBytes, stream,
+                x_ptr, w_packed, w_so, w_zp, out_ptr, M, N, K, N_pad16, ws);
+        }
+    } else {
+        constexpr size_t kSmemBytes = sizeof(arbi::fq4_tc::Fq4DecodeTcShared<16>);
+        if (!has_zp) {
+            auto kernel = arbi::fq4_tc::fractional_q4_decode_tc_kernel<GroupSize, InT, OutT, 16, false>;
+            ARBI_PDL_LAUNCH(
+                kernel, dim3(static_cast<unsigned>(grid)), dim3(256u), kSmemBytes, stream,
+                x_ptr, w_packed, w_so, nullptr, out_ptr, M, N, K, N_pad16, ws);
+        } else {
+            auto kernel = arbi::fq4_tc::fractional_q4_decode_tc_kernel<GroupSize, InT, OutT, 16, true>;
+            ARBI_PDL_LAUNCH(
+                kernel, dim3(static_cast<unsigned>(grid)), dim3(256u), kSmemBytes, stream,
+                x_ptr, w_packed, w_so, w_zp, out_ptr, M, N, K, N_pad16, ws);
+        }
+    }
 }
 
 template <int GroupSize, typename InT, typename OutT>
@@ -484,7 +573,8 @@ at::Tensor fractional_q4_linear_cuda(
     int64_t act_group_size,
     double act_clip,
     bool had128,
-    int64_t force_mma)
+    int64_t force_mma,
+    c10::optional<at::Tensor> w_zero_point_opt)
 {
     c10::cuda::CUDAGuard guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -538,13 +628,33 @@ at::Tensor fractional_q4_linear_cuda(
     if (M == 0) return out;
 
     const auto* wp_ptr = w_packed.data_ptr<uint8_t>();
-    const auto* wso_ptr = reinterpret_cast<const half2*>(w_so.data_ptr<at::Half>());
+    const __half* wzp_ptr = nullptr;
+    at::Tensor w_so_eff = w_so;
+    if (w_zero_point_opt.has_value() && w_zero_point_opt->defined()) {
+        const at::Tensor& wzp = *w_zero_point_opt;
+        TORCH_CHECK(wzp.is_cuda() && wzp.dtype() == at::kHalf && wzp.dim() == 2 &&
+                        wzp.is_contiguous() && wzp.size(0) == K / group_size &&
+                        wzp.size(1) == N_pad16,
+                    "fractional_q4_linear: w_zero_point must be contiguous CUDA float16 [K/group_size, N_pad16]");
+        wzp_ptr = reinterpret_cast<const __half*>(wzp.data_ptr<at::Half>());
+    }
     const int sms = cached_sm_count(dev);
     const int cc_major = cached_cc_major(dev);
 
-    // Decode ring is W4A8 without Hadamard; W4A4 / had128 / fine act_group_size use prefill.
-    const bool use_decode = (act_bits == 8) && !had128 && (resolved_act_g == group_size) &&
-                            (M >= 1 && M <= 7) && (K % 128 == 0);
+    // Decode paths:
+    //   - M == 1: DP4A ring (915+ GB/s on RTX 4090, zero regression).
+    //   - M == 2..16: 1-Wave Stream-K Transposed m16n8k16 FP16 MMA ring.
+    // W4A4 / had128 / fine act_group_size / explicit force_mma override use prefill.
+    const bool decode_eligible = (force_mma == 0) && (act_bits == 8) && !had128 &&
+                                 (resolved_act_g == group_size) && (K % 128 == 0);
+    const bool use_decode_m1 = decode_eligible && (M == 1);
+    const bool use_decode_tc = decode_eligible && (M >= 2 && M <= 16);
+    const bool use_decode = use_decode_m1 || use_decode_tc;
+
+    if (wzp_ptr != nullptr && !use_decode_tc) {
+        w_so_eff = at::stack({w_so.select(2, 0), -(*w_zero_point_opt)}, 2).contiguous();
+    }
+    const auto* wso_ptr = reinterpret_cast<const half2*>(w_so_eff.data_ptr<at::Half>());
 
     // Native m16n8k64 INT4 MMA is available on Ampere (sm_80/sm_86) and Ada (sm_89) (cc_major == 8).
     // For G == 32 in auto W4A8 mode, m16n8k32 s8 x s8 avoids 2x wasted k64 slots unless force_mma == 4.
@@ -562,7 +672,7 @@ at::Tensor fractional_q4_linear_cuda(
 
     float* partials_ptr = nullptr;
     int* done_ptr = nullptr;
-    if (use_decode) {
+    if (use_decode_m1) {
         const int num_tiles = (N + 127) >> 7;
         const int64_t need_p = static_cast<int64_t>(num_tiles) * M * 128;
         if (partials_opt.has_value() && partials_opt->defined() &&
@@ -583,6 +693,7 @@ at::Tensor fractional_q4_linear_cuda(
             done_ptr = sc.tile_done.data_ptr<int>();
         }
     }
+    Fq4StreamkWs* tc_ws_ptr = use_decode_tc ? &get_fq4_tc_ws(dev) : nullptr;
 
     const float clip_f = static_cast<float>(act_clip);
 
@@ -594,9 +705,12 @@ at::Tensor fractional_q4_linear_cuda(
             auto run_out = [&](auto out_tag) {
                 using OutT = typename decltype(out_tag)::type;
                 auto* c_ptr = reinterpret_cast<OutT*>(out.data_ptr());
-                if (use_decode) {
+                if (use_decode_m1) {
                     launch_fq4_decode<WG, InT, OutT>(
                         x_ptr, wp_ptr, wso_ptr, partials_ptr, done_ptr, c_ptr, M, N, K, N_pad16, sms, stream);
+                } else if (use_decode_tc) {
+                    launch_fq4_decode_tc<WG, InT, OutT>(
+                        x_ptr, wp_ptr, wso_ptr, wzp_ptr, c_ptr, M, N, K, N_pad16, *tc_ws_ptr, stream);
                 } else if (!use_i4_mma) {
                     TORCH_CHECK(resolved_act_g == WG,
                                 "fractional_q4_linear: m16n8k32 fallback requires act_group_size == group_size");
@@ -659,7 +773,8 @@ at::Tensor fractional_q4_linear_meta(
     int64_t /*act_group_size*/,
     double /*act_clip*/,
     bool /*had128*/,
-    int64_t /*force_mma*/)
+    int64_t /*force_mma*/,
+    c10::optional<at::Tensor> /*w_zero_point_opt*/)
 {
     if (out_opt.has_value() && out_opt->defined()) return *out_opt;
     const int64_t N = (n_out > 0) ? n_out : w_packed.size(0) * 16;
@@ -676,7 +791,7 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
         "int group_size=256, int n_out=-1, "
         "Tensor? partials=None, Tensor? tile_done=None, Tensor? out=None, "
         "int act_bits=8, int act_group_size=-1, float act_clip=1.0, bool had128=False, "
-        "int force_mma=0) -> Tensor");
+        "int force_mma=0, Tensor? w_zero_point=None) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
