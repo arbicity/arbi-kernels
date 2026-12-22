@@ -14,6 +14,11 @@ on:
         required: false
         default: "8.0;8.6;8.9;9.0;12.0a"
         type: string
+      build_all_cuda:
+        description: "Also build cu132 and cu134 wheels (default: cu130 only)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -65,13 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cuda:
-          - tag: cu130
-            image: nvidia/cuda:13.0.3-devel-ubuntu24.04
-          - tag: cu132
-            image: nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04
-          - tag: cu134
-            image: nvidia/cuda:13.4.3-cudnn-devel-ubuntu24.04
+        cuda: ${{ fromJSON(inputs.build_all_cuda && '[{"tag":"cu130","image":"nvidia/cuda:13.0.3-devel-ubuntu24.04"},{"tag":"cu132","image":"nvidia/cuda:13.2.1-cudnn-devel-ubuntu24.04"},{"tag":"cu134","image":"nvidia/cuda:13.4.3-cudnn-devel-ubuntu24.04"}]' || '[{"tag":"cu130","image":"nvidia/cuda:13.0.3-devel-ubuntu24.04"}]') }}
 
     steps:
       - name: Ensure git, curl, and ccache are installed
