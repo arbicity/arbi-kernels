@@ -73,6 +73,8 @@ _EXTENSION_SOURCES: tuple[str, ...] = (
     "csrc/moe/nvfp4/mxfp8_w8a16_moe_bind.cu",
     # Engine 6: GGUF grouped-MoE transposed Stream-K decode
     "csrc/moe/gguf/gguf_moe_bind.cu",
+    # Engine 7: Unified WeightFormat BF16/FP16 & FP8 E4M3FN Fused MoE (decode + prefill)
+    "csrc/moe/wf_moe_bind.cu",
 )
 
 
