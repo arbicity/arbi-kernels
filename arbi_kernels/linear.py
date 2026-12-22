@@ -182,7 +182,7 @@ def linear_forward(
     if (
         can_cuda
         and m_rows > DENSE_DECODE_MAX_ROWS
-        and x_2d.dtype == torch.bfloat16
+        and x_2d.dtype in (torch.bfloat16, torch.float16)
         and target_dtype in (torch.bfloat16, torch.float16)
         and (hasattr(ops, "prep_h128_int8") or hasattr(ops, "prep_group_int8"))
         and hasattr(ops, "dense_trellis_zerodrain")
@@ -192,7 +192,9 @@ def linear_forward(
             hooks.record_site("arbi_dense", f"trellis_r{r_bits}", "i8_streamk")
         a_i8, a_scale = prep_h128_int8(x_2d, group_size=128)
         partials, done = _prefill_scratch(x.device)
-        out = torch.empty((m_rows, n_out), dtype=target_dtype, device=x.device)
+        # dense_trellis_zerodrain supports group scales past M=32 with BF16 output;
+        # cast to target_dtype when FP16 output is requested.
+        out = torch.empty((m_rows, n_out), dtype=torch.bfloat16, device=x.device)
         ops.dense_trellis_zerodrain(
             a_i8,
             a_scale,
@@ -206,6 +208,8 @@ def linear_forward(
             dual_had,
             cb_id,
         )
+        if target_dtype != torch.bfloat16:
+            out = out.to(target_dtype)
         return out.reshape(*orig_shape[:-1], n_out)
 
     # Verified PyTorch reference fallback (CPU, non-CUDA, or uncompiled extension)

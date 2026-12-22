@@ -144,3 +144,38 @@ def test_public_exports_and_extension_probe() -> None:
     assert hasattr(ak, "dequant")
     assert hasattr(ak, "DispatchHooks")
     assert isinstance(has_cuda_extension(), bool)
+
+
+def test_moe_gate_up_ptr_tables_zero_copy_and_cached() -> None:
+    from arbi_kernels import moe as moe_mod
+
+    n_exp, inter, k_in, r_bits = 4, 128, 128, 7
+    gu_main, gu_scale = _rand_trellis(n_exp, n_out=2 * inter, k_in=k_in, r_bits=r_bits, seed=41)
+    half_nt = gu_main.shape[1] // 2
+    half_n = gu_scale.shape[1] // 2
+
+    moe_mod._PTR_TABLE_CACHE.clear()
+    g_w, g_s, u_w, u_s = moe_mod._gate_up_ptr_tables(gu_main, gu_scale)
+    for e in range(n_exp):
+        assert int(g_w[e]) == int(gu_main[e, :half_nt].data_ptr())
+        assert int(u_w[e]) == int(gu_main[e, half_nt:].data_ptr())
+        assert int(g_s[e]) == int(gu_scale[e, :half_n].data_ptr())
+        assert int(u_s[e]) == int(gu_scale[e, half_n:].data_ptr())
+
+    # Second call hits the bounded LRU cache and returns the exact same tensor objects.
+    g_w2, g_s2, u_w2, u_s2 = moe_mod._gate_up_ptr_tables(gu_main, gu_scale)
+    assert g_w2 is g_w
+    assert g_s2 is g_s
+    assert u_w2 is u_w
+    assert u_s2 is u_s
+
+
+def test_moe_ptr_table_cache_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from arbi_kernels import moe as moe_mod
+
+    monkeypatch.setattr(moe_mod, "_PTR_TABLE_CACHE_MAX", 4)
+    moe_mod._PTR_TABLE_CACHE.clear()
+    tensors = [torch.empty((2, 4), dtype=torch.uint8) for _ in range(6)]
+    for t in tensors:
+        moe_mod._ptr_table(t)
+    assert len(moe_mod._PTR_TABLE_CACHE) == 4
