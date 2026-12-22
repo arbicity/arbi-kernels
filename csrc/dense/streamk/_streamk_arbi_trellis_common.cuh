@@ -138,6 +138,17 @@ inline int _cached_trellis_sm_count(int dev) {
     return sm;
 }
 
+inline int _cached_trellis_max_smem_optin(int dev) {
+    static int cache[16] = {0};
+    if (dev >= 0 && dev < 16 && cache[dev] > 0) return cache[dev];
+    int optin = 99 * 1024;
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess || optin <= 0) {
+        optin = 99 * 1024;
+    }
+    if (dev >= 0 && dev < 16) cache[dev] = optin;
+    return optin;
+}
+
 // Compute capability as major * 10 + minor.
 inline int _cached_trellis_cc(int dev) {
     static int cache[16] = {0};

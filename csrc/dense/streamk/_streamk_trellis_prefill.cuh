@@ -605,13 +605,19 @@ __host__ __device__ constexpr int dp_smem_bytes()
     constexpr int pipe = kDpStagesA * kTileM * kTileK + kDpStagesB * kTileN * kTileK + kDpRingW * 32 * 16 * R_BITS;
     return pipe > kEpiSmem ? pipe : kEpiSmem;
 }
-// Whether the whole-tile kernel's dynamic and static shared memory fit an SM's 99 KiB: a finer group form's scale
-// slots do not beside the widest trellis rings, whose tiles then all stream.
+// Total dynamic + static shared memory required by the whole-tile kernel for (R_BITS, ACT).
 template <int R_BITS, int ACT>
-__host__ __device__ constexpr bool dp_fits()
+__host__ __device__ constexpr int dp_total_smem_bytes()
 {
     constexpr int bars = (2 * 4 * kDpStagesA + 2 * 2 * kDpStagesB) * 8;
-    return dp_smem_bytes<R_BITS>() + 256 + static_cast<int>(sizeof(ScalesFor<ACT>)) + bars <= 99 * 1024;
+    return dp_smem_bytes<R_BITS>() + 256 + static_cast<int>(sizeof(ScalesFor<ACT>)) + bars;
+}
+// Whether the whole-tile kernel's dynamic and static shared memory fit the device's opt-in SMEM
+// limit (e.g. 99 KiB on sm_86/89/120, 163 KiB on sm_80, 227 KiB on sm_90/100/103).
+template <int R_BITS, int ACT>
+__host__ __device__ constexpr bool dp_fits(int max_smem_optin = 99 * 1024)
+{
+    return dp_total_smem_bytes<R_BITS, ACT>() <= max_smem_optin;
 }
 
 template <int R_BITS, bool DUAL_HAD, int CODEBOOK, int ACT = kActRow, class OutT = __nv_bfloat16>
