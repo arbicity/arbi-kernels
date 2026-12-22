@@ -82,9 +82,27 @@ void launch(const typename P::Planes& pl, const Fp16DecodeCall& k) {
     }
 }
 
+std::pair<int, int> wf_fp16_plan(int size_k, int size_n, int n_sms, int force_splits,
+                                 int k_align) {
+    const int blocks = size_k / k_align;
+    const int bands = size_n / AK_FP16_WF_BAND;
+    int sp;
+    if (force_splits > 0) {
+        sp = force_splits < blocks ? force_splits : blocks;
+    } else {
+        // Target ~2 CTAs per SM without oversubscribing wide-N matrices into 8+ splits.
+        sp = (2 * n_sms + bands - 1) / bands;
+        if (sp < 1) sp = 1;
+        if (sp > 8) sp = 8;
+        if (sp > blocks) sp = blocks;
+    }
+    const int kc = ((blocks + sp - 1) / sp) * k_align;
+    return {kc, (size_k + kc - 1) / kc};
+}
+
 Fp16DecodeCall make_call(const char* name, const at::Tensor& X, const at::Tensor& tiles,
                          const at::Tensor& ctr, const at::Tensor& C, int64_t tile_words,
-                         int64_t force_splits, int& size_k, int& size_n) {
+                         int64_t force_splits, int& size_k, int& size_n, int k_align = 128) {
     const int mrows = static_cast<int>(X.size(0));
     size_k = static_cast<int>(X.size(1));
     size_n = static_cast<int>(C.size(1));
@@ -105,9 +123,9 @@ Fp16DecodeCall make_call(const char* name, const at::Tensor& X, const at::Tensor
     const int bands = size_n / AK_FP16_WF_BAND;
     TORCH_CHECK(ctr.scalar_type() == at::kInt && ctr.numel() >= bands, name,
                 ": ctr must be a zeroed int32 buffer of at least ", bands, " slots");
-    const auto plan = ag_i8_plan(size_k, size_n,
-                                 at::cuda::getCurrentDeviceProperties()->multiProcessorCount,
-                                 static_cast<int>(force_splits));
+    const auto plan = wf_fp16_plan(size_k, size_n,
+                                   at::cuda::getCurrentDeviceProperties()->multiProcessorCount,
+                                   static_cast<int>(force_splits), k_align);
     return Fp16DecodeCall{X.data_ptr(),
                           C.data_ptr(),
                           ctr.data_ptr<int>(),
@@ -128,7 +146,7 @@ void gguf_q4_k_dense_decode(at::Tensor X, at::Tensor tiles, at::Tensor d, at::Te
     const at::cuda::OptionalCUDAGuard guard(X.device());
     int size_k = 0, size_n = 0;
     const auto k = make_call("gguf_q4_k_dense_decode", X, tiles, ctr, C,
-                             GgufPolicy<Q4_K>::kTileWords, force_splits, size_k, size_n);
+                             GgufPolicy<Q4_K>::kTileWords, force_splits, size_k, size_n, 256);
     TORCH_CHECK(size_k % 256 == 0, "gguf_q4_k_dense_decode: K must be a multiple of 256");
     TORCH_CHECK(d.scalar_type() == at::kHalf && d.is_contiguous() &&
                     d.numel() == static_cast<int64_t>(size_k / 256) * size_n,
@@ -156,7 +174,7 @@ void gguf_q6_k_dense_decode(at::Tensor X, at::Tensor tiles, at::Tensor d, at::Te
     const at::cuda::OptionalCUDAGuard guard(X.device());
     int size_k = 0, size_n = 0;
     const auto k = make_call("gguf_q6_k_dense_decode", X, tiles, ctr, C,
-                             GgufPolicy<Q6_K>::kTileWords, force_splits, size_k, size_n);
+                             GgufPolicy<Q6_K>::kTileWords, force_splits, size_k, size_n, 256);
     TORCH_CHECK(size_k % 256 == 0, "gguf_q6_k_dense_decode: K must be a multiple of 256");
     TORCH_CHECK(d.scalar_type() == at::kHalf && d.is_contiguous() &&
                     d.numel() == static_cast<int64_t>(size_k / 256) * size_n,

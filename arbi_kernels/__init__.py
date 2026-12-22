@@ -21,6 +21,14 @@ from arbi_kernels.fractional_q4 import (
     w4a4_linear,
 )
 from arbi_kernels.hooks import DispatchHooks
+from arbi_kernels.int4_group import (
+    awq_int4_dense_decode,
+    dequant_int4_tiles,
+    gptq_int4_dense_decode,
+    repack_awq_int4_tiles,
+    repack_gptq_int4_tiles,
+    repack_int4_tiles,
+)
 from arbi_kernels.linear import linear_forward, nvfp4_w4a16_dense_decode, prep_h128_int8
 from arbi_kernels.moe import moe_forward, nvfp4_moe_prefill
 
@@ -34,9 +42,12 @@ __all__ = [
     "NVFP4_MOE_FUSED_SHARED_F16",
     "NVFP4_MOE_FUSED_SHARED_FP8",
     "DispatchHooks",
+    "awq_int4_dense_decode",
     "dequant",
     "dequant_fractional_q4",
+    "dequant_int4_tiles",
     "fractional_q4_linear",
+    "gptq_int4_dense_decode",
     "has_cuda_extension",
     "linear_forward",
     "moe_forward",
@@ -44,6 +55,9 @@ __all__ = [
     "nvfp4_w4a16_dense_decode",
     "pack_fractional_q4",
     "prep_h128_int8",
+    "repack_awq_int4_tiles",
+    "repack_gptq_int4_tiles",
+    "repack_int4_tiles",
     "unpack_fractional_q4",
     "w4a4_linear",
 ]

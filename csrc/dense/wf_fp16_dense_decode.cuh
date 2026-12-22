@@ -86,6 +86,45 @@ __device__ __forceinline__ void stage_act_k16(
     }
 }
 
+//: Stage a full group (`K_GROUP` elements, `K_GROUP <= 128` and multiple of 16) of `8 * NT`
+//: activation rows into `sm_act[K_GROUP/16][8*NT][8]` (`uint32_t` = `half2`), and optionally
+//: compute each row's fp32 sum over the group into `sm_asum[8*NT]`.
+template <int NT, int K_GROUP, bool NEED_ASUM>
+__device__ __forceinline__ void stage_act_group(
+    const void* __restrict__ A, int lda, int in_dtype, int row0, int mrows, int k_base,
+    uint32_t (*sm_act)[8 * NT][8], float* sm_asum, int warp, int lane) {
+    constexpr int kF4 = K_GROUP / 4;
+    static_assert(kF4 >= 4 && kF4 <= 32 && (kF4 & (kF4 - 1)) == 0,
+                  "K_GROUP must be a power-of-two multiple of 16 up to 128");
+    const int tk = lane >> 2;
+    const int sub = lane & 3;
+    #pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        const int r = warp + AK_FP16_WF_WARPS * i;
+        float s = 0.0f;
+        if (lane < kF4) {
+            float4 x = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (row0 + r < mrows) {
+                x = ag_load_a4(A, (size_t)(row0 + r) * lda + k_base + 4 * lane, in_dtype);
+            }
+            const __half2 h0 = __floats2half2_rn(x.x, x.y);
+            const __half2 h1 = __floats2half2_rn(x.z, x.w);
+            sm_act[tk][r][2 * sub + 0] = *reinterpret_cast<const uint32_t*>(&h0);
+            sm_act[tk][r][2 * sub + 1] = *reinterpret_cast<const uint32_t*>(&h1);
+            if constexpr (NEED_ASUM) {
+                s = x.x + x.y + x.z + x.w;
+            }
+        }
+        if constexpr (NEED_ASUM) {
+            #pragma unroll
+            for (int off = kF4 >> 1; off > 0; off >>= 1) {
+                s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
+            }
+            if (lane == 0) sm_asum[r] = s;
+        }
+    }
+}
+
 template <class P, int NT>
 __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_kernel(
     const typename P::Planes pl, const void* __restrict__ A, void* __restrict__ C,
@@ -99,13 +138,22 @@ __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_ke
     constexpr int kGroupK = (P::kGroupK > 0) ? P::kGroupK : 16;
     constexpr int kTilesPerGroup = kGroupK / 16;
     static_assert(kGroupK % 16 == 0, "kGroupK must be a multiple of 16");
+    constexpr bool kDirectTileLoad =
+        arbi::wf::SpanFormat<P> && (P::kSpanW == 1) && (P::kTileWords == 32);
+    constexpr bool kGroupStageAct =
+        !kScaleInOp && (kGroupK >= 16) && (kGroupK <= 128) && ((kGroupK & (kGroupK - 1)) == 0);
 
-    // Double-buffered activation slice (16 K elements per buffer) + epilogue staging alias.
+    // Alias activation staging and epilogue staging in shared memory to keep smem compact.
     constexpr int kFinWords = 8 * NT * AK_FP16_WF_BAND;
-    __shared__ __align__(16) uint32_t sm_act[2][8 * NT][8];
-    __shared__ __align__(16) float sm_asum[8 * NT];
-    __shared__ __align__(16) uint32_t sm_tile[AK_FP16_WF_WARPS][P::kTileWords];
-    __shared__ __align__(16) float sm_fin[kFinWords];
+    constexpr int kActSlots = kGroupStageAct ? kTilesPerGroup : 2;
+    __shared__ __align__(16) union {
+        struct {
+            uint32_t act[kActSlots][8 * NT][8];
+            float asum[8 * NT];
+            uint32_t tile[AK_FP16_WF_WARPS][P::kTileWords];
+        } main;
+        float fin[kFinWords];
+    } sm;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -126,21 +174,16 @@ __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_ke
     #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.0f;
 
-    if (nkt > 0) {
-        if constexpr (kNeedAsum) {
-            for (int r = tid; r < 8 * NT; r += 32 * AK_FP16_WF_WARPS) sm_asum[r] = 0.0f;
-        }
-        __syncthreads();
-        stage_act_k16<NT, kNeedAsum>(A, lda, in_dtype, row0, mrows, k0, sm_act[0], sm_asum, warp,
-                                     lane);
-        __syncthreads();
-    }
-
-    uint32_t* const my_tile = sm_tile[warp];
+    uint32_t* const my_tile = sm.main.tile[warp];
     const int g_lane = lane >> 2;
     const int a_lane = lane & 3;
 
     if constexpr (kScaleInOp) {
+        if (nkt > 0) {
+            stage_act_k16<NT, false>(A, lda, in_dtype, row0, mrows, k0, sm.main.act[0],
+                                     sm.main.asum, warp, lane);
+            __syncthreads();
+        }
         // Scale folded inside decode (e.g. NvFp4Policy): accumulate straight into `acc`.
         for (int kt_off = 0; kt_off < nkt; ++kt_off) {
             const int kt = (k0 >> 4) + kt_off;
@@ -155,7 +198,7 @@ __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_ke
             P::decode(w, 0, nullptr, v);
             const uint32_t a_frag[4] = {v[0], v[2], v[1], v[3]};
 
-            const uint32_t (*act_cur)[8] = sm_act[kt_off & 1];
+            const uint32_t (*act_cur)[8] = sm.main.act[kt_off & 1];
             #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 const int r = 8 * t + g_lane;
@@ -165,11 +208,93 @@ __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_ke
 
             if (kt_off + 1 < nkt) {
                 stage_act_k16<NT, false>(A, lda, in_dtype, row0, mrows, k0 + 16 * (kt_off + 1),
-                                         sm_act[(kt_off + 1) & 1], sm_asum, warp, lane);
+                                         sm.main.act[(kt_off + 1) & 1], sm.main.asum, warp, lane);
+                __syncthreads();
+            }
+        }
+    } else if constexpr (kGroupStageAct) {
+        // Group-staged activation load: stage all `kGroupK` activations once per group
+        // so the inner `kTilesPerGroup` tile loop runs barrier-free.
+        const int ngroups = nkt / kTilesPerGroup;
+        for (int gi = 0; gi < ngroups; ++gi) {
+            stage_act_group<NT, kGroupK, kNeedAsum>(A, lda, in_dtype, row0, mrows,
+                                                    k0 + gi * kGroupK, sm.main.act, sm.main.asum,
+                                                    warp, lane);
+            __syncthreads();
+
+            float gacc[NT][4];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) gacc[t][0] = gacc[t][1] = gacc[t][2] = gacc[t][3] = 0.0f;
+
+            #pragma unroll
+            for (int tk = 0; tk < kTilesPerGroup; ++tk) {
+                const int kt_off = gi * kTilesPerGroup + tk;
+                const int kt = (k0 >> 4) + kt_off;
+                const uint32_t* tp = P::tile(pl, nt, kt);
+                uint32_t v[4];
+                if constexpr (kDirectTileLoad) {
+                    const uint32_t w[3] = {__ldg(tp + lane), 0u, 0u};
+                    P::decode(w, 0, nullptr, v);
+                } else {
+                    #pragma unroll
+                    for (int j = lane; j < P::kTileWords; j += 32) {
+                        my_tile[j] = __ldg(tp + j);
+                    }
+                    __syncwarp();
+                    arbi::wf::decode_lane<P>(lane, [&](int j) { return my_tile[j]; }, nullptr, v);
+                    __syncwarp();
+                }
+                const uint32_t a_frag[4] = {v[0], v[2], v[1], v[3]};
+
+                const uint32_t (*act_cur)[8] = sm.main.act[tk];
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const int r = 8 * t + g_lane;
+                    const uint32_t b_frag[2] = {act_cur[r][a_lane], act_cur[r][a_lane + 4]};
+                    mma_m16n8k16_f16(gacc[t], a_frag, b_frag);
+                }
+            }
+
+            const int g_idx = (k0 / kGroupK) + gi;
+            if constexpr (kNeedAsum) {
+                const float2 so0 = P::group_affine(pl, col0, g_idx);
+                const float2 so1 = P::group_affine(pl, col0 + 8, g_idx);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const int r0 = 8 * t + 2 * a_lane;
+                    const float asum0 = sm.main.asum[r0];
+                    const float asum1 = sm.main.asum[r0 + 1];
+                    acc[t][0] = P::fold_into(acc[t][0], so0, gacc[t][0], asum0);
+                    acc[t][1] = P::fold_into(acc[t][1], so0, gacc[t][1], asum1);
+                    acc[t][2] = P::fold_into(acc[t][2], so1, gacc[t][2], asum0);
+                    acc[t][3] = P::fold_into(acc[t][3], so1, gacc[t][3], asum1);
+                }
+            } else {
+                const float s0 = P::group_scale(pl, col0, g_idx);
+                const float s1 = P::group_scale(pl, col0 + 8, g_idx);
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    acc[t][0] += s0 * gacc[t][0];
+                    acc[t][1] += s0 * gacc[t][1];
+                    acc[t][2] += s1 * gacc[t][2];
+                    acc[t][3] += s1 * gacc[t][3];
+                }
+            }
+
+            if (gi + 1 < ngroups) {
                 __syncthreads();
             }
         }
     } else {
+        if (nkt > 0) {
+            if constexpr (kNeedAsum) {
+                for (int r = tid; r < 8 * NT; r += 32 * AK_FP16_WF_WARPS) sm.main.asum[r] = 0.0f;
+            }
+            __syncthreads();
+            stage_act_k16<NT, kNeedAsum>(A, lda, in_dtype, row0, mrows, k0, sm.main.act[0],
+                                         sm.main.asum, warp, lane);
+            __syncthreads();
+        }
         // Grouped fp32 fold per `kTilesPerGroup` tiles.
         const int ngroups = nkt / kTilesPerGroup;
         for (int gi = 0; gi < ngroups; ++gi) {
@@ -182,17 +307,22 @@ __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_ke
                 const int kt_off = gi * kTilesPerGroup + tk;
                 const int kt = (k0 >> 4) + kt_off;
                 const uint32_t* tp = P::tile(pl, nt, kt);
-                #pragma unroll
-                for (int j = lane; j < P::kTileWords; j += 32) {
-                    my_tile[j] = stream ? __ldcs(tp + j) : __ldg(tp + j);
-                }
-                __syncwarp();
                 uint32_t v[4];
-                arbi::wf::decode_lane<P>(lane, [&](int j) { return my_tile[j]; }, nullptr, v);
-                __syncwarp();
+                if constexpr (kDirectTileLoad) {
+                    const uint32_t w[3] = {__ldg(tp + lane), 0u, 0u};
+                    P::decode(w, 0, nullptr, v);
+                } else {
+                    #pragma unroll
+                    for (int j = lane; j < P::kTileWords; j += 32) {
+                        my_tile[j] = __ldg(tp + j);
+                    }
+                    __syncwarp();
+                    arbi::wf::decode_lane<P>(lane, [&](int j) { return my_tile[j]; }, nullptr, v);
+                    __syncwarp();
+                }
                 const uint32_t a_frag[4] = {v[0], v[2], v[1], v[3]};
 
-                const uint32_t (*act_cur)[8] = sm_act[kt_off & 1];
+                const uint32_t (*act_cur)[8] = sm.main.act[kt_off & 1];
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     const int r = 8 * t + g_lane;
@@ -200,11 +330,12 @@ __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_ke
                     mma_m16n8k16_f16(gacc[t], a_frag, b_frag);
                 }
 
-                // Stage next tile's activation (after reading sm_asum at group end).
+                // Stage next tile's activation (after reading sm.main.asum at group end).
                 if (tk + 1 < kTilesPerGroup) {
                     stage_act_k16<NT, kNeedAsum>(A, lda, in_dtype, row0, mrows,
-                                                 k0 + 16 * (kt_off + 1), sm_act[(kt_off + 1) & 1],
-                                                 sm_asum, warp, lane);
+                                                 k0 + 16 * (kt_off + 1),
+                                                 sm.main.act[(kt_off + 1) & 1], sm.main.asum, warp,
+                                                 lane);
                     __syncthreads();
                 }
             }
@@ -216,8 +347,8 @@ __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_ke
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     const int r0 = 8 * t + 2 * a_lane;
-                    const float asum0 = sm_asum[r0];
-                    const float asum1 = sm_asum[r0 + 1];
+                    const float asum0 = sm.main.asum[r0];
+                    const float asum1 = sm.main.asum[r0 + 1];
                     acc[t][0] = P::fold_into(acc[t][0], so0, gacc[t][0], asum0);
                     acc[t][1] = P::fold_into(acc[t][1], so0, gacc[t][1], asum1);
                     acc[t][2] = P::fold_into(acc[t][2], so1, gacc[t][2], asum0);
@@ -238,19 +369,22 @@ __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_ke
             if (gi + 1 < ngroups) {
                 __syncthreads();
                 if constexpr (kNeedAsum) {
-                    for (int r = tid; r < 8 * NT; r += 32 * AK_FP16_WF_WARPS) sm_asum[r] = 0.0f;
+                    for (int r = tid; r < 8 * NT; r += 32 * AK_FP16_WF_WARPS) sm.main.asum[r] = 0.0f;
                     __syncthreads();
                 }
                 const int next_kt_off = (gi + 1) * kTilesPerGroup;
                 stage_act_k16<NT, kNeedAsum>(A, lda, in_dtype, row0, mrows,
-                                             k0 + 16 * next_kt_off, sm_act[next_kt_off & 1],
-                                             sm_asum, warp, lane);
+                                             k0 + 16 * next_kt_off, sm.main.act[next_kt_off & 1],
+                                             sm.main.asum, warp, lane);
                 __syncthreads();
             }
         }
     }
 
-    // Store accumulators to sm_fin: register j of n8 tile t holds
+    // Wait for all warps to finish reading sm.main before aliasing sm.fin.
+    __syncthreads();
+
+    // Store accumulators to sm.fin: register j of n8 tile t holds
     // col = warp*16 + lane/4 + 8*(j/2), row = 8*t + 2*(lane%4) + (j%2).
     {
         const int cb = warp * 16 + g_lane;
@@ -259,7 +393,7 @@ __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_ke
         for (int t = 0; t < NT; ++t) {
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                sm_fin[(8 * t + rb + (j & 1)) * AK_FP16_WF_BAND + cb + 8 * (j >> 1)] = acc[t][j];
+                sm.fin[(8 * t + rb + (j & 1)) * AK_FP16_WF_BAND + cb + 8 * (j >> 1)] = acc[t][j];
             }
         }
     }
@@ -273,7 +407,7 @@ __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_ke
     const int rows_here = min(8 * NT, mrows - row0);
     if (splits == 1) {
         for (int r = warp; r < rows_here; r += AK_FP16_WF_WARPS) {
-            float4 v = ((const float4*)(sm_fin + r * AK_FP16_WF_BAND))[lane];
+            float4 v = ((const float4*)(sm.fin + r * AK_FP16_WF_BAND))[lane];
             if constexpr (has_expert_scalar<P>()) {
                 v.x *= ep_scale;
                 v.y *= ep_scale;
@@ -287,7 +421,7 @@ __global__ __launch_bounds__(32 * AK_FP16_WF_WARPS) void wf_fp16_dense_decode_ke
 
     for (int r = warp; r < rows_here; r += AK_FP16_WF_WARPS) {
         __stcg((float4*)(partial + ((size_t)by * mrows + row0 + r) * size_n + n0) + lane,
-               ((const float4*)(sm_fin + r * AK_FP16_WF_BAND))[lane]);
+               ((const float4*)(sm.fin + r * AK_FP16_WF_BAND))[lane]);
     }
 
     __shared__ int is_last;
