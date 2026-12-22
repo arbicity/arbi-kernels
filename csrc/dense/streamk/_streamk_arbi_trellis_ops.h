@@ -17,8 +17,6 @@ void streamk_arbi_dense_trellis_zerodrain(
     at::Tensor A, at::Tensor a_scale, at::Tensor w_main, at::Tensor w_scale,
     at::Tensor partials_f32, at::Tensor tile_done,
     at::Tensor C, int64_t r_bits, int64_t stages, bool dual_had, int64_t codebook_id);
-void streamk_arbi_dense_trellis_gemv_m1(
-    at::Tensor X, at::Tensor w_main, at::Tensor w_scale, at::Tensor C, int64_t r_bits, int64_t codebook_id);
 void streamk_arbi_dense_trellis_decode_i8_tc(
     at::Tensor X, at::Tensor w_main, at::Tensor w_scale,
     at::Tensor partials_f32, at::Tensor tile_done, at::Tensor C,
