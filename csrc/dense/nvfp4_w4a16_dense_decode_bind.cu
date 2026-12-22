@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Arbi City (Dmitri Evseev <dmitri.evseev@arbi.city>)
+//
+// PyTorch CUDA op registration for NVFP4 W4A16 Dense Decode (`M = 1..8`, BF16/FP16):
+//   - torch.ops.arbi_kernels.nvfp4_w4a16_dense_decode
+
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/library.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <optional>
+
+#include "dense/nvfp4_w4a16_dense_decode.cuh"
+
+namespace arbi_kernels::nvfp4_dense {
+namespace {
+
+struct DenseStreamkWs {
+    at::Tensor partial_acc;
+    at::Tensor tree_counters;
+    at::Tensor tree_slots;
+    int max_ctas = 0;
+    int sm_count = 0;
+};
+
+DenseStreamkWs& get_dense_ws(int device)
+{
+    static std::mutex mtx;
+    static std::map<int, DenseStreamkWs> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    DenseStreamkWs& ws = cache[device];
+    if (ws.max_ctas == 0) {
+        cudaDeviceProp prop{};
+        C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+        ws.sm_count = std::max(1, prop.multiProcessorCount);
+        ws.max_ctas = ws.sm_count * 2;
+        constexpr int kSlotElems = 8 * 64;
+        const auto opt = at::TensorOptions().device(at::kCUDA, device);
+        ws.partial_acc =
+            at::empty({2 * ws.max_ctas, kSlotElems}, opt.dtype(at::kFloat));
+        ws.tree_counters = at::zeros(
+            {static_cast<int64_t>(StreamkWorkspace::tree_counter_elems(ws.max_ctas))},
+            opt.dtype(at::kInt));
+        ws.tree_slots = at::zeros(
+            {static_cast<int64_t>(StreamkWorkspace::tree_slot_elems(ws.max_ctas))},
+            opt.dtype(at::kInt));
+    }
+    return ws;
+}
+
+template <typename ActT>
+void launch_typed(
+    const ActT* x_ptr,
+    const uint8_t* w_code_ptr,
+    const uint8_t* w_scale_ptr,
+    const float* w_gs_ptr,
+    const ActT* bias_ptr,
+    ActT* out_ptr,
+    int M,
+    int N,
+    int K,
+    int ld_scale,
+    int w_groups,
+    float alpha,
+    DenseStreamkWs& ws_buf,
+    cudaStream_t stream)
+{
+    const int sm_count = ws_buf.sm_count;
+
+    // Path 1: M == 1 persistent zero-sync warp-local 2-row GEMV.
+    // Use when x_fp16 fits cleanly in SMEM (K <= 16384 -> <= 32 KiB) and N is
+    // wide enough to keep SMs saturated (N >= sm_count * 4).
+    if (M == 1 && K <= 16384 && N >= sm_count * 4) {
+        constexpr int kBlockThreads = 256;  // 8 warps/CTA
+        const int max_groups = (N + 7) / 8;
+        const int grid = std::min(sm_count * 2, max_groups);
+        const size_t smem_bytes = static_cast<size_t>(K) * sizeof(__half);
+        auto kernel = nvfp4_w4a16_dense_m1_kernel<ActT, kBlockThreads>;
+        ARBI_PDL_LAUNCH(
+            kernel, dim3(static_cast<unsigned>(grid)), dim3(kBlockThreads), smem_bytes, stream,
+            x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, out_ptr,
+            N, K, ld_scale, w_groups, alpha);
+        return;
+    }
+
+    // Path 2: M = 2..8 (and M == 1 fallback) 1-Wave Stream-K Transposed FP16 MMA.
+    const int n_tiles = (N + 63) / 64;
+    const int k_tiles = (K + 127) / 128;
+    const int64_t total_work = static_cast<int64_t>(n_tiles) * static_cast<int64_t>(k_tiles);
+    const int grid = static_cast<int>(
+        std::min<int64_t>(static_cast<int64_t>(ws_buf.max_ctas), total_work));
+    const StreamkWorkspace ws{
+        ws_buf.partial_acc.data_ptr<float>(),
+        ws_buf.tree_counters.data_ptr<int32_t>(),
+        ws_buf.tree_slots.data_ptr<int32_t>(),
+        ws_buf.max_ctas,
+        8 * 64,
+    };
+    constexpr size_t kSmemBytes = sizeof(DenseW4A16M8Shared);
+    auto kernel = nvfp4_w4a16_dense_m8_kernel<ActT>;
+    ARBI_PDL_LAUNCH(
+        kernel, dim3(static_cast<unsigned>(grid)), dim3(256u), kSmemBytes, stream,
+        x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, out_ptr,
+        M, N, K, ld_scale, w_groups, alpha, ws);
+}
+
+at::Tensor nvfp4_w4a16_dense_decode_cuda(
+    const at::Tensor& x,
+    const at::Tensor& w_packed,
+    const at::Tensor& w_scale,
+    const std::optional<at::Tensor>& w_global_scale,
+    const std::optional<at::Tensor>& bias,
+    double alpha)
+{
+    TORCH_CHECK(
+        x.is_cuda() && x.dim() == 2 && x.is_contiguous() &&
+            (x.dtype() == at::kBFloat16 || x.dtype() == at::kHalf),
+        "nvfp4_w4a16_dense_decode: x must be contiguous CUDA bf16/fp16 [M, K]");
+    TORCH_CHECK(
+        w_packed.is_cuda() && w_packed.dim() == 2 && w_packed.is_contiguous() &&
+            w_packed.dtype() == at::kByte,
+        "nvfp4_w4a16_dense_decode: w_packed must be contiguous CUDA uint8 [N, K/2]");
+    TORCH_CHECK(
+        w_scale.is_cuda() && w_scale.dim() == 2 && w_scale.stride(1) == 1 &&
+            (w_scale.dtype() == at::kByte || w_scale.dtype() == at::kFloat8_e4m3fn),
+        "nvfp4_w4a16_dense_decode: w_scale must be row-major CUDA uint8/float8_e4m3fn [N, K/16]");
+
+    const int M = static_cast<int>(x.size(0));
+    const int K = static_cast<int>(x.size(1));
+    const int N = static_cast<int>(w_packed.size(0));
+    TORCH_CHECK(M >= 1 && M <= 8, "nvfp4_w4a16_dense_decode: M must be in 1..8, got ", M);
+    TORCH_CHECK(K > 0 && (K % 128) == 0,
+                "nvfp4_w4a16_dense_decode: K must be positive and divisible by 128, got ", K);
+    TORCH_CHECK(N > 0 && (N % 16) == 0,
+                "nvfp4_w4a16_dense_decode: N must be positive and divisible by 16, got ", N);
+    TORCH_CHECK(w_packed.size(1) == K / 2,
+                "nvfp4_w4a16_dense_decode: w_packed.size(1)=", w_packed.size(1),
+                " != K/2=", K / 2);
+    TORCH_CHECK(w_scale.size(0) >= N && w_scale.size(1) >= K / 16,
+                "nvfp4_w4a16_dense_decode: w_scale shape [", w_scale.size(0), ", ",
+                w_scale.size(1), "] smaller than [", N, ", ", K / 16, "]");
+    const int ld_scale = static_cast<int>(w_scale.stride(0));
+    TORCH_CHECK((ld_scale & 7) == 0,
+                "nvfp4_w4a16_dense_decode: w_scale row stride must be a multiple of 8, got ",
+                ld_scale);
+
+    const float* w_gs_ptr = nullptr;
+    int w_groups = 1;
+    if (w_global_scale.has_value()) {
+        TORCH_CHECK(w_global_scale->is_cuda() && w_global_scale->is_contiguous() &&
+                        w_global_scale->dtype() == at::kFloat && w_global_scale->numel() >= 1,
+                    "nvfp4_w4a16_dense_decode: w_global_scale must be contiguous CUDA float32");
+        w_gs_ptr = w_global_scale->data_ptr<float>();
+        w_groups = static_cast<int>(w_global_scale->numel());
+        TORCH_CHECK(N % w_groups == 0,
+                    "nvfp4_w4a16_dense_decode: N=", N, " not divisible by w_groups=", w_groups);
+    }
+
+    const at::cuda::CUDAGuard guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    at::Tensor out = at::empty({M, N}, x.options());
+    DenseStreamkWs& ws_buf = get_dense_ws(x.get_device());
+    const auto* w_scale_ptr = reinterpret_cast<const uint8_t*>(w_scale.data_ptr());
+    const float alpha_f = static_cast<float>(alpha);
+
+    if (x.dtype() == at::kBFloat16) {
+        const __nv_bfloat16* bias_ptr = nullptr;
+        if (bias.has_value()) {
+            TORCH_CHECK(bias->is_cuda() && bias->is_contiguous() &&
+                            bias->dtype() == at::kBFloat16 && bias->numel() == N,
+                        "nvfp4_w4a16_dense_decode: bias must be contiguous CUDA bf16 [N]");
+            bias_ptr = reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr<at::BFloat16>());
+        }
+        launch_typed<__nv_bfloat16>(
+            reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
+            w_packed.data_ptr<uint8_t>(), w_scale_ptr, w_gs_ptr, bias_ptr,
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
+            M, N, K, ld_scale, w_groups, alpha_f, ws_buf, stream);
+    } else {
+        const __half* bias_ptr = nullptr;
+        if (bias.has_value()) {
+            TORCH_CHECK(bias->is_cuda() && bias->is_contiguous() && bias->dtype() == at::kHalf &&
+                            bias->numel() == N,
+                        "nvfp4_w4a16_dense_decode: bias must be contiguous CUDA fp16 [N]");
+            bias_ptr = reinterpret_cast<const __half*>(bias->data_ptr<at::Half>());
+        }
+        launch_typed<__half>(
+            reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
+            w_packed.data_ptr<uint8_t>(), w_scale_ptr, w_gs_ptr, bias_ptr,
+            reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
+            M, N, K, ld_scale, w_groups, alpha_f, ws_buf, stream);
+    }
+    return out;
+}
+
+at::Tensor nvfp4_w4a16_dense_decode_meta(
+    const at::Tensor& x,
+    const at::Tensor& w_packed,
+    const at::Tensor& /*w_scale*/,
+    const std::optional<at::Tensor>& /*w_global_scale*/,
+    const std::optional<at::Tensor>& /*bias*/,
+    double /*alpha*/)
+{
+    return x.new_empty({x.size(0), w_packed.size(0)});
+}
+
+}  // namespace
+}  // namespace arbi_kernels::nvfp4_dense
+
+TORCH_LIBRARY_FRAGMENT(arbi_kernels, m)
+{
+    m.def(
+        "nvfp4_w4a16_dense_decode(Tensor x, Tensor w_packed, Tensor w_scale, "
+        "Tensor? w_global_scale=None, Tensor? bias=None, float alpha=1.0) -> Tensor");
+}
+
+TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m)
+{
+    m.impl("nvfp4_w4a16_dense_decode",
+           &arbi_kernels::nvfp4_dense::nvfp4_w4a16_dense_decode_cuda);
+}
+
+TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m)
+{
+    m.impl("nvfp4_w4a16_dense_decode",
+           &arbi_kernels::nvfp4_dense::nvfp4_w4a16_dense_decode_meta);
+}
