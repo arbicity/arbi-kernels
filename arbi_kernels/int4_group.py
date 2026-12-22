@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from arbi_kernels._ext import get_cuda_ops
+from arbi_kernels.fractional_q4 import FRACTIONAL_Q4_GROUP_SIZES
 from arbi_kernels.hooks import DispatchHooks
 
 #: Supported group sizes for ``awq_int4_dense_decode``.
@@ -167,6 +168,273 @@ def repack_gptq_int4_tiles(
             f"repack_gptq_int4_tiles: layout must be 'gptq' or 'pack_quantized'; got {layout!r}"
         )
     return repack_int4_tiles(qweight, layout=layout, chunk_n=chunk_n)
+
+
+_RING_N_IDX_TUPLE: tuple[int, ...] = tuple(
+    ((t >> 2) + 8 * ((p >> 1) & 1)) for t in range(32) for p in range(8)
+)
+_RING_K_IDX_TUPLE: tuple[int, ...] = tuple(
+    (2 * (t & 3) + (p >> 2) + 8 * (p & 1)) for t in range(32) for p in range(8)
+)
+_RING_PERM_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _ring_perm_indices(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    key = str(device)
+    cached = _RING_PERM_CACHE.get(key)
+    if cached is None:
+        cached = (
+            torch.tensor(_RING_N_IDX_TUPLE, dtype=torch.long, device=device),
+            torch.tensor(_RING_K_IDX_TUPLE, dtype=torch.long, device=device),
+        )
+        _RING_PERM_CACHE[key] = cached
+    return cached
+
+
+@torch.no_grad()
+def repack_int4_to_ring(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor | None = None,
+    *,
+    layout: str = "awq",
+    group_size: int = 128,
+    v1_zero: bool = True,
+    chunk_n: int = 1024,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Repack AWQ/GPTQ/pack-quantized INT4 weights into the MMA-interleaved 1-Wave Stream-K ring.
+
+    Produces ``(w_ring, w_so)`` compatible with :func:`int4_ring_dense_decode`:
+    - ``w_ring``: ``int32 [N_pad16 // 16, K // 64, 32, 4]`` (512B coalesced ``uint4`` per warp,
+      zero-shuffle ``lop3`` + ``m16n8k16`` fragment order).
+    - ``w_so``: ``float16 [K // group_size, N_pad16, 2]`` with ``[..., 0] = scale`` and
+      ``[..., 1] = -zp`` (``-8.0`` when ``qzeros is None``).
+    """
+    if qweight.ndim != 2 or qweight.dtype != torch.int32:
+        raise ValueError(
+            f"repack_int4_to_ring: expected 2D int32 qweight, got shape={tuple(qweight.shape)} "
+            f"dtype={qweight.dtype}"
+        )
+    if group_size not in FRACTIONAL_Q4_GROUP_SIZES:
+        raise ValueError(
+            f"repack_int4_to_ring: group_size must be in {sorted(FRACTIONAL_Q4_GROUP_SIZES)}, "
+            f"got {group_size}"
+        )
+    if chunk_n <= 0 or chunk_n % 16 != 0:
+        raise ValueError(
+            f"repack_int4_to_ring: chunk_n must be a positive multiple of 16, got {chunk_n}"
+        )
+
+    dev = qweight.device
+    _, _, awq_order, shifts = _perm_indices(dev)
+    rn_idx, rk_idx = _ring_perm_indices(dev)
+
+    if layout == "awq":
+        k_dim = int(qweight.shape[0])
+        n_dim = int(qweight.shape[1]) * 8
+    elif layout == "gptq":
+        k_dim = int(qweight.shape[0]) * 8
+        n_dim = int(qweight.shape[1])
+    elif layout == "pack_quantized":
+        n_dim = int(qweight.shape[0])
+        k_dim = int(qweight.shape[1]) * 8
+    else:
+        raise ValueError(
+            f"repack_int4_to_ring: layout must be 'awq', 'gptq', or 'pack_quantized'; got {layout!r}"
+        )
+
+    if k_dim <= 0 or k_dim % 64 != 0 or k_dim % group_size != 0:
+        raise ValueError(
+            f"repack_int4_to_ring: K={k_dim} must be a positive multiple of 64 and "
+            f"group_size={group_size}"
+        )
+    n_groups = k_dim // group_size
+    if tuple(scales.shape) != (n_groups, n_dim):
+        raise ValueError(
+            f"repack_int4_to_ring: scales must have shape {(n_groups, n_dim)}, "
+            f"got {tuple(scales.shape)}"
+        )
+
+    n_pad16 = ((n_dim + 15) // 16) * 16
+    w_ring = torch.zeros((n_pad16 // 16, k_dim // 64, 32, 4), dtype=torch.int32, device=dev)
+    for n0 in range(0, n_dim, chunk_n):
+        n1 = min(n0 + chunk_n, n_dim)
+        cn = n1 - n0
+        if layout == "awq":
+            qw_slice = qweight[:, n0 // 8 : n1 // 8]
+            unpacked = (qw_slice.unsqueeze(-1) >> shifts) & 0xF
+            q_nk = unpacked[:, :, awq_order].reshape(k_dim, cn).t().contiguous()
+        elif layout == "gptq":
+            qw_slice = qweight[:, n0:n1]
+            unpacked = (qw_slice.unsqueeze(-1) >> shifts) & 0xF
+            q_nk = unpacked.permute(1, 0, 2).reshape(cn, k_dim).contiguous()
+        else:
+            qw_slice = qweight[n0:n1, :]
+            unpacked = (qw_slice.unsqueeze(-1) >> shifts) & 0xF
+            q_nk = unpacked.reshape(cn, k_dim).contiguous()
+        cn_pad16 = ((cn + 15) // 16) * 16
+        if cn_pad16 != cn:
+            q_nk = F.pad(q_nk, (0, 0, 0, cn_pad16 - cn), value=0)
+        # [cn_pad16//16, K//64, 4, 16, 16] -> gather (32 lanes x 8 nibbles) -> pack int32
+        tiles = q_nk.reshape(cn_pad16 // 16, 16, k_dim // 64, 4, 16).permute(0, 2, 3, 1, 4)
+        lp = tiles[:, :, :, rn_idx, rk_idx].reshape(cn_pad16 // 16, k_dim // 64, 4, 32, 8)
+        packed = torch.zeros((cn_pad16 // 16, k_dim // 64, 4, 32), dtype=torch.int32, device=dev)
+        for p in range(8):
+            packed |= (lp[..., p].to(torch.int32) & 0xF) << shifts[p]
+        w_ring[n0 // 16 : (n0 + cn_pad16) // 16] = packed.permute(0, 1, 3, 2).contiguous()
+
+    sc_f16 = scales.to(device=dev, dtype=torch.float16).contiguous()
+    if qzeros is None:
+        off_f16 = torch.full((n_groups, n_dim), -8.0, dtype=torch.float16, device=dev)
+    else:
+        if qzeros.ndim != 2 or tuple(qzeros.shape) != (n_groups, n_dim // 8):
+            raise ValueError(
+                f"repack_int4_to_ring: qzeros must have shape {(n_groups, n_dim // 8)}, "
+                f"got {tuple(qzeros.shape)}"
+            )
+        qz_unpacked = (qzeros.to(device=dev, dtype=torch.int32).unsqueeze(-1) >> shifts) & 0xF
+        if layout == "awq":
+            qz_unpacked = qz_unpacked[:, :, awq_order]
+        elif v1_zero:
+            qz_unpacked = qz_unpacked + 1
+        off_f16 = (-qz_unpacked.reshape(n_groups, n_dim)).to(torch.float16)
+
+    if n_pad16 != n_dim:
+        sc_f16 = F.pad(sc_f16, (0, n_pad16 - n_dim), value=0.0)
+        off_f16 = F.pad(off_f16, (0, n_pad16 - n_dim), value=0.0)
+    w_so = torch.stack((sc_f16, off_f16), dim=-1).contiguous()
+    return w_ring, w_so
+
+
+def repack_awq_to_int4_ring(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor | None = None,
+    *,
+    group_size: int = 128,
+    chunk_n: int = 1024,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Repack legacy AWQ ``qweight``/``scales``/``qzeros`` into ``(w_ring, w_so)`` ring layout."""
+    return repack_int4_to_ring(
+        qweight,
+        scales,
+        qzeros,
+        layout="awq",
+        group_size=group_size,
+        v1_zero=False,
+        chunk_n=chunk_n,
+    )
+
+
+def repack_gptq_to_int4_ring(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+    qzeros: torch.Tensor | None = None,
+    *,
+    layout: str = "gptq",
+    group_size: int = 128,
+    v1_zero: bool = True,
+    chunk_n: int = 1024,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Repack GPTQ or pack-quantized INT4 weights into ``(w_ring, w_so)`` ring layout."""
+    if layout not in ("gptq", "pack_quantized"):
+        raise ValueError(
+            f"repack_gptq_to_int4_ring: layout must be 'gptq' or 'pack_quantized'; got {layout!r}"
+        )
+    return repack_int4_to_ring(
+        qweight,
+        scales,
+        qzeros,
+        layout=layout,
+        group_size=group_size,
+        v1_zero=v1_zero,
+        chunk_n=chunk_n,
+    )
+
+
+@torch.no_grad()
+def _dequant_int4_ring_ref(
+    w_ring: torch.Tensor,
+    w_so: torch.Tensor,
+    *,
+    group_size: int,
+    n_out: int,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    dev = w_ring.device
+    nb, kb64 = int(w_ring.shape[0]), int(w_ring.shape[1])
+    k_dim = kb64 * 64
+    n_pad16 = nb * 16
+    _, _, _, shifts = _perm_indices(dev)
+    rn_idx, rk_idx = _ring_perm_indices(dev)
+    # w_ring: [nb, kb64, 32, 4] -> [nb, kb64, 4, 32, 8]
+    lp = (w_ring.permute(0, 1, 3, 2).unsqueeze(-1) >> shifts) & 0xF
+    tiles = torch.empty((nb, kb64, 4, 16, 16), dtype=torch.int32, device=dev)
+    tiles[:, :, :, rn_idx, rk_idx] = lp.reshape(nb, kb64, 4, 256)
+    q_nk = tiles.permute(0, 3, 1, 2, 4).reshape(n_pad16, k_dim)[:n_out].to(torch.float32)
+    sc = w_so[:, :n_out, 0].to(torch.float32).t().repeat_interleave(group_size, dim=1)
+    off = w_so[:, :n_out, 1].to(torch.float32).t().repeat_interleave(group_size, dim=1)
+    return ((q_nk + off) * sc).to(dtype)
+
+
+@torch.no_grad()
+def int4_ring_dense_decode(
+    x: torch.Tensor,
+    w_ring: torch.Tensor,
+    w_so: torch.Tensor,
+    *,
+    group_size: int = 128,
+    n_out: int | None = None,
+    out_dtype: torch.dtype | None = None,
+    hooks: DispatchHooks | None = None,
+) -> torch.Tensor:
+    """Exact W4A16 INT4 dense decode via zero-sync M=1 GEMV + M=2..16 transposed m16n8k16 ring."""
+    if group_size not in FRACTIONAL_Q4_GROUP_SIZES:
+        raise ValueError(
+            f"int4_ring_dense_decode: group_size must be in {sorted(FRACTIONAL_Q4_GROUP_SIZES)}, "
+            f"got {group_size}"
+        )
+    orig_shape = x.shape
+    k_in = int(orig_shape[-1])
+    x_2d = x.reshape(-1, k_in)
+    m_rows = int(x_2d.shape[0])
+    n_resolved = int(n_out) if n_out is not None else int(w_ring.shape[0]) * 16
+    target_dtype = out_dtype or x.dtype
+
+    ops = get_cuda_ops() if (x_2d.is_cuda and w_ring.is_cuda and w_so.is_cuda) else None
+    can_cuda = (
+        ops is not None
+        and hasattr(ops, "int4_ring_w4a16_decode")
+        and 0 <= m_rows <= 16
+        and k_in % 128 == 0
+        and k_in % group_size == 0
+        and x_2d.dtype in (torch.bfloat16, torch.float16)
+        and target_dtype in (torch.bfloat16, torch.float16)
+    )
+    if can_cuda:
+        if hooks is not None:
+            hooks.record_dispatch("int4_ring_w4a16_decode")
+            hooks.record_site(
+                "int4_ring", f"g{group_size}", "m1_gemv" if m_rows == 1 else "tc_ring"
+            )
+        out = torch.empty((m_rows, n_resolved), dtype=target_dtype, device=x.device)
+        ops.int4_ring_w4a16_decode(
+            x_2d.contiguous(),
+            w_ring.contiguous(),
+            w_so.contiguous(),
+            int(group_size),
+            int(n_resolved),
+            out,
+        )
+        return out.reshape(*orig_shape[:-1], n_resolved)
+
+    if hooks is not None:
+        hooks.record_dispatch("reference_int4_ring_w4a16_decode")
+        hooks.record_site("int4_ring", f"g{group_size}", "f32_ref")
+    w_ref = _dequant_int4_ring_ref(
+        w_ring, w_so, group_size=group_size, n_out=n_resolved, dtype=torch.float32
+    )
+    return F.linear(x_2d.float(), w_ref).to(target_dtype).reshape(*orig_shape[:-1], n_resolved)
 
 
 @torch.no_grad()
@@ -366,7 +634,11 @@ __all__ = [
     "awq_int4_dense_decode",
     "dequant_int4_tiles",
     "gptq_int4_dense_decode",
+    "int4_ring_dense_decode",
     "repack_awq_int4_tiles",
+    "repack_awq_to_int4_ring",
     "repack_gptq_int4_tiles",
+    "repack_gptq_to_int4_ring",
     "repack_int4_tiles",
+    "repack_int4_to_ring",
 ]

@@ -15,6 +15,11 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
 
+#include <algorithm>
+#include <map>
+#include <mutex>
+
+#include "dense/int4_ring_w4a16.cuh"
 #include "dense/wf_fp16_dense_decode.cuh"
 #include "format/fp4_fp8_policy.cuh"
 #include "format/gguf_policy.cuh"
@@ -287,6 +292,185 @@ void mxfp8_dense_decode(at::Tensor X, at::Tensor tiles, at::Tensor scales, at::T
     launch<MxFp8Policy>(pl, k);
 }
 
+struct Int4RingStreamkWs {
+    at::Tensor partial_acc;
+    at::Tensor tree_counters;
+    at::Tensor tree_slots;
+    int max_ctas = 0;
+    int sm_count = 0;
+};
+
+Int4RingStreamkWs& get_int4_ring_ws(int device) {
+    static std::mutex mtx;
+    static std::map<int, Int4RingStreamkWs> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    Int4RingStreamkWs& ws = cache[device];
+    if (ws.max_ctas == 0) {
+        cudaDeviceProp prop{};
+        C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+        ws.sm_count = std::max(1, prop.multiProcessorCount);
+        ws.max_ctas = ws.sm_count * 4;
+        constexpr int kSlotElems = 16 * 64;
+        const auto opt = at::TensorOptions().device(at::kCUDA, device);
+        ws.partial_acc = at::empty({2 * ws.max_ctas, kSlotElems}, opt.dtype(at::kFloat));
+        ws.tree_counters = at::zeros(
+            {static_cast<int64_t>(arbi::streamk::StreamkWorkspace::tree_counter_elems(ws.max_ctas))},
+            opt.dtype(at::kInt));
+        ws.tree_slots = at::zeros(
+            {static_cast<int64_t>(arbi::streamk::StreamkWorkspace::tree_slot_elems(ws.max_ctas))},
+            opt.dtype(at::kInt));
+    }
+    return ws;
+}
+
+template <typename KernelT>
+void ensure_ring_smem(KernelT kernel, int dev, int smem_bytes) {
+    if (smem_bytes <= 32 * 1024) return;
+    static std::mutex mu;
+    static std::map<std::pair<const void*, int>, int> limits;
+    const auto key = std::make_pair(reinterpret_cast<const void*>(kernel), dev);
+    std::lock_guard<std::mutex> lock(mu);
+    int& cur = limits[key];
+    if (smem_bytes > cur) {
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+        cur = smem_bytes;
+    }
+}
+
+template <int GroupSize, typename InT, typename OutT>
+void launch_int4_ring_w4a16(const InT* x_ptr, const int32_t* w_ring, const half2* w_so,
+                            OutT* out_ptr, int M, int N, int K, int N_pad16, int dev,
+                            Int4RingStreamkWs& ws_buf, cudaStream_t stream) {
+    if (M == 1 && K <= 24576) {
+        const int num_n_blks = N_pad16 >> 4;
+        const int grid = std::min(num_n_blks, std::max(ws_buf.sm_count * 4, 256));
+        const size_t smem_bytes = static_cast<size_t>(K) * 2;
+        auto kernel = arbi::int4_ring::int4_ring_w4a16_m1_kernel<GroupSize, InT, OutT, 1>;
+        ensure_ring_smem(kernel, dev, static_cast<int>(smem_bytes));
+        ARBI_PDL_LAUNCH(kernel, dim3(static_cast<unsigned>(grid)), dim3(128u), smem_bytes, stream,
+                        x_ptr, w_ring, w_so, out_ptr, N, K, N_pad16);
+        return;
+    }
+    if (M == 2 && K <= 12288) {
+        const int num_n_blks = N_pad16 >> 4;
+        const int grid = std::min(num_n_blks, std::max(ws_buf.sm_count * 4, 256));
+        const size_t smem_bytes = static_cast<size_t>(K) * 4;
+        auto kernel = arbi::int4_ring::int4_ring_w4a16_m1_kernel<GroupSize, InT, OutT, 2>;
+        ensure_ring_smem(kernel, dev, static_cast<int>(smem_bytes));
+        ARBI_PDL_LAUNCH(kernel, dim3(static_cast<unsigned>(grid)), dim3(128u), smem_bytes, stream,
+                        x_ptr, w_ring, w_so, out_ptr, N, K, N_pad16);
+        return;
+    }
+    const int n_tiles = (N + 63) / 64;
+    const int k_tiles = (K + 127) / 128;
+    const int64_t total_work = static_cast<int64_t>(n_tiles) * static_cast<int64_t>(k_tiles);
+    const int grid =
+        static_cast<int>(std::min<int64_t>(static_cast<int64_t>(ws_buf.max_ctas), total_work));
+    const arbi::streamk::StreamkWorkspace ws{
+        ws_buf.partial_acc.data_ptr<float>(),
+        ws_buf.tree_counters.data_ptr<int32_t>(),
+        ws_buf.tree_slots.data_ptr<int32_t>(),
+        ws_buf.max_ctas,
+        16 * 64,
+    };
+    if (M <= 8) {
+        constexpr size_t kSmemBytes = sizeof(arbi::int4_ring::Int4RingTcShared<8>);
+        auto kernel = arbi::int4_ring::int4_ring_w4a16_tc_kernel<GroupSize, InT, OutT, 8>;
+        ARBI_PDL_LAUNCH(kernel, dim3(static_cast<unsigned>(grid)), dim3(128u), kSmemBytes, stream,
+                        x_ptr, w_ring, w_so, out_ptr, M, N, K, N_pad16, ws);
+    } else {
+        constexpr size_t kSmemBytes = sizeof(arbi::int4_ring::Int4RingTcShared<16>);
+        auto kernel = arbi::int4_ring::int4_ring_w4a16_tc_kernel<GroupSize, InT, OutT, 16>;
+        ARBI_PDL_LAUNCH(kernel, dim3(static_cast<unsigned>(grid)), dim3(128u), kSmemBytes, stream,
+                        x_ptr, w_ring, w_so, out_ptr, M, N, K, N_pad16, ws);
+    }
+}
+
+at::Tensor int4_ring_w4a16_decode(at::Tensor x, at::Tensor w_ring, at::Tensor w_so,
+                                  int64_t group_size, int64_t n_out,
+                                  const c10::optional<at::Tensor>& out_opt) {
+    const at::cuda::CUDAGuard guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const int dev = x.get_device();
+
+    TORCH_CHECK(x.is_cuda() && w_ring.is_cuda() && w_so.is_cuda(),
+                "int4_ring_w4a16_decode: x, w_ring, w_so must be CUDA tensors");
+    TORCH_CHECK(x.dim() == 2 && x.is_contiguous(),
+                "int4_ring_w4a16_decode: x must be contiguous 2D [M, K]");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kHalf,
+                "int4_ring_w4a16_decode: x must be bfloat16 or float16");
+    TORCH_CHECK(w_ring.dtype() == at::kInt && w_ring.dim() == 4 && w_ring.is_contiguous() &&
+                    w_ring.size(2) == 32 && w_ring.size(3) == 4,
+                "int4_ring_w4a16_decode: w_ring must be contiguous int32 [N_pad16/16, K/64, 32, 4]");
+    TORCH_CHECK(w_so.dtype() == at::kHalf && w_so.dim() == 3 && w_so.is_contiguous() &&
+                    w_so.size(2) == 2,
+                "int4_ring_w4a16_decode: w_so must be contiguous float16 [K/group_size, N_pad16, 2]");
+    TORCH_CHECK(group_size == 32 || group_size == 64 || group_size == 128 || group_size == 256,
+                "int4_ring_w4a16_decode: group_size must be 32, 64, 128, or 256");
+
+    const int M = static_cast<int>(x.size(0));
+    const int K = static_cast<int>(x.size(1));
+    const int N_pad16 = static_cast<int>(w_ring.size(0)) * 16;
+    const int N = (n_out > 0) ? static_cast<int>(n_out) : N_pad16;
+    TORCH_CHECK(M >= 0 && M <= 16, "int4_ring_w4a16_decode: M must be in 0..16, got ", M);
+    TORCH_CHECK(K > 0 && K % 128 == 0 && K % group_size == 0 && w_ring.size(1) == K / 64,
+                "int4_ring_w4a16_decode: K=", K, " incompatible with w_ring/group_size=", group_size);
+    TORCH_CHECK(w_so.size(0) == K / group_size && w_so.size(1) == N_pad16,
+                "int4_ring_w4a16_decode: w_so shape mismatch");
+    TORCH_CHECK(N > 0 && N <= N_pad16, "int4_ring_w4a16_decode: invalid n_out=", N);
+
+    at::Tensor out;
+    if (out_opt.has_value() && out_opt->defined()) {
+        out = *out_opt;
+        TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2 && out.size(0) == M &&
+                        out.size(1) == N,
+                    "int4_ring_w4a16_decode: out must be contiguous CUDA [M, N]");
+        TORCH_CHECK(out.scalar_type() == at::kBFloat16 || out.scalar_type() == at::kHalf,
+                    "int4_ring_w4a16_decode: out must be bfloat16 or float16");
+    } else {
+        out = at::empty({M, N}, x.options());
+    }
+    if (M == 0) return out;
+
+    auto& ws_buf = get_int4_ring_ws(dev);
+    const auto* wr_ptr = w_ring.data_ptr<int32_t>();
+    const auto* wso_ptr = reinterpret_cast<const half2*>(w_so.data_ptr<at::Half>());
+
+    auto dispatch = [&](auto g_c) {
+        constexpr int G = decltype(g_c)::value;
+        auto run_in = [&](auto in_tag) {
+            using InT = typename decltype(in_tag)::type;
+            const auto* x_ptr = reinterpret_cast<const InT*>(x.data_ptr());
+            auto run_out = [&](auto out_tag) {
+                using OutT = typename decltype(out_tag)::type;
+                auto* c_ptr = reinterpret_cast<OutT*>(out.data_ptr());
+                launch_int4_ring_w4a16<G, InT, OutT>(x_ptr, wr_ptr, wso_ptr, c_ptr, M, N, K,
+                                                     N_pad16, dev, ws_buf, stream);
+            };
+            if (out.scalar_type() == at::kBFloat16) run_out(std::type_identity<__nv_bfloat16>{});
+            else run_out(std::type_identity<__half>{});
+        };
+        if (x.scalar_type() == at::kBFloat16) run_in(std::type_identity<__nv_bfloat16>{});
+        else run_in(std::type_identity<__half>{});
+    };
+    switch (group_size) {
+        case 32: dispatch(std::integral_constant<int, 32>{}); break;
+        case 64: dispatch(std::integral_constant<int, 64>{}); break;
+        case 128: dispatch(std::integral_constant<int, 128>{}); break;
+        case 256: dispatch(std::integral_constant<int, 256>{}); break;
+        default: TORCH_CHECK(false, "unsupported group_size=", group_size);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+at::Tensor int4_ring_w4a16_decode_meta(at::Tensor x, at::Tensor w_ring, at::Tensor, int64_t,
+                                       int64_t n_out, const c10::optional<at::Tensor>& out_opt) {
+    if (out_opt.has_value() && out_opt->defined()) return *out_opt;
+    const int64_t N = (n_out > 0) ? n_out : w_ring.size(0) * 16;
+    return at::empty({x.size(0), N}, x.options());
+}
+
 void gguf_q4_k_dense_decode_meta(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
                                  at::Tensor, at::Tensor, at::Tensor, int64_t) {}
 void gguf_q6_k_dense_decode_meta(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
@@ -325,6 +509,9 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
     m.def(
         "mxfp8_dense_decode(Tensor X, Tensor tiles, Tensor scales, "
         "Tensor(a!) ctr, Tensor(b!) C, int force_splits=0) -> ()");
+    m.def(
+        "int4_ring_w4a16_decode(Tensor x, Tensor w_ring, Tensor w_so, "
+        "int group_size=128, int n_out=-1, Tensor? out=None) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
@@ -334,6 +521,7 @@ TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
     m.impl("gptq_int4_dense_decode", &arbi_kernels::dense_fp16::gptq_int4_dense_decode);
     m.impl("nvfp4_dense_decode", &arbi_kernels::dense_fp16::nvfp4_dense_decode);
     m.impl("mxfp8_dense_decode", &arbi_kernels::dense_fp16::mxfp8_dense_decode);
+    m.impl("int4_ring_w4a16_decode", &arbi_kernels::dense_fp16::int4_ring_w4a16_decode);
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m) {
@@ -343,4 +531,5 @@ TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m) {
     m.impl("gptq_int4_dense_decode", &arbi_kernels::dense_fp16::gptq_int4_dense_decode_meta);
     m.impl("nvfp4_dense_decode", &arbi_kernels::dense_fp16::nvfp4_dense_decode_meta);
     m.impl("mxfp8_dense_decode", &arbi_kernels::dense_fp16::mxfp8_dense_decode_meta);
+    m.impl("int4_ring_w4a16_decode", &arbi_kernels::dense_fp16::int4_ring_w4a16_decode_meta);
 }
