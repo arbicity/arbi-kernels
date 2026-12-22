@@ -21,8 +21,14 @@ def _rand_trellis_cuda(
     *batch: int, n_out: int, k_in: int, r_bits: int, seed: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     g = torch.Generator(device="cpu").manual_seed(seed)
-    main = torch.randint(0, 256, (*batch, n_out // 16, k_in // 16, 16 * r_bits), dtype=torch.uint8, generator=g).cuda()
-    scale = (torch.rand((*batch, n_out), dtype=torch.float32, generator=g) * 0.04 + 0.005).to(torch.float16).cuda()
+    main = torch.randint(
+        0, 256, (*batch, n_out // 16, k_in // 16, 16 * r_bits), dtype=torch.uint8, generator=g
+    ).cuda()
+    scale = (
+        (torch.rand((*batch, n_out), dtype=torch.float32, generator=g) * 0.04 + 0.005)
+        .to(torch.float16)
+        .cuda()
+    )
     return main, scale
 
 
@@ -42,8 +48,12 @@ def test_moe_t1_grouped_routing_patterns(r_bits: int, m_tokens: int, pattern: st
     assert ops is not None
 
     n_exp, top_k, hidden, inter = 64, 4, 512, 256
-    gu_main, gu_scale = _rand_trellis_cuda(n_exp, n_out=2 * inter, k_in=hidden, r_bits=r_bits, seed=101 + r_bits)
-    dn_main, dn_scale = _rand_trellis_cuda(n_exp, n_out=hidden, k_in=inter, r_bits=r_bits, seed=202 + r_bits)
+    gu_main, gu_scale = _rand_trellis_cuda(
+        n_exp, n_out=2 * inter, k_in=hidden, r_bits=r_bits, seed=101 + r_bits
+    )
+    dn_main, dn_scale = _rand_trellis_cuda(
+        n_exp, n_out=hidden, k_in=inter, r_bits=r_bits, seed=202 + r_bits
+    )
     g = torch.Generator(device="cpu").manual_seed(303 + m_tokens)
     x = torch.randn((m_tokens, hidden), dtype=torch.bfloat16, generator=g).cuda()
 
@@ -109,7 +119,9 @@ def test_moe_t1_grouped_routing_patterns(r_bits: int, m_tokens: int, pattern: st
             assert rel_l2 < 0.04 and cos > 0.998, f"rel_l2={rel_l2:.5f}, cos={cos:.6f}"
     else:
         rel_l2, cos = _rel_l2_and_cos(y, y_ref)
-        assert rel_l2 < 0.04 and cos > 0.998, f"R={r_bits} M={m_tokens} {pattern}: rel_l2={rel_l2:.5f}, cos={cos:.6f}"
+        assert rel_l2 < 0.04 and cos > 0.998, (
+            f"R={r_bits} M={m_tokens} {pattern}: rel_l2={rel_l2:.5f}, cos={cos:.6f}"
+        )
 
 
 @pytest.mark.parametrize("m_tokens", [2, 4, 8])
@@ -121,9 +133,15 @@ def test_moe_t1_grouped_fused_shared_and_cudagraph(m_tokens: int) -> None:
 
     n_exp, top_k, hidden, inter, inter_sh = 32, 8, 512, 256, 256
     r_routed, r_sh = 8, 10
-    gu_main, gu_scale = _rand_trellis_cuda(n_exp, n_out=2 * inter, k_in=hidden, r_bits=r_routed, seed=701)
-    dn_main, dn_scale = _rand_trellis_cuda(n_exp, n_out=hidden, k_in=inter, r_bits=r_routed, seed=702)
-    sh_gu_main, sh_gu_scale = _rand_trellis_cuda(n_out=2 * inter_sh, k_in=hidden, r_bits=r_sh, seed=703)
+    gu_main, gu_scale = _rand_trellis_cuda(
+        n_exp, n_out=2 * inter, k_in=hidden, r_bits=r_routed, seed=701
+    )
+    dn_main, dn_scale = _rand_trellis_cuda(
+        n_exp, n_out=hidden, k_in=inter, r_bits=r_routed, seed=702
+    )
+    sh_gu_main, sh_gu_scale = _rand_trellis_cuda(
+        n_out=2 * inter_sh, k_in=hidden, r_bits=r_sh, seed=703
+    )
     sh_dn_main, sh_dn_scale = _rand_trellis_cuda(n_out=hidden, k_in=inter_sh, r_bits=r_sh, seed=704)
 
     g = torch.Generator(device="cpu").manual_seed(705 + m_tokens)
@@ -133,7 +151,9 @@ def test_moe_t1_grouped_fused_shared_and_cudagraph(m_tokens: int) -> None:
 
     ids = torch.zeros((m_tokens, top_k), dtype=torch.int64)
     for t in range(m_tokens):
-        ids[t] = torch.tensor([0, 1, 2, 3, (4 + t) % n_exp, (8 + t) % n_exp, (12 + t // 2) % n_exp, (16 + t) % n_exp])
+        ids[t] = torch.tensor(
+            [0, 1, 2, 3, (4 + t) % n_exp, (8 + t) % n_exp, (12 + t // 2) % n_exp, (16 + t) % n_exp]
+        )
     sel = ids.cuda().contiguous()
     raw_w = torch.rand((m_tokens, top_k), generator=g) + 0.1
     rw = (raw_w / raw_w.sum(dim=1, keepdim=True)).to(torch.bfloat16).cuda().contiguous()
@@ -155,14 +175,50 @@ def test_moe_t1_grouped_fused_shared_and_cudagraph(m_tokens: int) -> None:
 
     def _call():
         ops.arbi_moe_decode(
-            x, sel, rw, -1, -1, hidden,
-            g_ptrs, gs_ptrs, u_ptrs, us_ptrs, d_ptrs, ds_ptrs,
-            r_routed, r_routed, r_routed, 3, True, 0, True,
-            sc["part_a"], sc["act32"], sc["peak"], sc["part_b"], sc["ctr"], out,
-            None, None, True, 0, 0, 0.0, 0.0, 0, 0,
-            res, sh_g_main, sh_g_scale, sh_u_main, sh_u_scale,
-            sh_dn_main.contiguous(), sh_dn_scale.contiguous(),
-            sh_gate_w, r_sh, True,
+            x,
+            sel,
+            rw,
+            -1,
+            -1,
+            hidden,
+            g_ptrs,
+            gs_ptrs,
+            u_ptrs,
+            us_ptrs,
+            d_ptrs,
+            ds_ptrs,
+            r_routed,
+            r_routed,
+            r_routed,
+            3,
+            True,
+            0,
+            True,
+            sc["part_a"],
+            sc["act32"],
+            sc["peak"],
+            sc["part_b"],
+            sc["ctr"],
+            out,
+            None,
+            None,
+            True,
+            0,
+            0,
+            0.0,
+            0.0,
+            0,
+            0,
+            res,
+            sh_g_main,
+            sh_g_scale,
+            sh_u_main,
+            sh_u_scale,
+            sh_dn_main.contiguous(),
+            sh_dn_scale.contiguous(),
+            sh_gate_w,
+            r_sh,
+            True,
         )
 
     # Eager call (initializes workspace) + CUDA graph capture & replay
@@ -179,13 +235,19 @@ def test_moe_t1_grouped_fused_shared_and_cudagraph(m_tokens: int) -> None:
 
     # Graph replay must match eager closely (atomicAdd order may differ by ~1 ULP in bf16)
     rel_g, cos_g = _rel_l2_and_cos(out, out_eager)
-    assert rel_g < 0.005 and cos_g > 0.9999, f"CUDA graph mismatch: rel={rel_g:.6f}, cos={cos_g:.6f}"
+    assert rel_g < 0.005 and cos_g > 0.9999, (
+        f"CUDA graph mismatch: rel={rel_g:.6f}, cos={cos_g:.6f}"
+    )
 
     # Reference comparison
     w_gu = dequant(gu_main, gu_scale, codebook="w20lloyd-tb", dual_had=True, dtype=torch.float32)
     w_dn = dequant(dn_main, dn_scale, codebook="w20lloyd-tb", dual_had=True, dtype=torch.float32)
-    w_sh_gu = dequant(sh_gu_main, sh_gu_scale, codebook="w20lloyd-tb", dual_had=True, dtype=torch.float32)
-    w_sh_dn = dequant(sh_dn_main, sh_dn_scale, codebook="w20lloyd-tb", dual_had=True, dtype=torch.float32)
+    w_sh_gu = dequant(
+        sh_gu_main, sh_gu_scale, codebook="w20lloyd-tb", dual_had=True, dtype=torch.float32
+    )
+    w_sh_dn = dequant(
+        sh_dn_main, sh_dn_scale, codebook="w20lloyd-tb", dual_had=True, dtype=torch.float32
+    )
     x_f = x.float()
     y_ref = res.float().clone()
     for t in range(m_tokens):
@@ -196,7 +258,11 @@ def test_moe_t1_grouped_fused_shared_and_cudagraph(m_tokens: int) -> None:
             y_ref[t] += wt * F.linear(F.silu(gu[:, :inter]) * gu[:, inter:], w_dn[e]).squeeze(0)
         sh_gu = F.linear(x_f[t : t + 1], w_sh_gu)
         sh_gate = torch.sigmoid(torch.dot(x_f[t], sh_gate_w.float()))
-        y_ref[t] += sh_gate * F.linear(F.silu(sh_gu[:, :inter_sh]) * sh_gu[:, inter_sh:], w_sh_dn).squeeze(0)
+        y_ref[t] += sh_gate * F.linear(
+            F.silu(sh_gu[:, :inter_sh]) * sh_gu[:, inter_sh:], w_sh_dn
+        ).squeeze(0)
 
     rel_l2, cos = _rel_l2_and_cos(out, y_ref)
-    assert rel_l2 < 0.04 and cos > 0.998, f"M={m_tokens} fused shared: rel_l2={rel_l2:.5f}, cos={cos:.6f}"
+    assert rel_l2 < 0.04 and cos > 0.998, (
+        f"M={m_tokens} fused shared: rel_l2={rel_l2:.5f}, cos={cos:.6f}"
+    )
