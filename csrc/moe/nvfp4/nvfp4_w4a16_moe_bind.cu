@@ -324,21 +324,46 @@ void w4a16_moe_decode(
         }
 
         const bool use_half_warp = (inter < 1024);
+        const bool use_ks8 = use_half_warp && (top_k >= 4);
         const bool fast_f16_acc = (act == kActSoftcap || act == kActSilu);
-        const int ch_per_cta = use_half_warp ? 8 : 4;
         const int total_ch = T * H;
-        const int needed_ctas = (total_ch + ch_per_cta - 1) / ch_per_cta;
         const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
         int dn_ctas;
-        if (needed_ctas <= sm_count) {
-            dn_ctas = std::min(total_ch, sm_count);
+        if (use_ks8) {
+            const int min_ctas = (total_ch + 3) / 4;  // kMaxCh = 4 per CTA
+            if (T == 1 && 4 * sm_count >= min_ctas) {
+                dn_ctas = std::min(total_ch, 4 * sm_count);
+            } else if (T == 1) {
+                const int waves = (min_ctas + sm_count - 1) / sm_count;
+                dn_ctas = std::min(total_ch, waves * sm_count);
+            } else {
+                dn_ctas = min_ctas;
+            }
         } else {
-            const int mult = std::min(6, (needed_ctas + sm_count - 1) / sm_count);
-            dn_ctas = std::min(total_ch, mult * sm_count);
+            const int ch_per_cta = use_half_warp ? 8 : 4;
+            const int needed_ctas = (total_ch + ch_per_cta - 1) / ch_per_cta;
+            if (needed_ctas <= sm_count) {
+                dn_ctas = std::min(total_ch, sm_count);
+            } else {
+                const int mult = std::min(6, (needed_ctas + sm_count - 1) / sm_count);
+                dn_ctas = std::min(total_ch, mult * sm_count);
+            }
         }
         const dim3 dn_grid(static_cast<unsigned>(dn_ctas));
         auto launch_t1_down = [&]<typename OutT, bool HalfWarp, bool HasShared, bool FastF16,
                                   bool IsMx>() {
+            if constexpr (HalfWarp) {
+                if (use_ks8) {
+                    ARBI_PDL_LAUNCH(
+                        (w4a16_moe_t1_down_combine_ks8_kernel<OutT, HasShared, FastF16, IsMx>),
+                        dn_grid, dim3(128u), 0, stream, topk_ids.data_ptr<int32_t>(),
+                        weights.data_ptr<float>(), w2_code.data_ptr<uint8_t>(),
+                        w2_scale.data_ptr<uint8_t>(), w2_gs_ptr, w2_groups, h_ptr,
+                        reinterpret_cast<const OutT*>(shared_ptr),
+                        reinterpret_cast<OutT*>(out.data_ptr()), top_k, E, inter, H, T, sh);
+                    return;
+                }
+            }
             ARBI_PDL_LAUNCH(
                 (w4a16_moe_t1_down_combine_kernel<OutT, HalfWarp, HasShared, FastF16, IsMx>),
                 dn_grid, dim3(128u), 0, stream, topk_ids.data_ptr<int32_t>(),
