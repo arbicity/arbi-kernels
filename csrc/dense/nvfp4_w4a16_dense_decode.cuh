@@ -1,0 +1,764 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Arbi City (Dmitri Evseev <dmitri.evseev@arbi.city>)
+//
+// Blackwell (sm_120a) + Ada (sm_89) + Ampere/Hopper (sm_80..sm_90)
+// High-Throughput NVFP4 W4A16 Dense Decode Kernels (M = 1..8, BF16/FP16).
+//
+// Two specialized CUDAGraph-safe paths:
+//
+// 1. M == 1 (`nvfp4_w4a16_dense_m1_kernel`):
+//    - Zero-sync, zero-atomic, zero-workspace persistent warp-local GEMV.
+//    - Stages x [1, K] (converted to FP16 once per CTA if BF16) in SMEM once,
+//      then each warp walks its contiguous row slice 2 rows at a time with
+//      double-buffered 16B coalesced L2::128B weight loads (`uint4`) + 2B
+//      UE4M3/E4M3FN scale loads (`uint16_t`), reusing x from registers across
+//      both rows.
+//    - In-register unpack via PTX `cvt.rn.f16x2.e2m1x2` (sm_120+) or 3-op
+//      `__byte_perm` LUT (sm_80..sm_90), `cvt.rn.f16x2.e4m3x2` (sm_89+) or
+//      exact software E4M3FN unpack (sm_80..sm_86), dual-accumulator `__hfma2`
+//      dot32 contraction, warp-shuffle reduction, and direct epilogue store.
+//
+// 2. M = 2..8 (`nvfp4_w4a16_dense_m8_kernel`, also M == 1 fallback for tiny N / huge K):
+//    - 1-Wave Stream-K Transposed Tensor Core (`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`)
+//      decode kernel with 2 KiB SMEM (`acc_smem` only), zero K-loop `__syncthreads()`,
+//      double-buffered L2::128B `uint4` weight loads, pre-PDL-wait cold-start
+//      weight prefetch, and FP16-operand MMA (casting only 2 activation pairs
+//      when x is BF16 instead of 4 weight pairs -> 2x less unpack ALU).
+//    - Deterministic arrival-ordered fan-in-8 reduction into a preallocated
+//      self-resetting StreamkWorkspace (zero memset, zero spin-wait).
+//
+// Supports K divisible by 128, N divisible by 16 (including non-128-multiple
+// lm_head shapes such as 202048 and 248320), BF16/FP16 activations & output,
+// row-major (and padded row-major via ld_scale) E4M3FN scales, optional scalar
+// or per-group FP32 global scale, and optional bias.
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <stdint.h>
+
+#include <type_traits>
+
+#include "common/pdl.cuh"
+#include "moe/nvfp4/_streamk_drive.cuh"
+
+namespace arbi_kernels::nvfp4_dense {
+
+using arbi::streamk::DenseUnit;
+using arbi::streamk::StreamkWorkspace;
+using arbi::streamk::cta_start;
+using arbi::streamk::kDefaultFanIn;
+using arbi::streamk::streamk_dense_drive;
+
+// ---------------------------------------------------------------------------
+// Hardware & Portable E2M1 / E4M3FN Unpack + Load Primitives
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ uint4 dense_ldg_u4_l2_128b(const uint4* ptr)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint4 v;
+    asm("ld.global.nc.L2::128B.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr));
+    return v;
+#else
+    return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint32_t dense_e2m1x2_f16x2(uint8_t b)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    uint32_t out;
+    const uint16_t in16 = static_cast<uint16_t>(b);
+    asm("{"
+        " .reg .b8 b_lo, b_hi;\n"
+        " mov.b16 {b_lo, b_hi}, %1;\n"
+        " cvt.rn.f16x2.e2m1x2 %0, b_lo;\n"
+        "}"
+        : "=r"(out)
+        : "h"(in16));
+    return out;
+#else
+    const uint32_t sel = (b & 0x07u) | (((b >> 4) & 0x07u) << 4);
+    const uint32_t hi2 = __byte_perm(0x3E3C3800u, 0x46444240u, sel);
+    const uint32_t s_lo = (static_cast<uint32_t>(b) & 0x08u) << 12;
+    const uint32_t s_hi = (static_cast<uint32_t>(b) & 0x80u) << 24;
+    return (((hi2 & 0xFFu) << 8) | s_lo) | (((hi2 & 0xFF00u) << 16) | s_hi);
+#endif
+}
+
+__device__ __forceinline__ uint32_t dense_e4m3x2_f16x2(uint16_t packed_u16)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint32_t out;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(packed_u16));
+    return out;
+#else
+    auto cvt1 = [](uint8_t b) -> __half {
+        const uint32_t s = (static_cast<uint32_t>(b) & 0x80u) << 24;
+        const uint32_t e = (b >> 3) & 0x0Fu;
+        const uint32_t m = b & 0x07u;
+        if (e == 0u) {
+            const float v = static_cast<float>(m) * (1.0f / 512.0f);
+            return __float2half_rn(s ? -v : v);
+        }
+        const uint32_t bits = s | ((e + 120u) << 23) | (m << 20);
+        return __float2half_rn(__uint_as_float(bits));
+    };
+    const __half2 h2 = __halves2half2(
+        cvt1(static_cast<uint8_t>(packed_u16 & 0xFFu)),
+        cvt1(static_cast<uint8_t>(packed_u16 >> 8)));
+    return *reinterpret_cast<const uint32_t*>(&h2);
+#endif
+}
+
+__device__ __forceinline__ uint32_t dense_hmul2_u32(uint32_t a, uint32_t b)
+{
+    const __half2 ha = *reinterpret_cast<const __half2*>(&a);
+    const __half2 hb = *reinterpret_cast<const __half2*>(&b);
+    const __half2 hc = __hmul2(ha, hb);
+    return *reinterpret_cast<const uint32_t*>(&hc);
+}
+
+__device__ __forceinline__ uint32_t dense_bf16x2_to_f16x2(uint32_t bf2_bits)
+{
+    const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&bf2_bits);
+    const float2 f2 = __bfloat1622float2(b2);
+    const __half2 h2 = __floats2half2_rn(f2.x, f2.y);
+    return *reinterpret_cast<const uint32_t*>(&h2);
+}
+
+__device__ __forceinline__ void dense_mma_m16n8k16_f16(
+    float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void)c;
+    (void)a;
+    (void)b0;
+    (void)b1;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Path 1: M == 1 Persistent Zero-Sync Warp-Local 2-Row Vectorized GEMV
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float dot32_nvfp4_f16_regs(
+    const uint4& w16,
+    uint16_t sc2,
+    const uint4& x0,
+    const uint4& x1,
+    const uint4& x2,
+    const uint4& x3)
+{
+    const uint32_t sc_h2_u = dense_e4m3x2_f16x2(sc2);
+    const float2 sf = __half22float2(*reinterpret_cast<const __half2*>(&sc_h2_u));
+
+    const __half2* hx0 = reinterpret_cast<const __half2*>(&x0);
+    const __half2* hx1 = reinterpret_cast<const __half2*>(&x1);
+
+    const uint32_t d0 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.x));
+    const uint32_t d1 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.x >> 8));
+    const uint32_t d2 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.x >> 16));
+    const uint32_t d3 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.x >> 24));
+    const uint32_t d4 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.y));
+    const uint32_t d5 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.y >> 8));
+    const uint32_t d6 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.y >> 16));
+    const uint32_t d7 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.y >> 24));
+
+    __half2 a0 = __hmul2(*reinterpret_cast<const __half2*>(&d0), hx0[0]);
+    __half2 a1 = __hmul2(*reinterpret_cast<const __half2*>(&d1), hx0[1]);
+    a0 = __hfma2(*reinterpret_cast<const __half2*>(&d2), hx0[2], a0);
+    a1 = __hfma2(*reinterpret_cast<const __half2*>(&d3), hx0[3], a1);
+    a0 = __hfma2(*reinterpret_cast<const __half2*>(&d4), hx1[0], a0);
+    a1 = __hfma2(*reinterpret_cast<const __half2*>(&d5), hx1[1], a1);
+    a0 = __hfma2(*reinterpret_cast<const __half2*>(&d6), hx1[2], a0);
+    a1 = __hfma2(*reinterpret_cast<const __half2*>(&d7), hx1[3], a1);
+    const float2 f0 = __half22float2(__hadd2(a0, a1));
+
+    const __half2* hx2 = reinterpret_cast<const __half2*>(&x2);
+    const __half2* hx3 = reinterpret_cast<const __half2*>(&x3);
+
+    const uint32_t e0 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.z));
+    const uint32_t e1 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.z >> 8));
+    const uint32_t e2 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.z >> 16));
+    const uint32_t e3 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.z >> 24));
+    const uint32_t e4 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.w));
+    const uint32_t e5 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.w >> 8));
+    const uint32_t e6 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.w >> 16));
+    const uint32_t e7 = dense_e2m1x2_f16x2(static_cast<uint8_t>(w16.w >> 24));
+
+    __half2 b0 = __hmul2(*reinterpret_cast<const __half2*>(&e0), hx2[0]);
+    __half2 b1 = __hmul2(*reinterpret_cast<const __half2*>(&e1), hx2[1]);
+    b0 = __hfma2(*reinterpret_cast<const __half2*>(&e2), hx2[2], b0);
+    b1 = __hfma2(*reinterpret_cast<const __half2*>(&e3), hx2[3], b1);
+    b0 = __hfma2(*reinterpret_cast<const __half2*>(&e4), hx3[0], b0);
+    b1 = __hfma2(*reinterpret_cast<const __half2*>(&e5), hx3[1], b1);
+    b0 = __hfma2(*reinterpret_cast<const __half2*>(&e6), hx3[2], b0);
+    b1 = __hfma2(*reinterpret_cast<const __half2*>(&e7), hx3[3], b1);
+    const float2 f1 = __half22float2(__hadd2(b0, b1));
+
+    return fmaf(f0.x + f0.y, sf.x, (f1.x + f1.y) * sf.y);
+}
+
+template <typename ActT>
+__device__ __forceinline__ void dense_store_epilogue_row(
+    ActT* __restrict__ out,
+    const float* __restrict__ w_gs,
+    const ActT* __restrict__ bias,
+    int row,
+    int per_group,
+    int w_groups,
+    float wg_single,
+    float alpha,
+    float acc)
+{
+    const float scale =
+        (w_gs != nullptr && w_groups > 1) ? (alpha * w_gs[row / per_group]) : (alpha * wg_single);
+    float v = acc * scale;
+    if (bias != nullptr) {
+        if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+            v += __bfloat162float(bias[row]);
+        } else {
+            v += __half2float(bias[row]);
+        }
+    }
+    if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+        out[row] = __float2bfloat16_rn(v);
+    } else {
+        out[row] = __float2half_rn(v);
+    }
+}
+
+template <typename ActT, int BlockThreads = 256>
+__global__ __launch_bounds__(BlockThreads, 2) void nvfp4_w4a16_dense_m1_kernel(
+    const ActT* __restrict__ x,
+    const uint8_t* __restrict__ w_code,
+    const uint8_t* __restrict__ w_scale,
+    const float* __restrict__ w_gs,
+    const ActT* __restrict__ bias,
+    ActT* __restrict__ out,
+    int N,
+    int K,
+    int ld_scale,
+    int w_groups,
+    float alpha)
+{
+    constexpr int kWarps = BlockThreads / 32;
+    extern __shared__ __align__(16) uint8_t smem[];
+    __half2* s_xh2 = reinterpret_cast<__half2*>(smem);
+    const uint4* s_xu4 = reinterpret_cast<const uint4*>(smem);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int cta = static_cast<int>(blockIdx.x);
+    const int grid = static_cast<int>(gridDim.x);
+    const int r_start = static_cast<int>((static_cast<int64_t>(cta) * N) / grid);
+    const int r_end = static_cast<int>((static_cast<int64_t>(cta + 1) * N) / grid);
+    if (r_start >= r_end) return;
+
+    const int n_blk32 = K >> 5;
+    const size_t ld_code_u4 = static_cast<size_t>(K >> 5);    // K / 32 uint4s per row
+    const size_t ld_scale_u16 = static_cast<size_t>(ld_scale >> 1);  // ld_scale / 2 uint16s per row
+    const uint4* wc_u4 = reinterpret_cast<const uint4*>(w_code);
+    const uint16_t* ws_u16 = reinterpret_cast<const uint16_t*>(w_scale);
+
+    // Pre-PDL-wait cold-start prefetch of the first 2 rows' first uint4 chunk.
+    const int first_r0 = r_start + warp;
+    const int first_r1 = first_r0 + kWarps;
+    uint4 w0_pre = make_uint4(0u, 0u, 0u, 0u);
+    uint4 w1_pre = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t sc0_pre = 0u;
+    uint16_t sc1_pre = 0u;
+    bool has_pre = false;
+    if (first_r0 < r_end && lane < n_blk32) {
+        w0_pre = dense_ldg_u4_l2_128b(wc_u4 + static_cast<size_t>(first_r0) * ld_code_u4 + lane);
+        sc0_pre = __ldg(ws_u16 + static_cast<size_t>(first_r0) * ld_scale_u16 + lane);
+        if (first_r1 < r_end) {
+            w1_pre =
+                dense_ldg_u4_l2_128b(wc_u4 + static_cast<size_t>(first_r1) * ld_code_u4 + lane);
+            sc1_pre = __ldg(ws_u16 + static_cast<size_t>(first_r1) * ld_scale_u16 + lane);
+        }
+        has_pre = true;
+    }
+
+    arbi_pdl_wait();
+    arbi_pdl_release();
+
+    // Stage x [1, K] into SMEM as FP16 once per CTA.
+    if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+        const __nv_bfloat162* x_bf2 = reinterpret_cast<const __nv_bfloat162*>(x);
+        const int k2 = K >> 1;
+        for (int i = tid; i < k2; i += BlockThreads) {
+            const float2 f = __bfloat1622float2(x_bf2[i]);
+            s_xh2[i] = __floats2half2_rn(f.x, f.y);
+        }
+    } else {
+        const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+        uint4* s_u4 = reinterpret_cast<uint4*>(smem);
+        const int k8 = K >> 3;
+        for (int i = tid; i < k8; i += BlockThreads) {
+            s_u4[i] = x_u4[i];
+        }
+    }
+    __syncthreads();
+
+    const int per_group = (w_groups > 1) ? (N / w_groups) : N;
+    const float wg_single = (w_gs != nullptr && w_groups <= 1) ? w_gs[0] : 1.0f;
+
+    // Walk 2 rows at a time per warp (reusing x from registers across both rows).
+    int r = first_r0;
+    for (; r + kWarps < r_end; r += 2 * kWarps) {
+        const int r0 = r;
+        const int r1 = r + kWarps;
+        const uint4* wc0 = wc_u4 + static_cast<size_t>(r0) * ld_code_u4;
+        const uint4* wc1 = wc_u4 + static_cast<size_t>(r1) * ld_code_u4;
+        const uint16_t* ws0 = ws_u16 + static_cast<size_t>(r0) * ld_scale_u16;
+        const uint16_t* ws1 = ws_u16 + static_cast<size_t>(r1) * ld_scale_u16;
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+
+        if (lane < n_blk32) {
+            uint4 w0_cur, w1_cur;
+            uint16_t sc0_cur, sc1_cur;
+            if (has_pre) {
+                w0_cur = w0_pre;
+                w1_cur = w1_pre;
+                sc0_cur = sc0_pre;
+                sc1_cur = sc1_pre;
+                has_pre = false;
+            } else {
+                w0_cur = dense_ldg_u4_l2_128b(wc0 + lane);
+                w1_cur = dense_ldg_u4_l2_128b(wc1 + lane);
+                sc0_cur = __ldg(ws0 + lane);
+                sc1_cur = __ldg(ws1 + lane);
+            }
+
+            #pragma unroll 1
+            for (int kb = lane; kb < n_blk32; kb += 32) {
+                uint4 w0_nxt, w1_nxt;
+                uint16_t sc0_nxt, sc1_nxt;
+                const int kb_nxt = kb + 32;
+                if (kb_nxt < n_blk32) {
+                    w0_nxt = dense_ldg_u4_l2_128b(wc0 + kb_nxt);
+                    w1_nxt = dense_ldg_u4_l2_128b(wc1 + kb_nxt);
+                    sc0_nxt = __ldg(ws0 + kb_nxt);
+                    sc1_nxt = __ldg(ws1 + kb_nxt);
+                }
+
+                const uint4* xp = s_xu4 + kb * 4;
+                const uint4 x0 = xp[0];
+                const uint4 x1 = xp[1];
+                const uint4 x2 = xp[2];
+                const uint4 x3 = xp[3];
+
+                acc0 += dot32_nvfp4_f16_regs(w0_cur, sc0_cur, x0, x1, x2, x3);
+                acc1 += dot32_nvfp4_f16_regs(w1_cur, sc1_cur, x0, x1, x2, x3);
+
+                if (kb_nxt < n_blk32) {
+                    w0_cur = w0_nxt;
+                    w1_cur = w1_nxt;
+                    sc0_cur = sc0_nxt;
+                    sc1_cur = sc1_nxt;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, off);
+            acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, off);
+        }
+        if (lane == 0) {
+            dense_store_epilogue_row(out, w_gs, bias, r0, per_group, w_groups, wg_single, alpha,
+                                     acc0);
+            dense_store_epilogue_row(out, w_gs, bias, r1, per_group, w_groups, wg_single, alpha,
+                                     acc1);
+        }
+    }
+
+    // Handle final odd row for this warp, if any.
+    if (r < r_end) {
+        const uint4* wc0 = wc_u4 + static_cast<size_t>(r) * ld_code_u4;
+        const uint16_t* ws0 = ws_u16 + static_cast<size_t>(r) * ld_scale_u16;
+        float acc0 = 0.0f;
+
+        if (lane < n_blk32) {
+            uint4 w0_cur;
+            uint16_t sc0_cur;
+            if (has_pre) {
+                w0_cur = w0_pre;
+                sc0_cur = sc0_pre;
+                has_pre = false;
+            } else {
+                w0_cur = dense_ldg_u4_l2_128b(wc0 + lane);
+                sc0_cur = __ldg(ws0 + lane);
+            }
+
+            #pragma unroll 1
+            for (int kb = lane; kb < n_blk32; kb += 32) {
+                uint4 w0_nxt;
+                uint16_t sc0_nxt;
+                const int kb_nxt = kb + 32;
+                if (kb_nxt < n_blk32) {
+                    w0_nxt = dense_ldg_u4_l2_128b(wc0 + kb_nxt);
+                    sc0_nxt = __ldg(ws0 + kb_nxt);
+                }
+                const uint4* xp = s_xu4 + kb * 4;
+                acc0 += dot32_nvfp4_f16_regs(w0_cur, sc0_cur, xp[0], xp[1], xp[2], xp[3]);
+                if (kb_nxt < n_blk32) {
+                    w0_cur = w0_nxt;
+                    sc0_cur = sc0_nxt;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, off);
+        }
+        if (lane == 0) {
+            dense_store_epilogue_row(out, w_gs, bias, r, per_group, w_groups, wg_single, alpha,
+                                     acc0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path 2: M = 2..8 (and M == 1 fallback) 1-Wave Stream-K Transposed FP16 MMA
+// ---------------------------------------------------------------------------
+template <typename ActT, int TileM, int TileN>
+struct DenseW4A16StoreEpilogue {
+    ActT* out = nullptr;
+    const float* w_gs = nullptr;
+    const ActT* bias = nullptr;
+    int N = 0;
+    int w_groups = 1;
+    float alpha = 1.0f;
+
+    __device__ __forceinline__ void operator()(
+        const DenseUnit& unit, const float* __restrict__ acc_smem) const
+    {
+        const int tid = static_cast<int>(threadIdx.x);
+        const int num_threads = static_cast<int>(blockDim.x);
+        const int m_valid = unit.m_end - unit.m_start;
+        const int n_valid = unit.n_end - unit.n_start;
+        if (m_valid <= 0 || n_valid <= 0) return;
+
+        const int per_group = (w_groups > 1) ? (N / w_groups) : N;
+        const float wg_single = (w_gs != nullptr && w_groups <= 1) ? w_gs[0] : 1.0f;
+        const int total = m_valid * n_valid;
+        for (int idx = tid; idx < total; idx += num_threads) {
+            const int r = idx / n_valid;
+            const int c = idx % n_valid;
+            const int col = unit.n_start + c;
+            const float scale = (w_gs != nullptr && w_groups > 1) ? (alpha * w_gs[col / per_group])
+                                                                  : (alpha * wg_single);
+            float v = acc_smem[r * TileN + c] * scale;
+            if (bias != nullptr) {
+                if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+                    v += __bfloat162float(bias[col]);
+                } else {
+                    v += __half2float(bias[col]);
+                }
+            }
+            const int64_t out_off = static_cast<int64_t>(unit.m_start + r) * N + col;
+            if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+                out[out_off] = __float2bfloat16_rn(v);
+            } else {
+                out[out_off] = __float2half_rn(v);
+            }
+        }
+    }
+};
+
+struct alignas(16) DenseW4A16M8Shared {
+    alignas(16) float acc_smem[8 * 64];  // 2,048 B -> max SM occupancy
+};
+
+__device__ __forceinline__ void dense_load_k128(
+    const uint8_t* __restrict__ wc_r0,
+    const uint8_t* __restrict__ wc_r1,
+    const uint8_t* __restrict__ ws_r0,
+    const uint8_t* __restrict__ ws_r1,
+    bool r0_ok,
+    bool r1_ok,
+    int ks,
+    int ld_code,
+    int ld_scale_valid,
+    int t4,
+    uint4& r0,
+    uint4& r1,
+    uint64_t& sc0,
+    uint64_t& sc1)
+{
+    const int code_off = ks * 64 + t4 * 16;
+    const bool k_code_ok = code_off < ld_code;
+    r0 = (r0_ok && k_code_ok)
+             ? dense_ldg_u4_l2_128b(reinterpret_cast<const uint4*>(wc_r0 + code_off))
+             : make_uint4(0u, 0u, 0u, 0u);
+    r1 = (r1_ok && k_code_ok)
+             ? dense_ldg_u4_l2_128b(reinterpret_cast<const uint4*>(wc_r1 + code_off))
+             : make_uint4(0u, 0u, 0u, 0u);
+
+    const int sc_off = ks * 8;
+    if (sc_off + 8 <= ld_scale_valid) {
+        sc0 = r0_ok ? __ldg(reinterpret_cast<const uint64_t*>(ws_r0 + sc_off)) : 0ull;
+        sc1 = r1_ok ? __ldg(reinterpret_cast<const uint64_t*>(ws_r1 + sc_off)) : 0ull;
+    } else {
+        const uint32_t lo0 =
+            (r0_ok && sc_off + 4 <= ld_scale_valid)
+                ? __ldg(reinterpret_cast<const uint32_t*>(ws_r0 + sc_off))
+                : 0u;
+        const uint32_t lo1 =
+            (r1_ok && sc_off + 4 <= ld_scale_valid)
+                ? __ldg(reinterpret_cast<const uint32_t*>(ws_r1 + sc_off))
+                : 0u;
+        sc0 = static_cast<uint64_t>(lo0);
+        sc1 = static_cast<uint64_t>(lo1);
+    }
+}
+
+template <typename ActT>
+__device__ __forceinline__ void dense_mma_step_f16(
+    float (&c)[4],
+    uint32_t w00_word,
+    uint32_t w01_word,
+    uint32_t w10_word,
+    uint32_t w11_word,
+    uint8_t sc0,
+    uint8_t sc1,
+    const ActT* __restrict__ xg,
+    bool g_ok,
+    int k_off,
+    int K,
+    int t4)
+{
+    const int shft = t4 * 8;
+    const uint16_t sc_pair_u16 = static_cast<uint16_t>(sc0) | (static_cast<uint16_t>(sc1) << 8);
+    const uint32_t sc_pair = dense_e4m3x2_f16x2(sc_pair_u16);
+    const uint32_t sc0_h2 = __byte_perm(sc_pair, sc_pair, 0x1010u);
+    const uint32_t sc1_h2 = __byte_perm(sc_pair, sc_pair, 0x3232u);
+
+    uint32_t a_frag[4];
+    a_frag[0] = dense_hmul2_u32(dense_e2m1x2_f16x2(static_cast<uint8_t>(w00_word >> shft)), sc0_h2);
+    a_frag[1] = dense_hmul2_u32(dense_e2m1x2_f16x2(static_cast<uint8_t>(w10_word >> shft)), sc1_h2);
+    a_frag[2] = dense_hmul2_u32(dense_e2m1x2_f16x2(static_cast<uint8_t>(w01_word >> shft)), sc0_h2);
+    a_frag[3] = dense_hmul2_u32(dense_e2m1x2_f16x2(static_cast<uint8_t>(w11_word >> shft)), sc1_h2);
+
+    const int x_col = k_off + 2 * t4;
+    const bool x_ok = g_ok && (x_col < K);
+    uint32_t b0 = x_ok ? __ldg(reinterpret_cast<const uint32_t*>(xg + x_col)) : 0u;
+    uint32_t b1 = x_ok ? __ldg(reinterpret_cast<const uint32_t*>(xg + x_col + 8)) : 0u;
+    if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+        if (x_ok) {
+            b0 = dense_bf16x2_to_f16x2(b0);
+            b1 = dense_bf16x2_to_f16x2(b1);
+        }
+    }
+
+    dense_mma_m16n8k16_f16(c, a_frag, b0, b1);
+}
+
+template <typename ActT>
+__global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m8_kernel(
+    const ActT* __restrict__ x,
+    const uint8_t* __restrict__ w_code,
+    const uint8_t* __restrict__ w_scale,
+    const float* __restrict__ w_gs,
+    const ActT* __restrict__ bias,
+    ActT* __restrict__ out,
+    int M,
+    int N,
+    int K,
+    int ld_scale,
+    int w_groups,
+    float alpha,
+    StreamkWorkspace ws)
+{
+    constexpr int kTileM = 8;
+    constexpr int kTileN = 64;
+    constexpr int kTileK = 128;
+
+    extern __shared__ __align__(16) uint8_t shared_bytes[];
+    auto& sh = *reinterpret_cast<DenseW4A16M8Shared*>(shared_bytes);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int n_warp = warp & 3;   // 0..3: 16 N-rows each (4 x 16 = 64)
+    const int k_warp = warp >> 2;  // 0..1: 2-way in-CTA K-parallelism
+    const int lane = tid & 31;
+    const int g = lane >> 2;       // 0..7
+    const int t4 = lane & 3;       // 0..3
+    const int row0_local = n_warp * 16 + g;
+    const int row1_local = row0_local + 8;
+    const int ld_code = K >> 1;
+    const int ld_scale_valid = K >> 4;
+    const bool g_ok = (g < M);
+    const ActT* xg = g_ok ? (x + static_cast<int64_t>(g) * K) : nullptr;
+
+    // Pre-PDL-wait cold-start weight prefetch for this CTA's first Stream-K unit.
+    uint4 r0_pre = make_uint4(0u, 0u, 0u, 0u);
+    uint4 r1_pre = make_uint4(0u, 0u, 0u, 0u);
+    uint64_t sc0_pre = 0ull;
+    uint64_t sc1_pre = 0ull;
+    bool has_prefetch = false;
+    if (M > 0 && N > 0 && K > 0) {
+        const int n_tiles = (N + kTileN - 1) / kTileN;
+        const int k_tiles = (K + kTileK - 1) / kTileK;
+        const int64_t W = static_cast<int64_t>(n_tiles) * static_cast<int64_t>(k_tiles);
+        const int max_p = (gridDim.x < static_cast<unsigned int>(ws.max_ctas))
+                              ? static_cast<int>(gridDim.x)
+                              : ws.max_ctas;
+        const int P = static_cast<int>((static_cast<int64_t>(max_p) < W) ? max_p : W);
+        const int cta = static_cast<int>(blockIdx.x);
+        if (P > 0 && cta < P) {
+            const int64_t a0 = cta_start(cta, W, P);
+            const int64_t a1 = cta_start(cta + 1, W, P);
+            if (a0 < a1) {
+                const int64_t unit_idx = a0 / k_tiles;
+                const int64_t p_u = unit_idx * k_tiles;
+                const int first_k0 = static_cast<int>(a0 - p_u);
+                const int64_t rem = a1 - p_u;
+                const int first_k1 = (rem < k_tiles) ? static_cast<int>(rem) : k_tiles;
+                const int first_ks = first_k0 + k_warp;
+                if (first_ks < first_k1) {
+                    const int first_n_start = static_cast<int>(unit_idx) * kTileN;
+                    const int gn0 = first_n_start + row0_local;
+                    const int gn1 = first_n_start + row1_local;
+                    const bool r0_ok = (gn0 < N);
+                    const bool r1_ok = (gn1 < N);
+                    const uint8_t* wc_r0 =
+                        r0_ok ? (w_code + static_cast<int64_t>(gn0) * ld_code) : nullptr;
+                    const uint8_t* wc_r1 =
+                        r1_ok ? (w_code + static_cast<int64_t>(gn1) * ld_code) : nullptr;
+                    const uint8_t* ws_r0 =
+                        r0_ok ? (w_scale + static_cast<int64_t>(gn0) * ld_scale) : nullptr;
+                    const uint8_t* ws_r1 =
+                        r1_ok ? (w_scale + static_cast<int64_t>(gn1) * ld_scale) : nullptr;
+                    dense_load_k128(
+                        wc_r0, wc_r1, ws_r0, ws_r1, r0_ok, r1_ok, first_ks, ld_code,
+                        ld_scale_valid, t4, r0_pre, r1_pre, sc0_pre, sc1_pre);
+                    has_prefetch = true;
+                }
+            }
+        }
+    }
+
+    arbi_pdl_wait();
+    arbi_pdl_release();
+
+    DenseW4A16StoreEpilogue<ActT, kTileM, kTileN> epilogue{out, w_gs, bias, N, w_groups, alpha};
+
+    streamk_dense_drive<kTileM, kTileN, kTileK, kDefaultFanIn>(
+        M, N, K, ws, sh.acc_smem,
+        [&](const DenseUnit& unit, int k0, int k1, float* acc_smem) {
+            float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const int gn0 = unit.n_start + row0_local;
+            const int gn1 = unit.n_start + row1_local;
+            const bool r0_ok = (gn0 < N);
+            const bool r1_ok = (gn1 < N);
+            const uint8_t* wc_r0 =
+                r0_ok ? (w_code + static_cast<int64_t>(gn0) * ld_code) : nullptr;
+            const uint8_t* wc_r1 =
+                r1_ok ? (w_code + static_cast<int64_t>(gn1) * ld_code) : nullptr;
+            const uint8_t* ws_r0 =
+                r0_ok ? (w_scale + static_cast<int64_t>(gn0) * ld_scale) : nullptr;
+            const uint8_t* ws_r1 =
+                r1_ok ? (w_scale + static_cast<int64_t>(gn1) * ld_scale) : nullptr;
+
+            const int ks_start = k0 + k_warp;
+            if (ks_start < k1) {
+                uint4 r0_cur, r1_cur;
+                uint64_t sc0_cur, sc1_cur;
+                if (has_prefetch) {
+                    r0_cur = r0_pre;
+                    r1_cur = r1_pre;
+                    sc0_cur = sc0_pre;
+                    sc1_cur = sc1_pre;
+                    has_prefetch = false;
+                } else {
+                    dense_load_k128(
+                        wc_r0, wc_r1, ws_r0, ws_r1, r0_ok, r1_ok, ks_start, ld_code,
+                        ld_scale_valid, t4, r0_cur, r1_cur, sc0_cur, sc1_cur);
+                }
+
+                #pragma unroll 1
+                for (int ks = ks_start; ks < k1; ks += 2) {
+                    uint4 r0_nxt, r1_nxt;
+                    uint64_t sc0_nxt, sc1_nxt;
+                    if (ks + 2 < k1) {
+                        dense_load_k128(
+                            wc_r0, wc_r1, ws_r0, ws_r1, r0_ok, r1_ok, ks + 2, ld_code,
+                            ld_scale_valid, t4, r0_nxt, r1_nxt, sc0_nxt, sc1_nxt);
+                    }
+
+                    const int k_base = ks * kTileK;
+                    #pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        const int src_lane = (g << 2) | s;
+                        {
+                            const uint32_t w00 = __shfl_sync(0xFFFFFFFFu, r0_cur.x, src_lane);
+                            const uint32_t w01 = __shfl_sync(0xFFFFFFFFu, r0_cur.y, src_lane);
+                            const uint32_t w10 = __shfl_sync(0xFFFFFFFFu, r1_cur.x, src_lane);
+                            const uint32_t w11 = __shfl_sync(0xFFFFFFFFu, r1_cur.y, src_lane);
+                            const int step = 2 * s;
+                            dense_mma_step_f16<ActT>(
+                                c, w00, w01, w10, w11,
+                                static_cast<uint8_t>(sc0_cur >> (step * 8)),
+                                static_cast<uint8_t>(sc1_cur >> (step * 8)),
+                                xg, g_ok, k_base + step * 16, K, t4);
+                        }
+                        {
+                            const uint32_t w00 = __shfl_sync(0xFFFFFFFFu, r0_cur.z, src_lane);
+                            const uint32_t w01 = __shfl_sync(0xFFFFFFFFu, r0_cur.w, src_lane);
+                            const uint32_t w10 = __shfl_sync(0xFFFFFFFFu, r1_cur.z, src_lane);
+                            const uint32_t w11 = __shfl_sync(0xFFFFFFFFu, r1_cur.w, src_lane);
+                            const int step = 2 * s + 1;
+                            dense_mma_step_f16<ActT>(
+                                c, w00, w01, w10, w11,
+                                static_cast<uint8_t>(sc0_cur >> (step * 8)),
+                                static_cast<uint8_t>(sc1_cur >> (step * 8)),
+                                xg, g_ok, k_base + step * 16, K, t4);
+                        }
+                    }
+
+                    if (ks + 2 < k1) {
+                        r0_cur = r0_nxt;
+                        r1_cur = r1_nxt;
+                        sc0_cur = sc0_nxt;
+                        sc1_cur = sc1_nxt;
+                    }
+                }
+            }
+
+            const int m0 = 2 * t4;
+            const int m1 = m0 + 1;
+            if (k_warp == 0) {
+                acc_smem[m0 * kTileN + row0_local] = c[0];
+                acc_smem[m1 * kTileN + row0_local] = c[1];
+                acc_smem[m0 * kTileN + row1_local] = c[2];
+                acc_smem[m1 * kTileN + row1_local] = c[3];
+            }
+            __syncthreads();
+            if (k_warp == 1) {
+                acc_smem[m0 * kTileN + row0_local] += c[0];
+                acc_smem[m1 * kTileN + row0_local] += c[1];
+                acc_smem[m0 * kTileN + row1_local] += c[2];
+                acc_smem[m1 * kTileN + row1_local] += c[3];
+            }
+        },
+        epilogue);
+}
+
+}  // namespace arbi_kernels::nvfp4_dense

@@ -226,3 +226,130 @@ def linear_forward(
         dtype=torch.float32,
     )
     return F.linear(x.float(), w).to(target_dtype)
+
+
+_NVFP4_E2M1_LUT: tuple[float, ...] = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
+
+
+def _nvfp4_dequant_ref(
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_global_scale: torch.Tensor | None,
+) -> torch.Tensor:
+    """Reference PyTorch NVFP4 dequantizer -> float32 [N, K]."""
+    n_out, k_half = int(w_packed.shape[0]), int(w_packed.shape[1])
+    k_in = k_half * 2
+    lut = torch.tensor(_NVFP4_E2M1_LUT, dtype=torch.float32, device=w_packed.device)
+    lo = lut[(w_packed & 0x0F).long()]
+    hi = lut[((w_packed >> 4) & 0x0F).long()]
+    vals = torch.stack((lo, hi), dim=-1).reshape(n_out, k_in // 16, 16)
+    scale_fp8 = (
+        w_scale[:n_out, : k_in // 16].view(torch.float8_e4m3fn)
+        if w_scale.dtype == torch.uint8
+        else w_scale[:n_out, : k_in // 16]
+    )
+    w = (vals * scale_fp8.to(torch.float32).unsqueeze(-1)).reshape(n_out, k_in)
+    if w_global_scale is not None:
+        gs = w_global_scale.to(torch.float32)
+        if gs.numel() == 1:
+            w = w * gs.reshape(())
+        else:
+            groups = int(gs.numel())
+            w = (w.reshape(groups, n_out // groups, k_in) * gs.reshape(groups, 1, 1)).reshape(
+                n_out, k_in
+            )
+    return w
+
+
+@torch.no_grad()
+def nvfp4_w4a16_dense_decode(
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_scale: torch.Tensor,
+    w_global_scale: torch.Tensor | None = None,
+    *,
+    bias: torch.Tensor | None = None,
+    alpha: float = 1.0,
+    hooks: DispatchHooks | None = None,
+) -> torch.Tensor:
+    """High-throughput NVFP4 W4A16 dense decode linear (`M = 1..8`, BF16/FP16).
+
+    Dispatches to the compiled Blackwell (sm_120a) / Ada (sm_89) / Ampere (sm_80+)
+    CUDA engine ``torch.ops.arbi_kernels.nvfp4_w4a16_dense_decode`` when available,
+    falling back to an exact PyTorch FP32 reference on CPU or uncompiled builds.
+
+    Args:
+        x: Activations ``[..., K]`` in ``bfloat16`` or ``float16`` with flattened
+            ``1 <= M <= 8`` and ``K % 128 == 0``.
+        w_packed: Packed E2M1 weights ``[N, K // 2]`` (``uint8``, low nibble = even k),
+            with ``N % 16 == 0``.
+        w_scale: Row-major block-16 FP8 E4M3FN scales ``[N, K // 16]`` (or padded
+            row-major ``[>=N, >=K // 16]`` with row stride divisible by 8) in
+            ``float8_e4m3fn`` or ``uint8``.
+        w_global_scale: Optional scalar or per-group ``float32`` global scale
+            (``weight_scale_2``).
+        bias: Optional ``[N]`` bias matching ``x.dtype``.
+        alpha: Optional scalar output multiplier (default ``1.0``).
+        hooks: Optional :class:`DispatchHooks` telemetry collector.
+    """
+    orig_shape = x.shape
+    if x.ndim < 2:
+        raise ValueError(f"nvfp4_w4a16_dense_decode: x must be >=2D, got {x.ndim}D")
+    k_in = int(orig_shape[-1])
+    x_2d = x.reshape(-1, k_in)
+    m_rows = int(x_2d.shape[0])
+    n_out = int(w_packed.shape[0])
+    if not (1 <= m_rows <= 8):
+        raise ValueError(f"nvfp4_w4a16_dense_decode: M must be in 1..8, got {m_rows}")
+    if k_in <= 0 or k_in % 128 != 0:
+        raise ValueError(f"nvfp4_w4a16_dense_decode: K must be divisible by 128, got {k_in}")
+    if n_out <= 0 or n_out % 16 != 0:
+        raise ValueError(f"nvfp4_w4a16_dense_decode: N must be divisible by 16, got {n_out}")
+    if x_2d.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"nvfp4_w4a16_dense_decode: x must be bf16 or fp16, got {x_2d.dtype}")
+
+    ops = get_cuda_ops() if (x_2d.is_cuda and w_packed.is_cuda and w_scale.is_cuda) else None
+    if ops is not None and hasattr(ops, "nvfp4_w4a16_dense_decode"):
+        if hooks is not None:
+            hooks.record_dispatch("nvfp4_w4a16_dense_decode")
+            hooks.record_site("nvfp4_dense", "w4a16_decode", "f16_tc" if m_rows > 1 else "f16_gemv")
+        ws = w_scale
+        if ws.ndim != 2 or ws.stride(1) != 1 or (ws.stride(0) & 7) != 0:
+            ws = ws[:n_out, : k_in // 16].contiguous()
+        gs = w_global_scale.to(torch.float32).contiguous() if w_global_scale is not None else None
+        b = bias.contiguous() if bias is not None else None
+        out_2d = ops.nvfp4_w4a16_dense_decode(
+            x_2d.contiguous(),
+            w_packed.contiguous(),
+            ws,
+            gs,
+            b,
+            float(alpha),
+        )
+        return out_2d.reshape(*orig_shape[:-1], n_out)
+
+    if hooks is not None:
+        hooks.record_dispatch("reference_nvfp4_w4a16_dense_decode")
+        hooks.record_site("nvfp4_dense", "exact", "f32_ref")
+    w_f32 = _nvfp4_dequant_ref(w_packed, w_scale, w_global_scale)
+    out_f32 = F.linear(x_2d.float(), w_f32) * float(alpha)
+    if bias is not None:
+        out_f32 = out_f32 + bias.float()
+    return out_f32.to(x.dtype).reshape(*orig_shape[:-1], n_out)
