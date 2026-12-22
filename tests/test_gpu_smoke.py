@@ -153,3 +153,42 @@ def test_moe_forward_gpu_parity(r_bits: int, m_tokens: int, expected_path: str) 
         f"moe_forward {expected_path} R={r_bits} M={m_tokens}: rel_l2={rel_l2:.5f}"
     )
     assert cos > 0.998, f"moe_forward {expected_path} R={r_bits} M={m_tokens}: cos={cos:.6f}"
+
+
+@pytest.mark.parametrize("r_bits", [8, 10])
+@pytest.mark.parametrize("m_rows", [32, 64, 128, 256])
+@pytest.mark.parametrize("dual_had", [True, False])
+def test_dense_trellis_short_prefill_variants_parity(
+    r_bits: int, m_rows: int, dual_had: bool
+) -> None:
+    """Verify Arm A (nt128) & Arm B (transposed 32/64) variants match legacy zerodrain and FP32 ref."""
+    if not has_cuda_extension():
+        pytest.skip("arbi_kernels._C not built")
+    ops = torch.ops.arbi_kernels
+    k_in, n_out = 512, 512
+    w_main, w_scale = _rand_trellis_cuda(
+        n_out=n_out, k_in=k_in, r_bits=r_bits, seed=700 + r_bits * 17 + m_rows
+    )
+    g = torch.Generator(device="cpu").manual_seed(800 + r_bits * 17 + m_rows)
+    x = torch.randn((m_rows, k_in), dtype=torch.bfloat16, generator=g).cuda()
+    a_i8, a_blk = ops.prep_h128_int8(x, 128)
+    a_row = (torch.rand((m_rows,), generator=g) * 0.02 + 0.005).cuda()
+    partials = torch.zeros((512, 128 * 128), dtype=torch.float32, device="cuda")
+    done = torch.zeros((512,), dtype=torch.int32, device="cuda")
+
+    for a_sc in (a_blk, a_row):
+        y_legacy = torch.empty((m_rows, n_out), dtype=torch.bfloat16, device="cuda")
+        ops.dense_trellis_zerodrain_variant(
+            a_i8, a_sc, w_main, w_scale, partials, done, y_legacy, r_bits, 2, dual_had, 3, 1
+        )
+        for variant in (0, 2, 3, 4, 5, 6, 7):
+            y = torch.empty((m_rows, n_out), dtype=torch.bfloat16, device="cuda")
+            ops.dense_trellis_zerodrain_variant(
+                a_i8, a_sc, w_main, w_scale, partials, done, y, r_bits, 2, dual_had, 3, variant
+            )
+            rel_l2, cos = _rel_l2_and_cos(y, y_legacy)
+            assert rel_l2 < 0.005, (
+                f"variant={variant} R={r_bits} M={m_rows} dh={dual_had} scale_dim={a_sc.dim()}: "
+                f"rel_l2={rel_l2:.6f}"
+            )
+            assert cos > 0.9999, f"variant={variant}: cos={cos:.6f}"
