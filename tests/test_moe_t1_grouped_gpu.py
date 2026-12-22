@@ -10,7 +10,7 @@ import torch.nn.functional as F
 
 from arbi_kernels import dequant, moe_forward
 from arbi_kernels._ext import get_cuda_ops, has_cuda_extension
-from arbi_kernels.moe import _decode_scratch, _ptr_table, _split_gate_up
+from arbi_kernels.moe import _decode_scratch, _gate_up_ptr_tables, _ptr_table
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA GPU required for MoE T1 grouped parity tests"
@@ -158,7 +158,6 @@ def test_moe_t1_grouped_fused_shared_and_cudagraph(m_tokens: int) -> None:
     raw_w = torch.rand((m_tokens, top_k), generator=g) + 0.1
     rw = (raw_w / raw_w.sum(dim=1, keepdim=True)).to(torch.bfloat16).cuda().contiguous()
 
-    g_main, g_scale, u_main, u_scale = _split_gate_up(gu_main, gu_scale)
     sh_g_main = sh_gu_main[: inter_sh // 16].contiguous()
     sh_g_scale = sh_gu_scale[:inter_sh].contiguous()
     sh_u_main = sh_gu_main[inter_sh // 16 :].contiguous()
@@ -166,10 +165,7 @@ def test_moe_t1_grouped_fused_shared_and_cudagraph(m_tokens: int) -> None:
 
     sc = _decode_scratch(x.device, m_tokens * top_k, inter, hidden)
     out = torch.empty((m_tokens, hidden), dtype=torch.bfloat16, device=x.device)
-    g_ptrs = _ptr_table(g_main)
-    gs_ptrs = _ptr_table(g_scale)
-    u_ptrs = _ptr_table(u_main)
-    us_ptrs = _ptr_table(u_scale)
+    g_ptrs, gs_ptrs, u_ptrs, us_ptrs = _gate_up_ptr_tables(gu_main, gu_scale)
     d_ptrs = _ptr_table(dn_main.contiguous())
     ds_ptrs = _ptr_table(dn_scale.contiguous())
 
