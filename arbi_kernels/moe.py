@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 import torch
 import torch.nn.functional as F
 
@@ -31,15 +33,51 @@ _PREFILL_WALK_PLANNED = -1
 
 _DECODE_SCRATCH_POOL: dict[tuple[str, int, int, int], dict[str, torch.Tensor]] = {}
 _ONES_SUH_POOL: dict[tuple[str, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_PTR_TABLE_CACHE_MAX = 2048
+_PTR_TABLE_CACHE: OrderedDict[
+    tuple[int, tuple[int, ...], tuple[int, ...], int, str, int], torch.Tensor
+] = OrderedDict()
 
 
-def _ptr_table(tensor: torch.Tensor) -> torch.Tensor:
-    """Build an int64 device pointer table for stacked ``[E, ...]`` expert tensors."""
+def _ptr_table(tensor: torch.Tensor, *, byte_offset: int = 0) -> torch.Tensor:
+    """Build (and LRU-cache) an int64 device pointer table for stacked ``[E, ...]`` tensors."""
+    key = (
+        int(tensor.data_ptr()),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        int(tensor.element_size()),
+        str(tensor.device),
+        int(byte_offset),
+    )
+    cached = _PTR_TABLE_CACHE.get(key)
+    if cached is not None:
+        _PTR_TABLE_CACHE.move_to_end(key)
+        return cached
     n_exp = int(tensor.shape[0])
-    base = int(tensor.data_ptr())
+    base = int(tensor.data_ptr()) + int(byte_offset)
     stride_bytes = int(tensor.stride(0)) * int(tensor.element_size())
     idx = torch.arange(n_exp, dtype=torch.int64, device=tensor.device)
-    return (base + idx * stride_bytes).contiguous()
+    ptrs = (base + idx * stride_bytes).contiguous()
+    _PTR_TABLE_CACHE[key] = ptrs
+    if len(_PTR_TABLE_CACHE) > _PTR_TABLE_CACHE_MAX:
+        _PTR_TABLE_CACHE.popitem(last=False)
+    return ptrs
+
+
+def _gate_up_ptr_tables(
+    gate_up_main: torch.Tensor, gate_up_scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return ``(g_main_ptrs, g_scale_ptrs, u_main_ptrs, u_scale_ptrs)`` without copying."""
+    half_nt = int(gate_up_main.shape[1]) // 2
+    half_n = int(gate_up_scale.shape[1]) // 2
+    up_main_off = half_nt * int(gate_up_main.stride(1)) * int(gate_up_main.element_size())
+    up_scale_off = half_n * int(gate_up_scale.stride(1)) * int(gate_up_scale.element_size())
+    return (
+        _ptr_table(gate_up_main),
+        _ptr_table(gate_up_scale),
+        _ptr_table(gate_up_main, byte_offset=up_main_off),
+        _ptr_table(gate_up_scale, byte_offset=up_scale_off),
+    )
 
 
 def _ones_suh_ptrs(device: torch.device, k_dim: int, n_experts: int) -> torch.Tensor:
@@ -86,19 +124,6 @@ def _prefill_layout_rows(slots: int, n_experts: int) -> int:
     if slots <= 0:
         return 0
     return sum(t * _prefill_mt_max(slots, n_experts, t) for t, _ in _PREFILL_CLASSES)
-
-
-def _split_gate_up(
-    gate_up_main: torch.Tensor, gate_up_scale: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Split concatenated ``[E, 2I//16, K//16, 16*R]`` gate_up into contiguous gate & up."""
-    half_nt = gate_up_main.shape[1] // 2
-    half_n = gate_up_scale.shape[1] // 2
-    g_main = gate_up_main[:, :half_nt].contiguous()
-    u_main = gate_up_main[:, half_nt:].contiguous()
-    g_scale = gate_up_scale[:, :half_n].contiguous()
-    u_scale = gate_up_scale[:, half_n:].contiguous()
-    return g_main, g_scale, u_main, u_scale
 
 
 @torch.no_grad()
@@ -156,7 +181,17 @@ def moe_forward(
         if hooks is not None:
             hooks.record_dispatch("arbi_moe_decode")
             hooks.record_site("arbi_moe", f"trellis_r{r_gu}_r{r_dn}", "fp16_coop2")
-        g_main, g_scale, u_main, u_scale = _split_gate_up(gate_up_main, gate_up_scale)
+        gu_m = (
+            gate_up_main
+            if (n_exp == 0 or gate_up_main[0].is_contiguous())
+            else gate_up_main.contiguous()
+        )
+        gu_s = (
+            gate_up_scale
+            if (n_exp == 0 or gate_up_scale[0].is_contiguous())
+            else gate_up_scale.contiguous()
+        )
+        g_w, g_s, u_w, u_s = _gate_up_ptr_tables(gu_m, gu_s)
         d_main = down_main.contiguous()
         d_scale = down_scale.contiguous()
         x_in = x if (x.is_contiguous() and x.stride(0) % 4 == 0) else x.contiguous()
@@ -184,10 +219,10 @@ def moe_forward(
             -1,
             -1,
             hidden,
-            _ptr_table(g_main),
-            _ptr_table(g_scale),
-            _ptr_table(u_main),
-            _ptr_table(u_scale),
+            g_w,
+            g_s,
+            u_w,
+            u_s,
             _ptr_table(d_main),
             _ptr_table(d_scale),
             r_gu,
@@ -230,7 +265,17 @@ def moe_forward(
         if hooks is not None:
             hooks.record_dispatch("arbi_moe_prefill")
             hooks.record_site("arbi_moe", f"trellis_r{r_gu}_r{r_dn}", "i8_grouped")
-        g_main, g_scale, u_main, u_scale = _split_gate_up(gate_up_main, gate_up_scale)
+        gu_m = (
+            gate_up_main
+            if (n_exp == 0 or gate_up_main[0].is_contiguous())
+            else gate_up_main.contiguous()
+        )
+        gu_s = (
+            gate_up_scale
+            if (n_exp == 0 or gate_up_scale[0].is_contiguous())
+            else gate_up_scale.contiguous()
+        )
+        g_w, g_s, u_w, u_s = _gate_up_ptr_tables(gu_m, gu_s)
         d_main = down_main.contiguous()
         d_scale = down_scale.contiguous()
         dev = x.device
@@ -258,8 +303,6 @@ def moe_forward(
             tables.append((t, tile_expert[off : off + cap], tile_row0[off : off + cap]))
             off += cap
 
-        g_w, g_s = _ptr_table(g_main), _ptr_table(g_scale)
-        u_w, u_s = _ptr_table(u_main), _ptr_table(u_scale)
         d_w, d_s = _ptr_table(d_main), _ptr_table(d_scale)
         suh_dn = _ones_suh_ptrs(dev, inter, n_exp)
 

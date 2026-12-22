@@ -45,6 +45,7 @@ def test_cuda_extension_loaded() -> None:
 
 
 @pytest.mark.parametrize("r_bits", [7, 8])
+@pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
     ("m_rows", "expected_path"),
     [
@@ -53,13 +54,15 @@ def test_cuda_extension_loaded() -> None:
         (128, "arbi_dense_prefill"),
     ],
 )
-def test_linear_forward_gpu_parity(r_bits: int, m_rows: int, expected_path: str) -> None:
+def test_linear_forward_gpu_parity(
+    r_bits: int, x_dtype: torch.dtype, m_rows: int, expected_path: str
+) -> None:
     k_in, n_out = 512, 512
     w_main, w_scale = _rand_trellis_cuda(
         n_out=n_out, k_in=k_in, r_bits=r_bits, seed=100 + r_bits * 10 + m_rows
     )
     g = torch.Generator(device="cpu").manual_seed(200 + r_bits * 10 + m_rows)
-    x = torch.randn((m_rows, k_in), dtype=torch.bfloat16, generator=g).cuda()
+    x = torch.randn((m_rows, k_in), dtype=x_dtype, generator=g).cuda()
 
     paths: list[str] = []
     hooks = DispatchHooks(on_dispatch=paths.append)
@@ -69,14 +72,14 @@ def test_linear_forward_gpu_parity(r_bits: int, m_rows: int, expected_path: str)
         w_scale,
         codebook="w20lloyd-tb",
         dual_had=True,
-        out_dtype=torch.bfloat16,
+        out_dtype=x_dtype,
         hooks=hooks,
     )
     torch.cuda.synchronize()
 
     assert paths == [expected_path], f"Expected CUDA dispatch {expected_path}, got {paths}"
     assert y.shape == (m_rows, n_out)
-    assert y.dtype == torch.bfloat16
+    assert y.dtype == x_dtype
 
     w_ref = dequant(w_main, w_scale, codebook="w20lloyd-tb", dual_had=True, dtype=torch.float32)
     y_ref = F.linear(x.float(), w_ref)
