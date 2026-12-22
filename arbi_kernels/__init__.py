@@ -48,6 +48,7 @@ from arbi_kernels.mamba2 import (
     mamba2_ssd_verify_scan,
 )
 from arbi_kernels.moe import moe_forward, nvfp4_moe_prefill
+from arbi_kernels.wf_moe import bf16_moe_forward, fp8_moe_forward
 
 #: True when ``nvfp4_w4a16_moe_decode`` supports dense FP16 ``sh_w13_code``/``sh_w2_code`` fused shared experts.
 NVFP4_MOE_FUSED_SHARED_F16 = True
@@ -64,10 +65,12 @@ __all__ = [
     "NVFP4_MOE_FUSED_SHARED_FP8",
     "DispatchHooks",
     "awq_int4_dense_decode",
+    "bf16_moe_forward",
     "chunk_gated_delta_rule_fwd",
     "dequant",
     "dequant_fractional_q4",
     "dequant_int4_tiles",
+    "fp8_moe_forward",
     "fp8_w8a16_dense_decode",
     "fractional_q4_linear",
     "gdn_qkv_l2norm_fwd",

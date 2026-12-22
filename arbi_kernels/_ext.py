@@ -22,7 +22,7 @@ def get_cuda_ops() -> Any | None:
         import arbi_kernels._C  # noqa: F401
 
         ops = torch.ops.arbi_kernels
-        if hasattr(ops, "arbi_dense_decode"):
+        if hasattr(ops, "arbi_dense_decode") or hasattr(ops, "bf16_moe_forward"):
             _OPS = ops
             return _OPS
     except Exception:
