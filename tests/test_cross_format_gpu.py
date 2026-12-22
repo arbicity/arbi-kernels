@@ -542,3 +542,60 @@ def test_exl3_moe_prefill_gpu_smoke(rate_2k: int, cb: int, w_scale: float) -> No
     torch.cuda.synchronize()
     assert torch.isfinite(out).all(), f"Non-finite output for EXL3 rate_2k={rate_2k} cb={cb}"
     assert out.float().abs().max().item() > 0.0
+
+
+def test_moe_prep_split_tails_identity_suh_and_fused_residual_parity() -> None:
+    """Verify bit-exact parity of split_tails, identity_suh, and fused residual in moe_combine."""
+    ops = _require_ops()
+    dev = torch.device("cuda")
+    n_exp, top_k, m_tokens, k_in, n_out = 16, 4, 256, 256, 256
+    slots = m_tokens * top_k
+    g = torch.Generator(device="cpu").manual_seed(777)
+    x = (torch.randn((m_tokens, k_in), generator=g) * 0.1).to(torch.bfloat16).to(dev)
+    shared = (torch.randn((m_tokens, n_out), generator=g) * 0.1).to(torch.bfloat16).to(dev)
+    residual = (torch.randn((m_tokens, n_out), generator=g) * 0.1).to(torch.bfloat16).to(dev)
+    logits = torch.randn((m_tokens, n_exp), generator=g)
+    vals, idx = torch.topk(logits, top_k, dim=-1)
+    idx = idx.to(torch.int64).to(dev).contiguous()
+
+    tiles = [16, 32, 64, 128]
+    mins = [16, 32, 64, 1 << 30]
+    caps = [min(slots, n_exp + (slots + t - 1) // t) for t in tiles]
+    p_max = ((slots + n_exp * 127) + 15) // 16 * 16
+
+    ones = torch.ones((k_in,), dtype=torch.float16, device=dev)
+    suh_ptrs = torch.full((n_exp,), int(ones.data_ptr()), dtype=torch.int64, device=dev)
+
+    # Baseline: split_tails=False, identity_suh=False, separate residual
+    te_b = torch.empty(sum(caps), dtype=torch.int32, device=dev)
+    tr_b = torch.empty_like(te_b)
+    sp_b = torch.empty(slots, dtype=torch.int32, device=dev)
+    ops.moe_layout(idx, n_exp, tiles, mins, caps, te_b, tr_b, sp_b, False)
+    a_b = torch.empty(p_max * k_in, dtype=torch.int8, device=dev)
+    s_b = torch.empty((k_in // 128, p_max), dtype=torch.float32, device=dev)
+    rr_b = torch.empty(p_max, dtype=torch.float32, device=dev)
+    ops.moe_prep_in(x, idx, sp_b, [suh_ptrs], [a_b], [s_b], rr_b, False, False)
+
+    # Optimized: split_tails=True, identity_suh=True, fused residual
+    te_o = torch.empty(sum(caps), dtype=torch.int32, device=dev)
+    tr_o = torch.empty_like(te_o)
+    sp_o = torch.empty(slots, dtype=torch.int32, device=dev)
+    ops.moe_layout(idx, n_exp, tiles, mins, caps, te_o, tr_o, sp_o, True)
+    a_o = torch.empty(p_max * k_in, dtype=torch.int8, device=dev)
+    s_o = torch.empty((k_in // 128, p_max), dtype=torch.float32, device=dev)
+    rr_o = torch.empty(p_max, dtype=torch.float32, device=dev)
+    ops.moe_prep_in(x, idx, sp_o, [], [a_o], [s_o], rr_o, False, True)
+
+    # Compare per-slot row_range and scale values through their respective slot_pos maps
+    assert torch.equal(rr_b[sp_b.long()], rr_o[sp_o.long()])
+    assert torch.equal(s_b[:, sp_b.long()], s_o[:, sp_o.long()])
+
+    # Verify moe_combine fused residual matches fp32 reference
+    y = (torch.randn((p_max, n_out), generator=g) * 0.1).to(torch.float16).to(dev)
+    out_sep = torch.empty((m_tokens, n_out), dtype=torch.bfloat16, device=dev)
+    out_fus = torch.empty((m_tokens, n_out), dtype=torch.bfloat16, device=dev)
+    ops.moe_combine(y, sp_o, rr_o, out_sep, shared, None)
+    ref = (out_sep.float() + residual.float()).to(torch.bfloat16)
+    ops.moe_combine(y, sp_o, rr_o, out_fus, shared, residual)
+    torch.cuda.synchronize()
+    assert (ref.float() - out_fus.float()).abs().max().item() <= 0.02

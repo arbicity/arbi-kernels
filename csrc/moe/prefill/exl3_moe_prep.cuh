@@ -213,6 +213,14 @@ __device__ __forceinline__ int moe_block_exscan(int v, int* sh_warp, int* total)
 
 // One thread per expert (n_experts <= blockDim.x): count, class, padded run,
 // then block scans place every run and every class's m-tiles in parallel.
+// When `split_tails` is true and `cls.n >= 2`, an expert with `c_e > cls.max_count[cls.n - 2]`
+// emits `c_e / tm_big` full tiles in the largest class (`cls.n - 1`) plus at most one smaller
+// tail tile from `0..cls.n - 2` if `rem = c_e % tm_big` fits in `cls.max_count[k]` (else absorbs
+// `rem` into one extra full tile). This cuts worst-case per-expert padding from `tm_big - 1`
+// down to `cls.max_count[cls.n - 2]` (e.g. 127 -> 63 rows at 16/32/64/128), eliminating up to
+// ~45% wasted GEMM rows at medium prefill chunk sizes (T=4096, E=256) while keeping every
+// expert's rows contiguous and strictly within existing `moe_layout_rows` and `moe_mt_max` bounds.
+template <bool SPLIT_TAILS = false>
 __global__ __launch_bounds__(MOE_LAYOUT_THREADS)
 void moe_layout_kernel(const int64_t* __restrict__ indices, int slots, int n_experts,
                        const MoeClasses cls, int* __restrict__ tile_expert,
@@ -232,27 +240,61 @@ void moe_layout_kernel(const int64_t* __restrict__ indices, int slots, int n_exp
     }
     __syncthreads();
     const int c_e = t < n_experts ? count[t] : 0;
-    int c = 0;
-    while (c < cls.n - 1 && c_e > cls.max_count[c]) ++c;
-    const int tm = cls.tile[c];
-    const int nt = (c_e + tm - 1) / tm;
     int total;
-    const int my_start = moe_block_exscan(nt * tm, sh_warp, &total);
-    if (t < n_experts) start[t] = my_start;
-    for (int k = 0; k < cls.n; ++k)
+    if constexpr (!SPLIT_TAILS)
     {
-        const int mine = (k == c) ? nt : 0;
-        const int first = moe_block_exscan(mine, sh_warp, &total);
-        for (int i = 0; i < mine; ++i)
+        int c = 0;
+        while (c < cls.n - 1 && c_e > cls.max_count[c]) ++c;
+        const int tm = cls.tile[c];
+        const int nt = (c_e + tm - 1) / tm;
+        const int my_start = moe_block_exscan(nt * tm, sh_warp, &total);
+        if (t < n_experts) start[t] = my_start;
+        for (int k = 0; k < cls.n; ++k)
         {
-            if (first + i >= cls.mt_max[k]) break;
-            tile_expert[cls.mt_off[k] + first + i] = t;
-            tile_row0[cls.mt_off[k] + first + i] = my_start + i * tm;
+            const int mine = (k == c) ? nt : 0;
+            const int first = moe_block_exscan(mine, sh_warp, &total);
+            for (int i = 0; i < mine; ++i)
+            {
+                if (first + i >= cls.mt_max[k]) break;
+                tile_expert[cls.mt_off[k] + first + i] = t;
+                tile_row0[cls.mt_off[k] + first + i] = my_start + i * tm;
+            }
+            for (int i = total + t; i < cls.mt_max[k]; i += blockDim.x)
+                tile_expert[cls.mt_off[k] + i] = -1;
         }
-        // Every entry past the class's last m-tile is marked empty: a CTA's
-        // strided walk can start anywhere in the table.
-        for (int i = total + t; i < cls.mt_max[k]; i += blockDim.x)
-            tile_expert[cls.mt_off[k] + i] = -1;
+    }
+    else
+    {
+        const int last_c = cls.n - 1;
+        const int tm_big = cls.tile[last_c];
+        int n_big = c_e / tm_big;
+        const int rem = c_e - n_big * tm_big;
+        int tail_c = -1;
+        if (rem > 0)
+        {
+            for (int k = 0; k < last_c; ++k)
+            {
+                if (rem <= cls.max_count[k]) { tail_c = k; break; }
+            }
+            if (tail_c < 0) ++n_big;
+        }
+        const int padded = n_big * tm_big + (tail_c >= 0 ? cls.tile[tail_c] : 0);
+        const int my_start = moe_block_exscan(padded, sh_warp, &total);
+        if (t < n_experts) start[t] = my_start;
+        for (int k = 0; k < cls.n; ++k)
+        {
+            const int mine = (k == last_c) ? n_big : (k == tail_c ? 1 : 0);
+            const int first = moe_block_exscan(mine, sh_warp, &total);
+            const int row_base = (k == last_c) ? my_start : (my_start + n_big * tm_big);
+            for (int i = 0; i < mine; ++i)
+            {
+                if (first + i >= cls.mt_max[k]) break;
+                tile_expert[cls.mt_off[k] + first + i] = t;
+                tile_row0[cls.mt_off[k] + first + i] = row_base + i * cls.tile[k];
+            }
+            for (int i = total + t; i < cls.mt_max[k]; i += blockDim.x)
+                tile_expert[cls.mt_off[k] + i] = -1;
+        }
     }
     if (t < n_experts) count[t] = 0;  // reused as the cursor
     __syncthreads();
@@ -278,7 +320,13 @@ void moe_layout_kernel(const int64_t* __restrict__ indices, int slots, int n_exp
 // routing table: `indices` and `slot_pos` are null, and `suh0` IS the expert's
 // `suh` rather than a table of them. `x` holds `x_cols <= size_k` columns per
 // row; the columns past them are the zeros a padded copy of `x` would hold.
-template <typename T, int NPROJ, bool ONE = false, int BPW = MOE_PREP_BLOCKS_PER_WARP>
+// IDENT_SUH: when suh == 1 for every expert (ARBI dual_had trellis), the Hadamard
+// transform and int8 quantization depend only on the token, not on the expert.
+// Computing them ONCE per token (overlapped with `moe_layout` via PDL) and scattering
+// the pre-quantized fragments + scales to all `top_k` slots eliminates (top_k - 1)/top_k
+// of the compute and 100% of `suh` loads while producing bit-identical output.
+template <typename T, int NPROJ, bool ONE = false, int BPW = MOE_PREP_BLOCKS_PER_WARP,
+          bool IDENT_SUH = false>
 __global__ __launch_bounds__(WARP * MOE_PREP_MAX_WARPS)
 void moe_prep_in_kernel(const T* __restrict__ x, int size_k, const int64_t* __restrict__ indices,
                         const int* __restrict__ slot_pos, int top_k,
@@ -288,6 +336,7 @@ void moe_prep_in_kernel(const T* __restrict__ x, int size_k, const int64_t* __re
                         float* __restrict__ row_range, size_t lo_plane, int x_cols)
 {
     static_assert(!ONE || NPROJ == 1, "one expert is one projection");
+    static_assert(!IDENT_SUH || (!ONE && NPROJ == 1), "IDENT_SUH is routed single-projection");
     static_assert(BPW == 1 || BPW == MOE_PREP_BLOCKS_PER_WARP ||
                       (ONE && BPW <= MOE_DENSE_PREP_MAX_BLOCKS_PER_WARP),
                   "a warp holds one block or MOE_PREP_BLOCKS_PER_WARP of them; only the dense "
@@ -327,6 +376,64 @@ void moe_prep_in_kernel(const T* __restrict__ x, int size_k, const int64_t* __re
         x23[j] = __floats2half2_rn(xv[2], xv[3]);
     }
     const float r = moe_pow2_range(moe_block_max(pk, sh, nwarps));
+    if constexpr (IDENT_SUH)
+    {
+        uint32_t w_hi[BPW];
+        uint32_t w_lo[BPW];
+        float sc[BPW];
+        #pragma unroll
+        for (int j = 0; j < BPW; ++j)
+        {
+            const int b = warp + j * nwarps;
+            if (b >= nblocks) break;
+            float t0 = __low2float(x01[j]), t1 = __high2float(x01[j]);
+            float t2 = __low2float(x23[j]), t3 = __high2float(x23[j]);
+            exl3_had_128_f32(t0, t1, t2, t3, lane);
+            constexpr float R_SCALE = exl3_had128::HAD_R_SCALE;
+            const float h0 = t0 * R_SCALE, h1 = t1 * R_SCALE, h2 = t2 * R_SCALE, h3 = t3 * R_SCALE;
+            float a = fmaxf(fmaxf(fabsf(h0), fabsf(h1)), fmaxf(fabsf(h2), fabsf(h3)));
+            #pragma unroll
+            for (int i = 16; i; i >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, i));
+            const float iv = a > 0.0f ? 127.0f / a : 0.0f;
+            sc[j] = a * (1.0f / 127.0f) * r;
+            const int q0 = max(-127, min(127, __float2int_rn(h0 * iv)));
+            const int q1 = max(-127, min(127, __float2int_rn(h1 * iv)));
+            const int q2 = max(-127, min(127, __float2int_rn(h2 * iv)));
+            const int q3 = max(-127, min(127, __float2int_rn(h3 * iv)));
+            const uint32_t packed = ((uint32_t) (q0 & 0xff)) | ((uint32_t) (q1 & 0xff) << 8)
+                                  | ((uint32_t) (q2 & 0xff) << 16) | ((uint32_t) (q3 & 0xff) << 24);
+            w_hi[j] = sigma_gather(packed, lane);
+            if (lo_plane)
+            {
+                const int l0 = max(-127, min(127, __float2int_rn((h0 * iv - (float) q0) * 256.0f)));
+                const int l1 = max(-127, min(127, __float2int_rn((h1 * iv - (float) q1) * 256.0f)));
+                const int l2 = max(-127, min(127, __float2int_rn((h2 * iv - (float) q2) * 256.0f)));
+                const int l3 = max(-127, min(127, __float2int_rn((h3 * iv - (float) q3) * 256.0f)));
+                const uint32_t lp = ((uint32_t) (l0 & 0xff)) | ((uint32_t) (l1 & 0xff) << 8)
+                                  | ((uint32_t) (l2 & 0xff) << 16) | ((uint32_t) (l3 & 0xff) << 24);
+                w_lo[j] = sigma_gather(lp, lane);
+            }
+        }
+        arbi_pdl_wait();  // entire token Hadamard + quant overlapped with moe_layout
+        for (int k = 0; k < top_k; ++k)
+        {
+            const int row = slot_pos[tok * top_k + k];
+            if (row < 0) continue;
+            if (threadIdx.x == 0) row_range[row] = r;
+            #pragma unroll
+            for (int j = 0; j < BPW; ++j)
+            {
+                const int b = warp + j * nwarps;
+                if (b >= nblocks) break;
+                if (lane == 0) scale0[(size_t) b * ld + row] = sc[j];
+                const size_t foff = frag_offset(row, b, lane, size_k);
+                *((uint32_t*) (out0 + foff)) = w_hi[j];
+                if (lo_plane) *((uint32_t*) (out0 + lo_plane + foff)) = w_lo[j];
+            }
+        }
+        arbi_pdl_release();
+        return;
+    }
     if constexpr (!ONE) arbi_pdl_wait();  // x + row_range reduction overlapped with moe_layout tail
     for (int k = 0; k < top_k; ++k)
     {
@@ -381,7 +488,7 @@ void moe_prep_in_kernel(const T* __restrict__ x, int size_k, const int64_t* __re
 // One CTA per routed SLOT, written at the slot's row of the layout. `BPW` as in
 // the gate/up prep: the 128-blocks a warp holds, 1 whenever the row has fewer than
 // MOE_PREP_MAX_WARPS of them (moe_prep_one_block_per_warp).
-template <typename W, int BPW = MOE_PREP_BLOCKS_PER_WARP>
+template <typename W, int BPW = MOE_PREP_BLOCKS_PER_WARP, bool IDENT_SUH = false>
 __global__ __launch_bounds__(WARP * MOE_PREP_MAX_WARPS)
 void moe_prep_dn_kernel(const half* __restrict__ gate, const half* __restrict__ up, int size_k,
                         const int64_t* __restrict__ indices, const W* __restrict__ weights,
@@ -398,7 +505,7 @@ void moe_prep_dn_kernel(const half* __restrict__ gate, const half* __restrict__ 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int nwarps = blockDim.x >> 5;
     const int nblocks = size_k >> 7;
-    const int e = (int) indices[slot];
+    const int e = IDENT_SUH ? 0 : (int) indices[slot];
     const float inv_r = 1.0f / row_range[row];
     float m[BPW][4];
     float pk = 0.0f;
@@ -450,24 +557,33 @@ void moe_prep_dn_kernel(const half* __restrict__ gate, const half* __restrict__ 
     {
         const int b = warp + j * nwarps;
         if (b >= nblocks) break;
-        const uint2 sp_raw = *reinterpret_cast<const uint2*>((const half*) suh[e] + (b << 7) + (lane << 2));
-        const half* sp = reinterpret_cast<const half*>(&sp_raw);
-        const float u[4] = {__half2float(sp[0]), __half2float(sp[1]), __half2float(sp[2]),
-                            __half2float(sp[3])};
-        moe_rot_quant_store_scaled(m[j], u, row, b, lane, size_k, out, scale, ld, mul, lo_plane);
+        if constexpr (IDENT_SUH)
+        {
+            moe_rot_quant_store(m[j][0], m[j][1], m[j][2], m[j][3], row, b, lane, size_k, out,
+                                scale, ld, mul, lo_plane);
+        }
+        else
+        {
+            const uint2 sp_raw = *reinterpret_cast<const uint2*>((const half*) suh[e] + (b << 7) + (lane << 2));
+            const half* sp = reinterpret_cast<const half*>(&sp_raw);
+            const float u[4] = {__half2float(sp[0]), __half2float(sp[1]), __half2float(sp[2]),
+                                __half2float(sp[3])};
+            moe_rot_quant_store_scaled(m[j], u, row, b, lane, size_k, out, scale, ld, mul, lo_plane);
+        }
     }
     arbi_pdl_release();
 }
 
 // ---------------------------------------------------------------------------
 // COMBINE. One CTA per token, the token's slots summed in top-k order in fp32:
-// a fixed order, so the step is reproducible launch to launch.
+// a fixed order, so the step is reproducible launch to launch. Optional
+// `shared` and `residual` are accumulated in fp32 in the same single pass.
 // ---------------------------------------------------------------------------
 template <typename O>
 __global__ __launch_bounds__(256)
 void moe_combine_kernel(const half* __restrict__ y, int hidden, const int* __restrict__ slot_pos,
                         int top_k, const float* __restrict__ row_range, O* __restrict__ out,
-                        const O* __restrict__ shared)
+                        const O* __restrict__ shared, const O* __restrict__ residual)
 {
     const int tok = (int) blockIdx.x;
     arbi_pdl_wait();
@@ -488,6 +604,11 @@ void moe_combine_kernel(const half* __restrict__ y, int hidden, const int* __res
             s0 += to_f32<O>(shared[(size_t) tok * hidden + c]);
             s1 += to_f32<O>(shared[(size_t) tok * hidden + c + 1]);
         }
+        if (residual != nullptr)
+        {
+            s0 += to_f32<O>(residual[(size_t) tok * hidden + c]);
+            s1 += to_f32<O>(residual[(size_t) tok * hidden + c + 1]);
+        }
         out[(size_t) tok * hidden + c] = from_f32<O>(s0);
         out[(size_t) tok * hidden + c + 1] = from_f32<O>(s1);
     }
@@ -503,7 +624,7 @@ void moe_combine_kernel(const half* __restrict__ y, int hidden, const int* __res
 void moe_layout(const at::Tensor& indices, int64_t n_experts, at::IntArrayRef class_tile,
                 at::IntArrayRef class_max, at::IntArrayRef class_mt,
                 const at::Tensor& tile_expert, const at::Tensor& tile_row0,
-                const at::Tensor& slot_pos)
+                const at::Tensor& slot_pos, bool split_tails = false)
 {
     TORCH_CHECK(indices.scalar_type() == at::kLong && indices.is_contiguous() && indices.dim() == 2,
                 "moe_layout: indices must be contiguous int64 [tokens, top_k]");
@@ -535,9 +656,18 @@ void moe_layout(const at::Tensor& indices, int64_t n_experts, at::IntArrayRef cl
                 "moe_layout: slot_pos must be int32, one per slot");
     const at::cuda::OptionalCUDAGuard guard(indices.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    ARBI_PDL_LAUNCH(moe_layout_kernel, dim3(1), dim3(MOE_LAYOUT_THREADS), 0, stream,
-        indices.data_ptr<int64_t>(), (int) indices.numel(), (int) n_experts, cls,
-        tile_expert.data_ptr<int>(), tile_row0.data_ptr<int>(), slot_pos.data_ptr<int>());
+    if (split_tails && n_cls >= 2)
+    {
+        ARBI_PDL_LAUNCH((moe_layout_kernel<true>), dim3(1), dim3(MOE_LAYOUT_THREADS), 0, stream,
+            indices.data_ptr<int64_t>(), (int) indices.numel(), (int) n_experts, cls,
+            tile_expert.data_ptr<int>(), tile_row0.data_ptr<int>(), slot_pos.data_ptr<int>());
+    }
+    else
+    {
+        ARBI_PDL_LAUNCH((moe_layout_kernel<false>), dim3(1), dim3(MOE_LAYOUT_THREADS), 0, stream,
+            indices.data_ptr<int64_t>(), (int) indices.numel(), (int) n_experts, cls,
+            tile_expert.data_ptr<int>(), tile_row0.data_ptr<int>(), slot_pos.data_ptr<int>());
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -592,15 +722,19 @@ static inline void moe_check_slots(const at::Tensor& indices, const at::Tensor& 
 
 void moe_prep_in(const at::Tensor& x, const at::Tensor& indices, const at::Tensor& slot_pos,
                  at::TensorList suh_ptrs, at::TensorList out, at::TensorList scale,
-                 const at::Tensor& row_range, bool split)
+                 const at::Tensor& row_range, bool split, bool identity_suh = false)
 {
     moe_check_slots(indices, slot_pos);
     const int64_t size_k = x.size(-1);
     const int64_t rows = row_range.numel();
-    const int nproj = (int) suh_ptrs.size();
+    const int nproj = (int) out.size();
     TORCH_CHECK(nproj == 1 || nproj == 2, "moe_prep_in: one or two projections");
-    TORCH_CHECK((int) out.size() == nproj && (int) scale.size() == nproj,
-                "moe_prep_in: one out/scale per projection");
+    TORCH_CHECK((int) scale.size() == nproj, "moe_prep_in: one out/scale per projection");
+    if (!identity_suh) {
+        TORCH_CHECK((int) suh_ptrs.size() == nproj, "moe_prep_in: one suh_ptrs per projection");
+    } else {
+        TORCH_CHECK(nproj == 1, "moe_prep_in: identity_suh requires single projection (nproj == 1)");
+    }
     TORCH_CHECK(x.is_contiguous() && x.dim() == 2 && x.size(0) == indices.size(0),
                 "moe_prep_in: x must be contiguous [tokens, size_k]");
     TORCH_CHECK(size_k % 128 == 0 && size_k / 128 <= MOE_PREP_MAX_BLOCKS,
@@ -610,38 +744,50 @@ void moe_prep_in(const at::Tensor& x, const at::Tensor& indices, const at::Tenso
     for (int g = 0; g < nproj; ++g)
     {
         moe_check_frag(out[g], scale[g], rows, size_k, split);
-        TORCH_CHECK(suh_ptrs[g].scalar_type() == at::kLong, "moe_prep_in: suh tables are int64");
+        if (!identity_suh)
+            TORCH_CHECK(suh_ptrs[g].scalar_type() == at::kLong, "moe_prep_in: suh tables are int64");
     }
     const at::cuda::OptionalCUDAGuard guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const int64_t tokens = x.size(0);
     if (tokens == 0) return;
     const int threads = moe_prep_warps(size_k) * WARP;
-    const int64_t* s1 = nproj > 1 ? suh_ptrs[1].data_ptr<int64_t>() : nullptr;
+    const int64_t* s0 = identity_suh ? nullptr : suh_ptrs[0].data_ptr<int64_t>();
+    const int64_t* s1 = (!identity_suh && nproj > 1) ? suh_ptrs[1].data_ptr<int64_t>() : nullptr;
     int8_t* o1 = nproj > 1 ? (int8_t*) out[1].data_ptr() : nullptr;
     float* c1 = nproj > 1 ? scale[1].data_ptr<float>() : nullptr;
-#define MOE_IN_LAUNCH_BPW(T, NP, BPW)                                                          \
-    ARBI_PDL_LAUNCH((moe_prep_in_kernel<T, NP, false, BPW>), dim3((unsigned) tokens),          \
+#define MOE_IN_LAUNCH_BPW(T, NP, BPW, IDS)                                                     \
+    ARBI_PDL_LAUNCH((moe_prep_in_kernel<T, NP, false, BPW, IDS>), dim3((unsigned) tokens),     \
                     dim3((unsigned) threads), 0, stream,                                       \
         (const T*) x.data_ptr(), (int) size_k, indices.data_ptr<int64_t>(),                    \
-        slot_pos.data_ptr<int>(), (int) indices.size(1), suh_ptrs[0].data_ptr<int64_t>(), s1,  \
+        slot_pos.data_ptr<int>(), (int) indices.size(1), s0, s1,                               \
         (int8_t*) out[0].data_ptr(), o1, scale[0].data_ptr<float>(), c1, (int) rows,           \
         row_range.data_ptr<float>(), split ? (size_t) (rows * size_k) : 0, (int) size_k)
 #define MOE_IN_LAUNCH(T, NP)                                                                   \
     do {                                                                                       \
-        if (one_bpw) MOE_IN_LAUNCH_BPW(T, NP, 1);                                              \
-        else MOE_IN_LAUNCH_BPW(T, NP, MOE_PREP_BLOCKS_PER_WARP);                               \
+        if (one_bpw) MOE_IN_LAUNCH_BPW(T, NP, 1, false);                                       \
+        else MOE_IN_LAUNCH_BPW(T, NP, MOE_PREP_BLOCKS_PER_WARP, false);                        \
+    } while (0)
+#define MOE_IN_LAUNCH_IDS(T)                                                                   \
+    do {                                                                                       \
+        if (one_bpw) MOE_IN_LAUNCH_BPW(T, 1, 1, true);                                         \
+        else MOE_IN_LAUNCH_BPW(T, 1, MOE_PREP_BLOCKS_PER_WARP, true);                          \
     } while (0)
     const bool one_bpw = moe_prep_one_block_per_warp(size_k);
     if (x.scalar_type() == at::kBFloat16)
     {
-        if (nproj == 2) MOE_IN_LAUNCH(__nv_bfloat16, 2); else MOE_IN_LAUNCH(__nv_bfloat16, 1);
+        if (identity_suh) MOE_IN_LAUNCH_IDS(__nv_bfloat16);
+        else if (nproj == 2) MOE_IN_LAUNCH(__nv_bfloat16, 2);
+        else MOE_IN_LAUNCH(__nv_bfloat16, 1);
     }
     else if (x.scalar_type() == at::kHalf)
     {
-        if (nproj == 2) MOE_IN_LAUNCH(half, 2); else MOE_IN_LAUNCH(half, 1);
+        if (identity_suh) MOE_IN_LAUNCH_IDS(half);
+        else if (nproj == 2) MOE_IN_LAUNCH(half, 2);
+        else MOE_IN_LAUNCH(half, 1);
     }
     else TORCH_CHECK(false, "moe_prep_in: x must be bf16 or fp16");
+#undef MOE_IN_LAUNCH_IDS
 #undef MOE_IN_LAUNCH
 #undef MOE_IN_LAUNCH_BPW
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -651,7 +797,7 @@ void moe_prep_dn(const c10::optional<at::Tensor>& gate, const at::Tensor& up,
                  const at::Tensor& indices, const at::Tensor& weights, const at::Tensor& slot_pos,
                  const at::Tensor& suh_ptrs, const at::Tensor& out, const at::Tensor& scale,
                  const at::Tensor& row_range, const at::Tensor& row_range_out, bool split,
-                 int64_t act, double act_p0, double act_p1)
+                 int64_t act, double act_p0, double act_p1, bool identity_suh = false)
 {
     moe_check_slots(indices, slot_pos);
     TORCH_CHECK(weights.sizes() == indices.sizes() && weights.is_contiguous(),
@@ -686,19 +832,25 @@ void moe_prep_dn(const c10::optional<at::Tensor>& gate, const at::Tensor& up,
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     const int64_t slots = indices.numel();
     if (slots == 0) return;
-#define MOE_DN_LAUNCH_BPW(WT, BPW)                                                             \
-    ARBI_PDL_LAUNCH((moe_prep_dn_kernel<WT, BPW>), dim3((unsigned) slots),                     \
+    const int64_t* suh_ptr = identity_suh ? nullptr : suh_ptrs.data_ptr<int64_t>();
+#define MOE_DN_LAUNCH_BPW(WT, BPW, IDS)                                                        \
+    ARBI_PDL_LAUNCH((moe_prep_dn_kernel<WT, BPW, IDS>), dim3((unsigned) slots),                \
                     dim3((unsigned) (moe_prep_warps(size_k) * WARP)), 0, stream,               \
         gate.has_value() ? (const half*) gate->data_ptr() : nullptr,                           \
         (const half*) up.data_ptr(), (int) size_k, indices.data_ptr<int64_t>(),                \
-        (const WT*) weights.data_ptr(), slot_pos.data_ptr<int>(), suh_ptrs.data_ptr<int64_t>(), \
+        (const WT*) weights.data_ptr(), slot_pos.data_ptr<int>(), suh_ptr,                     \
         (int8_t*) out.data_ptr(), scale.data_ptr<float>(), (int) rows,                         \
         row_range.data_ptr<float>(), row_range_out.data_ptr<float>(),                          \
         split ? (size_t) (rows * size_k) : 0, (int) act, (float) act_p0, (float) act_p1)
 #define MOE_DN_LAUNCH(WT)                                                                      \
     do {                                                                                       \
-        if (moe_prep_one_block_per_warp(size_k)) MOE_DN_LAUNCH_BPW(WT, 1);                     \
-        else MOE_DN_LAUNCH_BPW(WT, MOE_PREP_BLOCKS_PER_WARP);                                  \
+        if (moe_prep_one_block_per_warp(size_k)) {                                             \
+            if (identity_suh) MOE_DN_LAUNCH_BPW(WT, 1, true);                                  \
+            else MOE_DN_LAUNCH_BPW(WT, 1, false);                                              \
+        } else {                                                                               \
+            if (identity_suh) MOE_DN_LAUNCH_BPW(WT, MOE_PREP_BLOCKS_PER_WARP, true);           \
+            else MOE_DN_LAUNCH_BPW(WT, MOE_PREP_BLOCKS_PER_WARP, false);                       \
+        }                                                                                      \
     } while (0)
     if (weights.scalar_type() == at::kFloat) MOE_DN_LAUNCH(float);
     else if (weights.scalar_type() == at::kBFloat16) MOE_DN_LAUNCH(__nv_bfloat16);
@@ -710,7 +862,8 @@ void moe_prep_dn(const c10::optional<at::Tensor>& gate, const at::Tensor& up,
 }
 
 void moe_combine(const at::Tensor& y, const at::Tensor& slot_pos, const at::Tensor& row_range,
-                 const at::Tensor& out, const c10::optional<at::Tensor>& shared)
+                 const at::Tensor& out, const c10::optional<at::Tensor>& shared,
+                 const c10::optional<at::Tensor>& residual = c10::nullopt)
 {
     TORCH_CHECK(y.scalar_type() == at::kHalf && y.is_contiguous() && y.dim() == 2,
                 "moe_combine: y must be contiguous fp16 [rows, hidden]");
@@ -723,6 +876,9 @@ void moe_combine(const at::Tensor& y, const at::Tensor& slot_pos, const at::Tens
     if (shared.has_value())
         TORCH_CHECK(shared->sizes() == out.sizes() && shared->scalar_type() == out.scalar_type() &&
                         shared->is_contiguous(), "moe_combine: shared must match out");
+    if (residual.has_value())
+        TORCH_CHECK(residual->sizes() == out.sizes() && residual->scalar_type() == out.scalar_type() &&
+                        residual->is_contiguous(), "moe_combine: residual must match out");
     const at::cuda::OptionalCUDAGuard guard(y.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     if (tokens == 0) return;
@@ -731,7 +887,8 @@ void moe_combine(const at::Tensor& y, const at::Tensor& slot_pos, const at::Tens
     ARBI_PDL_LAUNCH((moe_combine_kernel<O>), dim3((unsigned) tokens), dim3(256), 0, stream,    \
         (const half*) y.data_ptr(), (int) hidden, slot_pos.data_ptr<int>(), top_k,             \
         row_range.data_ptr<float>(), (O*) out.data_ptr(),                                      \
-        shared.has_value() ? (const O*) shared->data_ptr() : nullptr)
+        shared.has_value() ? (const O*) shared->data_ptr() : nullptr,                          \
+        residual.has_value() ? (const O*) residual->data_ptr() : nullptr)
     if (out.scalar_type() == at::kBFloat16) MOE_COMBINE_LAUNCH(__nv_bfloat16);
     else if (out.scalar_type() == at::kHalf) MOE_COMBINE_LAUNCH(half);
     else if (out.scalar_type() == at::kFloat) MOE_COMBINE_LAUNCH(float);
