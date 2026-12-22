@@ -307,7 +307,44 @@ void moe_route_sort(
     const at::cuda::CUDAGuard guard(indices.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
+    // Cached static per-device scratch for multi-CTA route_sort (CUDAGraph-safe after first call).
+    auto get_route_scratch = [&](c10::Device dev) -> int32_t* {
+        static std::mutex mu;
+        static std::unordered_map<int, at::Tensor> pool;
+        const int idx_dev = static_cast<int>(dev.index());
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = pool.find(idx_dev);
+        if (it == pool.end()) {
+            auto t = at::empty(
+                {static_cast<int64_t>(kRouteMultiCtas) * kMaxRouteExperts},
+                at::TensorOptions().dtype(at::kInt).device(dev));
+            it = pool.emplace(idx_dev, std::move(t)).first;
+        }
+        return it->second.data_ptr<int32_t>();
+    };
+
     auto launch = [&]<typename IdxT, typename WT>() {
+        if (slots > 4096) {
+            int32_t* scratch = get_route_scratch(indices.device());
+            auto hist_k = streamk_moe_route_hist_kernel<IdxT>;
+            auto scan_k = streamk_moe_route_scan_kernel<kMaxRouteExperts>;
+            auto scat_k = streamk_moe_route_scatter_kernel<IdxT, WT>;
+            ARBI_PDL_LAUNCH(
+                hist_k, dim3(kRouteMultiCtas), dim3(256), 0, stream,
+                reinterpret_cast<const IdxT*>(indices.data_ptr()), static_cast<int>(slots),
+                static_cast<int>(n_experts), scratch);
+            ARBI_PDL_LAUNCH(
+                scan_k, dim3(1), dim3(256), 0, stream, static_cast<int>(n_experts),
+                kRouteMultiCtas, scratch, expert_offsets.data_ptr<int32_t>());
+            ARBI_PDL_LAUNCH(
+                scat_k, dim3(kRouteMultiCtas), dim3(256), 0, stream,
+                reinterpret_cast<const IdxT*>(indices.data_ptr()),
+                reinterpret_cast<const WT*>(weights.data_ptr()), static_cast<int>(slots),
+                static_cast<int>(top_k), static_cast<int>(n_experts),
+                expert_offsets.data_ptr<int32_t>(), scratch, slot_pos.data_ptr<int32_t>(),
+                sorted_token_ids.data_ptr<int32_t>(), sorted_weights.data_ptr<float>());
+            return;
+        }
         auto kernel = streamk_moe_route_sort_kernel<IdxT, WT>;
         ARBI_PDL_LAUNCH(
             kernel, dim3(1), dim3(512), 0, stream,
@@ -384,6 +421,18 @@ static void launch_nvfp4_quant_impl(
     const unsigned threads = quant_block_threads(K);
 
     auto launch = [&]<typename SrcT, int TR>() {
+        if constexpr (!IsScatter) {
+            if (K <= 512) {
+                auto kernel = streamk_nvfp4_quant_rows_warp_kernel<SrcT, TR>;
+                const unsigned grid_rows = static_cast<unsigned>((rows + 3) / 4);
+                ARBI_PDL_LAUNCH(
+                    kernel, dim3(grid_rows), dim3(128), 0, stream,
+                    reinterpret_cast<const SrcT*>(x.data_ptr()), static_cast<int>(rows),
+                    static_cast<int>(K), valid_rows_ptr, out_code.data_ptr<uint8_t>(),
+                    out_scale.data_ptr<uint8_t>(), out_gs.data_ptr<float>(), search);
+                return;
+            }
+        }
         if (threads <= 256) {
             auto kernel = streamk_nvfp4_quant_kernel<SrcT, IsScatter, 256, TR>;
             ARBI_PDL_LAUNCH(

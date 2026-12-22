@@ -1130,6 +1130,414 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// All-TMA (a_code + b_code + a_scale + b_scale) Zero-Spill Whole-Unit DP MoE
+// Kernel for Blackwell sm_120a / sm_121a:
+//   - Requires (K & 255) == 0 and 16B-aligned a_scale / w_scale (even k_tiles).
+//   - Warpgroup 0 (128 threads) drops to 24 regs; only tid==0 issues 3D-TMA
+//     loads -> 1 mbarrier arrival per stage (down from 129) and zero cp.async!
+//   - Warpgroups 1-2 (256 consumer threads) get 240 regs -> 0 spills on TM=128.
+//   - Terms=2 loads both A planes + A scales in the SAME pipeline stage so
+//     consumer warps load B codes & B scales ONCE and reuse them for both terms!
+//   - Caches expert_offsets[0..num_experts] in SMEM when num_experts < 512.
+// ---------------------------------------------------------------------------
+template <
+    int TileM,
+    int EpilogueMode,
+    typename Policy = MmaPolicyNvFp4,
+    int Terms = 1>
+__global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_kernel(
+    const __grid_constant__ NvFp4TmaDesc a_code_desc,
+    const __grid_constant__ NvFp4TmaDesc a_code_desc_32,
+    const __grid_constant__ NvFp4TmaDesc a_code_desc_64,
+    const __grid_constant__ NvFp4TmaDesc a_scale_desc,
+    const __grid_constant__ NvFp4TmaDesc a_scale_desc_32,
+    const __grid_constant__ NvFp4TmaDesc a_scale_desc_64,
+    const __grid_constant__ NvFp4TmaDesc w_code_desc,
+    const __grid_constant__ NvFp4TmaDesc w_scale_desc,
+    const float* __restrict__ a_gs,
+    const float* __restrict__ w_gs,
+    const int32_t* __restrict__ expert_offsets,
+    const int32_t* __restrict__ token_ids,
+    const float* __restrict__ routing_weights,
+    __nv_bfloat16* __restrict__ out,
+    int num_experts,
+    int M_total,
+    int N,
+    int K,
+    int w_groups,
+    float act_p0 = 0.0f,
+    float act_p1 = 0.0f)
+{
+    static_assert(Terms == 1 || Terms == 2, "Terms must be 1 or 2");
+    static_assert(Policy::kWsStagesPerTma == 2, "dp_fast_kernel expects NVFP4 (2 stages per 16B TMA)");
+    constexpr int kNS = (Terms == 2 && TileM == 128) ? 2 : 3;
+    constexpr int kTileN = 256;
+    constexpr int kCH = 128;
+    constexpr int kProdThreads = 128;
+    constexpr int kMPerWarp = TileM / 32;  // 1 for 32, 2 for 64, 4 for 128
+    constexpr bool kFused = (EpilogueMode == 1 || EpilogueMode == 3 || EpilogueMode == 4);
+    constexpr int kScaleBytesStage = Policy::kScaleBytesPerStage128;  // 8
+
+    const int n_tiles = (N + kTileN - 1) / kTileN;
+    const int k_tiles = K >> Policy::kStageKShift;
+    const int P_dp = static_cast<int>(gridDim.x);
+    const int cta = static_cast<int>(blockIdx.x);
+    if (num_experts <= 0 || n_tiles <= 0 || k_tiles <= 0 || cta >= P_dp) {
+        arbi_pdl_wait();
+        arbi_pdl_release();
+        return;
+    }
+
+    extern __shared__ __align__(128) uint8_t shared_bytes[];
+    auto& sh = *reinterpret_cast<NvFp4TmaMoeDpShared<TileM, kNS, Terms>*>(shared_bytes);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    constexpr int kNumWarps = 12;
+
+    if (tid == 0) {
+        #pragma unroll
+        for (int s = 0; s < kNS; ++s) {
+            tma_mbar_init(&sh.full[s], 1);
+            tma_mbar_init(&sh.empty[s], 8);
+        }
+#if ARBI_STREAMK_HAS_NVFP4_MMA
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
+    }
+    arbi_pdl_wait();
+
+    const bool use_smem_eoff = (num_experts < kMoeSmemMaxExperts);
+    if (use_smem_eoff) {
+        for (int e = tid; e <= num_experts; e += 384) {
+            sh.s_eoff[e] = expert_offsets[e];
+        }
+    }
+    long long my_m_tiles = 0;
+    for (int e = tid; e < num_experts; e += 384) {
+        const int tok_cnt = expert_offsets[e + 1] - expert_offsets[e];
+        if (tok_cnt > 0) {
+            my_m_tiles += (tok_cnt + TileM - 1) / TileM;
+        }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        my_m_tiles += __shfl_xor_sync(0xffffffffu, my_m_tiles, o);
+    }
+    if (lane == 0) {
+        sh.s_wsum[warp] = my_m_tiles;
+    }
+    __syncthreads();
+
+    int total_m_tiles = 0;
+    #pragma unroll
+    for (int w_i = 0; w_i < kNumWarps; ++w_i) {
+        total_m_tiles += static_cast<int>(sh.s_wsum[w_i]);
+    }
+    const int total_units_i = total_m_tiles * n_tiles;
+    if (total_units_i <= 0) {
+        arbi_pdl_release();
+        return;
+    }
+
+    const int32_t* eoff_ptr = use_smem_eoff ? sh.s_eoff : expert_offsets;
+    const int pair = kFused ? (N >> 1) : kCH;
+    const int half2 = kFused ? pair : kCH;
+
+    auto advance_expert = [&](int& e_cur, int& e_u0, int& e_u1, int& t_off, int& t_cnt,
+                              int target_u) {
+        while (target_u >= e_u1) {
+            e_u0 = e_u1;
+            ++e_cur;
+            t_off = eoff_ptr[e_cur];
+            t_cnt = eoff_ptr[e_cur + 1] - t_off;
+            if (t_cnt > 0) {
+                e_u1 += ((t_cnt + TileM - 1) / TileM) * n_tiles;
+            }
+        }
+    };
+
+    if (tid < kProdThreads) {
+#if ARBI_STREAMK_HAS_NVFP4_MMA
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 24;" ::: "memory");
+#endif
+        if (tid != 0) {
+            return;
+        }
+        const CUtensorMap* ac_map = reinterpret_cast<const CUtensorMap*>(&a_code_desc);
+        const CUtensorMap* ac_map_32 = reinterpret_cast<const CUtensorMap*>(&a_code_desc_32);
+        const CUtensorMap* ac_map_64 = reinterpret_cast<const CUtensorMap*>(&a_code_desc_64);
+        const CUtensorMap* as_map = reinterpret_cast<const CUtensorMap*>(&a_scale_desc);
+        const CUtensorMap* as_map_32 = reinterpret_cast<const CUtensorMap*>(&a_scale_desc_32);
+        const CUtensorMap* as_map_64 = reinterpret_cast<const CUtensorMap*>(&a_scale_desc_64);
+        const CUtensorMap* wc_map = reinterpret_cast<const CUtensorMap*>(&w_code_desc);
+        const CUtensorMap* ws_map = reinterpret_cast<const CUtensorMap*>(&w_scale_desc);
+        int g_ks = 0;
+        int e_cur = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
+
+        for (int u = cta; u < total_units_i; u += P_dp) {
+            advance_expert(e_cur, e_u0, e_u1, t_off, t_cnt, u);
+            const int local_u = u - e_u0;
+            const int m_tile = local_u / n_tiles;
+            const int n_tile = local_u % n_tiles;
+            const int m_start = m_tile * TileM;
+            const int m_valid = (m_start + TileM < t_cnt) ? TileM : (t_cnt - m_start);
+            const int row_base = t_off + m_start;
+            const int n0 = kFused ? (n_tile * kCH) : (n_tile * kTileN);
+
+            const bool use_a32 = (TileM > 32) && (m_valid <= 32);
+            const bool use_a64 = (TileM == 128) && (!use_a32) && (m_valid <= 64);
+            const CUtensorMap* ac_use = use_a32 ? ac_map_32 : (use_a64 ? ac_map_64 : ac_map);
+            const CUtensorMap* as_use = use_a32 ? as_map_32 : (use_a64 ? as_map_64 : as_map);
+            const uint32_t tx_a = use_a32 ? (32u * 64u)
+                                          : (use_a64 ? (64u * 64u)
+                                                     : static_cast<uint32_t>(TileM * 64));
+            const uint32_t tx_as = use_a32 ? (32u * 16u)
+                                           : (use_a64 ? (64u * 16u)
+                                                      : static_cast<uint32_t>(TileM * 16));
+
+            #pragma unroll 1
+            for (int ks = 0; ks < k_tiles; ++ks) {
+                const int stage = (kNS == 2) ? (g_ks & 1) : (g_ks % 3);
+                const uint32_t phase = 1u ^ (((kNS == 2) ? (g_ks >> 1) : (g_ks / 3)) & 1u);
+                tma_mbar_wait(&sh.empty[stage], phase);
+
+                const bool load_sc = ((ks & 1) == 0);
+                const int sc_slot = (kNS == 2) ? ((g_ks >> 1) & 1) : ((g_ks >> 1) % 3);
+
+                constexpr uint32_t kTxBCode = 2u * 128u * 64u;
+                constexpr uint32_t kTxBScale = 2u * 128u * 16u;
+                tma_mbar_expect_tx(
+                    &sh.full[stage],
+                    static_cast<uint32_t>(Terms) * tx_a + kTxBCode +
+                        (load_sc ? (static_cast<uint32_t>(Terms) * tx_as + kTxBScale) : 0u));
+
+                #pragma unroll
+                for (int t = 0; t < Terms; ++t) {
+                    tma_load_3d(
+                        sh.a_codes[stage] + t * (TileM * 64), ac_use, ks * 64, row_base, t,
+                        &sh.full[stage]);
+                }
+                tma_load_3d(sh.b_codes[stage], wc_map, ks * 64, n0, e_cur, &sh.full[stage]);
+                tma_load_3d(
+                    sh.b_codes[stage] + 128 * 64, wc_map, ks * 64, n0 + half2, e_cur,
+                    &sh.full[stage]);
+
+                if (load_sc) {
+                    const int c0_sc = ks * kScaleBytesStage;
+                    #pragma unroll
+                    for (int t = 0; t < Terms; ++t) {
+                        tma_load_3d(
+                            sh.a_scales[sc_slot] + t * (TileM * 16), as_use, c0_sc, row_base, t,
+                            &sh.full[stage]);
+                    }
+                    tma_load_3d(
+                        sh.b_scales[sc_slot], ws_map, c0_sc, n0, e_cur, &sh.full[stage]);
+                    tma_load_3d(
+                        sh.b_scales[sc_slot] + 128 * 16, ws_map, c0_sc, n0 + half2, e_cur,
+                        &sh.full[stage]);
+                }
+                ++g_ks;
+            }
+        }
+        arbi_pdl_release();
+        return;
+    }
+
+#if ARBI_STREAMK_HAS_NVFP4_MMA
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 240;" ::: "memory");
+#endif
+    const int ct = tid - kProdThreads;
+    const int c_lane = ct & 31;
+    const int c_warp = ct >> 5;
+    const int warp_m = c_warp >> 2;
+    const int warp_n = c_warp & 3;
+    const int g = c_lane >> 2;
+    const int mi = c_lane >> 3;
+    const int ri = c_lane & 7;
+    const int la_chunk = mi >> 1;
+    const int lb_off = ((mi >> 1) << 3) + ri;
+
+    int b_base[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        b_base[p] = kFused ? ((p < 2 ? 0 : 128) + warp_n * 32 + (p & 1) * 16)
+                           : (warp_n * 64 + p * 16);
+    }
+    uint32_t b_off[2];
+    #pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        b_off[s] = static_cast<uint32_t>(nvfp4_swz(lb_off, 2 * s + (mi & 1)) << 4);
+    }
+
+    int g_ks = 0;
+    int e_cur = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
+
+    for (int u = cta; u < total_units_i; u += P_dp) {
+        advance_expert(e_cur, e_u0, e_u1, t_off, t_cnt, u);
+        const int local_u = u - e_u0;
+        const int m_tile = local_u / n_tiles;
+        const int n_tile = local_u % n_tiles;
+        const int m_start = m_tile * TileM;
+        const int m_valid = (m_start + TileM < t_cnt) ? TileM : (t_cnt - m_start);
+        const int n0 = kFused ? (n_tile * kCH) : (n_tile * kTileN);
+
+        int eff_m_lim = kMPerWarp;
+        if constexpr (TileM > 32) {
+            if (m_valid <= 32) {
+                eff_m_lim = 1;
+            } else if constexpr (TileM == 128) {
+                if (m_valid <= 64) {
+                    eff_m_lim = 2;
+                }
+            }
+        }
+        const int eff_m0 = warp_m * (eff_m_lim * 16);
+        const int la_row = eff_m0 + ri + ((mi & 1) << 3);
+        const int sfa_row = eff_m0 + g + ((c_lane & 1) << 3);
+        uint32_t a_off[2];
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            a_off[s] = static_cast<uint32_t>(nvfp4_swz(la_row, 2 * s + la_chunk) << 4);
+        }
+
+        float acc[kMPerWarp][8][4];
+        #pragma unroll
+        for (int m_i = 0; m_i < kMPerWarp; ++m_i) {
+            #pragma unroll
+            for (int nb = 0; nb < 8; ++nb) {
+                acc[m_i][nb][0] = 0.0f;
+                acc[m_i][nb][1] = 0.0f;
+                acc[m_i][nb][2] = 0.0f;
+                acc[m_i][nb][3] = 0.0f;
+            }
+        }
+        int live_cnt = (m_valid - eff_m0 + 15) >> 4;
+        if (live_cnt > eff_m_lim) {
+            live_cnt = eff_m_lim;
+        }
+        const int warp_col0 = kFused ? (n0 + warp_n * 32) : (n0 + warp_n * 64);
+        if (live_cnt < 0 || warp_col0 >= (kFused ? pair : N)) {
+            live_cnt = 0;
+        }
+        if (live_cnt == 0) {
+            #pragma unroll 1
+            for (int ks = 0; ks < k_tiles; ++ks) {
+                const int stage = (kNS == 2) ? (g_ks & 1) : (g_ks % 3);
+                const uint32_t phase = ((kNS == 2) ? (g_ks >> 1) : (g_ks / 3)) & 1u;
+                tma_mbar_wait(&sh.full[stage], phase);
+                tma_fence_async_reads();
+                __syncwarp();
+                if (c_lane == 0) {
+                    tma_mbar_arrive(&sh.empty[stage]);
+                }
+                ++g_ks;
+            }
+        } else {
+            const auto run_live = [&](const auto lm_tag) {
+                constexpr int kLM = decltype(lm_tag)::value;
+                #pragma unroll 1
+                for (int ks = 0; ks < k_tiles; ++ks) {
+                    const int stage = (kNS == 2) ? (g_ks & 1) : (g_ks % 3);
+                    const uint32_t phase = ((kNS == 2) ? (g_ks >> 1) : (g_ks / 3)) & 1u;
+                    const int sc_slot = (kNS == 2) ? ((g_ks >> 1) & 1) : ((g_ks >> 1) % 3);
+                    const int sc_half = (ks & 1) * kScaleBytesStage;
+                    tma_mbar_wait(&sh.full[stage], phase);
+
+                    const uint32_t a_base = smem_u32addr(sh.a_codes[stage]);
+                    const uint32_t b_base_sm = smem_u32addr(sh.b_codes[stage]);
+                    const uint8_t* bs_sc = sh.b_scales[sc_slot] + sc_half;
+                    const uint8_t* as_sc = sh.a_scales[sc_slot] + sc_half;
+
+                    #pragma unroll
+                    for (int s = 0; s < 2; ++s) {
+                        uint32_t bf[4][4];
+                        uint32_t sfb0[4], sfb1[4];
+                        #pragma unroll
+                        for (int p = 0; p < 4; ++p) {
+                            nvfp4_ldmatrix_x4_u32(
+                                bf[p], b_base_sm + b_off[s] + b_base[p] * 64);
+                            sfb0[p] = Policy::load_scale_step(bs_sc + (b_base[p] + g) * 16, s);
+                            sfb1[p] = Policy::load_scale_step(bs_sc + (b_base[p] + 8 + g) * 16, s);
+                        }
+                        #pragma unroll
+                        for (int t = 0; t < Terms; ++t) {
+                            const uint32_t a_base_t = a_base + t * (TileM * 64);
+                            const uint8_t* as_sc_t = as_sc + t * (TileM * 16);
+                            #pragma unroll
+                            for (int m_i = 0; m_i < kLM; ++m_i) {
+                                uint32_t af[4];
+                                nvfp4_ldmatrix_x4_u32(af, a_base_t + a_off[s] + m_i * 16 * 64);
+                                const uint32_t sfa_s = Policy::load_scale_step(
+                                    as_sc_t + (sfa_row + m_i * 16) * 16, s);
+                                #pragma unroll
+                                for (int p = 0; p < 4; ++p) {
+                                    Policy::mma_inplace(
+                                        acc[m_i][2 * p], af, bf[p][0], bf[p][1], sfa_s, sfb0[p]);
+                                    Policy::mma_inplace(
+                                        acc[m_i][2 * p + 1], af, bf[p][2], bf[p][3], sfa_s,
+                                        sfb1[p]);
+                                }
+                            }
+                        }
+                    }
+                    tma_fence_async_reads();
+                    __syncwarp();
+                    if (c_lane == 0) {
+                        tma_mbar_arrive(&sh.empty[stage]);
+                    }
+                    ++g_ks;
+                }
+            };
+            tma_with_live<kMPerWarp>(live_cnt, run_live);
+        }
+
+        if (u + P_dp >= total_units_i) {
+            arbi_pdl_release();
+        }
+        const int n_start = n_tile * kTileN;
+        const MoeUnit unit{
+            e_cur, t_off, t_cnt, m_tile, n_tile, m_start, m_start + m_valid,
+            n_start, (n_start + kTileN < N) ? (n_start + kTileN) : N};
+        if constexpr (EpilogueMode == 0) {
+            RegStoreBf16Epilogue<TileM, kTileN, 2, 4> ep{
+                out, a_gs, w_gs, nullptr, N, M_total, w_groups, 0, 1.0f};
+            ep(unit, acc, ct, eff_m0, eff_m_lim);
+        } else if constexpr (EpilogueMode == 1) {
+            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false> ep{
+                out, a_gs, w_gs, N >> 1, w_groups};
+            ep(unit, acc, ct, eff_m0, eff_m_lim);
+        } else if constexpr (EpilogueMode == 3) {
+            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, true> ep{
+                out, a_gs, w_gs, N >> 1, w_groups, act_p0, act_p1};
+            ep(unit, acc, ct, eff_m0, eff_m_lim);
+        } else if constexpr (EpilogueMode == 4) {
+            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false, float> ep{
+                reinterpret_cast<float*>(out), a_gs, w_gs, N >> 1, w_groups};
+            ep(unit, acc, ct, eff_m0, eff_m_lim);
+        } else if constexpr (EpilogueMode == 5) {
+            RegClampedRelu2Bf16Epilogue<TileM, kTileN, 2, 4> ep{
+                out, a_gs, w_gs, N, M_total, w_groups, act_p0};
+            ep(unit, acc, ct, eff_m0, eff_m_lim);
+        } else if constexpr (EpilogueMode == 6) {
+            RegClampedRelu2MxFp8Epilogue<TileM, kTileN, 2, 4> ep{
+                reinterpret_cast<uint8_t*>(out),
+                const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(routing_weights)),
+                a_gs, w_gs, N, M_total, w_groups, act_p0};
+            ep(unit, acc, ct, eff_m0, eff_m_lim);
+        } else {
+            RegWeightedScatterAddBf16Epilogue<TileM, kTileN, 2, 4> ep{
+                out, a_gs, w_gs, token_ids, routing_weights, N, w_groups};
+            ep(unit, acc, ct, eff_m0, eff_m_lim);
+        }
+    }
+    if (cta >= total_units_i) {
+        arbi_pdl_release();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Blackwell sm_120a 3D-TMA + Warp-Specialized Persistent Grouped-MoE Kernel
 // (TileM in {32, 64, 128}, TileN=256, TileK=128, 384 threads, zero host syncs!)
 // Features:
