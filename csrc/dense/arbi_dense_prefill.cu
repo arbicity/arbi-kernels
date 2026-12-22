@@ -110,7 +110,8 @@ static void launch_trellis_prefill_256(
     const int grid_m = (M + tp::kTileM - 1) / tp::kTileM;
     const int grid_n = (N + tp::kTileN - 1) / tp::kTileN;
     if (plan.dp_tiles > 0) {
-        if constexpr (tp::dp_fits<R_BITS, ACT>()) {
+        const int max_smem_optin = _cached_trellis_max_smem_optin(dev);
+        if (tp::dp_fits<R_BITS, ACT>(max_smem_optin)) {
             constexpr int smem = tp::dp_smem_bytes<R_BITS>();
             auto kernel = tp::gemm_dp_kernel<R_BITS, DUAL_HAD, CODEBOOK, ACT, OutT>;
             _ensure_trellis_smem(kernel, dev, smem);
@@ -188,12 +189,13 @@ static int trellis_scale_group(const at::Tensor& a_scale, int M, int K)
     return K / rows;
 }
 
-static bool trellis_group_dp_fits(int r_bits, int group)
+static bool trellis_group_dp_fits(int r_bits, int group, int max_smem_optin)
 {
     namespace tp = trellis_prefill;
     bool fits = true;
     DISPATCH_TRELLIS_R(r_bits, {
-        fits = group == 64 ? tp::dp_fits<R_BITS, tp::kActB64>() : tp::dp_fits<R_BITS, tp::kActB32>();
+        fits = group == 64 ? tp::dp_fits<R_BITS, tp::kActB64>(max_smem_optin)
+                           : tp::dp_fits<R_BITS, tp::kActB32>(max_smem_optin);
     });
     return fits;
 }
@@ -310,7 +312,9 @@ static void streamk_arbi_dense_trellis_zerodrain_impl(
     TrellisPrefillPlan plan = plan_trellis_prefill(
         M, N, K, static_cast<int>(codebook_id), sm_count, max_slots_256,
         max_slots >= std::min(wave_ctas, total_work), block_wide);
-    if (block_wide && group < 128 && plan.dp_tiles > 0 && !trellis_group_dp_fits(static_cast<int>(r_bits), group)) {
+    const int max_smem_optin = _cached_trellis_max_smem_optin(dev);
+    if (block_wide && group < 128 && plan.dp_tiles > 0 &&
+        !trellis_group_dp_fits(static_cast<int>(r_bits), group, max_smem_optin)) {
         plan.dp_tiles = 0;
         plan.sk_ctas = std::max(1, std::min(sm_count, max_slots_256));
     }

@@ -11,6 +11,8 @@
 #include <torch/library.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -149,27 +151,34 @@ inline void gpu_assert(cudaError_t code, const char* file, int line) {
 }
 #define AK_CUDA_CHECK(ans) gpu_assert((ans), __FILE__, __LINE__)
 
+constexpr int kMaxCachedDevices = 32;
+constexpr int kMaxOccSlots = 384;
+
 int cached_num_sms(int device) {
-    static std::mutex mtx;
-    static std::map<int, int> cache;
-    std::lock_guard<std::mutex> lock(mtx);
-    auto it = cache.find(device);
-    if (it != cache.end()) return it->second;
+    static std::atomic<int> cache[kMaxCachedDevices]{};
+    if (device >= 0 && device < kMaxCachedDevices) {
+        int n = cache[device].load(std::memory_order_relaxed);
+        if (n > 0) return n;
+        AK_CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, device));
+        cache[device].store(n, std::memory_order_relaxed);
+        return n;
+    }
     int n = 0;
     AK_CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, device));
-    cache[device] = n;
     return n;
 }
 
 int cached_cc_major(int device) {
-    static std::mutex mtx;
-    static std::map<int, int> cache;
-    std::lock_guard<std::mutex> lock(mtx);
-    auto it = cache.find(device);
-    if (it != cache.end()) return it->second;
+    static std::atomic<int> cache[kMaxCachedDevices]{};
+    if (device >= 0 && device < kMaxCachedDevices) {
+        int major = cache[device].load(std::memory_order_relaxed);
+        if (major > 0) return major;
+        AK_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+        cache[device].store(major, std::memory_order_relaxed);
+        return major;
+    }
     int major = 0;
     AK_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
-    cache[device] = major;
     return major;
 }
 
@@ -410,19 +419,31 @@ void* exl3_kernel_f(int r2, int cb) {
     }
 }
 
-int occupancy(void* kernel, int device) {
-    static std::mutex mtx;
-    static std::map<std::pair<void*, int>, int> cache;
-    std::lock_guard<std::mutex> lock(mtx);
-    auto key = std::make_pair(kernel, device);
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
+inline int arbi_occ_slot(int kind, int R, int cb) {
+    if (kind < 0 || kind >= 4 || R < 6 || R > 10 || cb < 0 || cb >= 8) return -1;
+    return (kind * 5 + (R - 6)) * 8 + cb;
+}
+
+inline int exl3_occ_slot(int kind, int r2, int cb) {
+    if (kind < 0 || kind >= 3 || r2 < 0 || r2 > 16 || cb < 0 || cb >= 4) return -1;
+    return 160 + (kind * 17 + r2) * 4 + cb;
+}
+
+int occupancy(void* kernel, int device, int slot = -1) {
+    static std::atomic<int> cache[kMaxCachedDevices][kMaxOccSlots]{};
+    if (device >= 0 && device < kMaxCachedDevices && slot >= 0 && slot < kMaxOccSlots) {
+        int n = cache[device][slot].load(std::memory_order_relaxed);
+        if (n > 0) return n;
+        AK_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &n, kernel, arbi_moe_decode_ns::THREADS, arbi_moe_decode_ns::SMEM_BYTES));
+        n = std::max(n, 1);
+        cache[device][slot].store(n, std::memory_order_relaxed);
+        return n;
+    }
     int n = 0;
     AK_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &n, kernel, arbi_moe_decode_ns::THREADS, arbi_moe_decode_ns::SMEM_BYTES));
-    n = std::max(n, 1);
-    cache[key] = n;
-    return n;
+    return std::max(n, 1);
 }
 
 int env_int(const char* name, int dflt) {
@@ -434,19 +455,34 @@ struct Plan {
     int ks_a, ks_b, grid_a, grid_b;
 };
 
-int maxc_b() { return env_int("ARBI_MOE_DECODE_MAXC_B", MOE_COOP2_MAX_DOWN_CHUNKS); }
+int maxc_b() {
+    static const int v = env_int("ARBI_MOE_DECODE_MAXC_B", MOE_COOP2_MAX_DOWN_CHUNKS);
+    return v;
+}
+
+int decode_fill_env() {
+    static const int v = env_int("ARBI_MOE_DECODE_FILL", -1);
+    return v;
+}
+
+int decode_fused_env() {
+    static const int v = env_int("ARBI_MOE_DECODE_FUSED", -1);
+    return v;
+}
 
 Plan build_plan(int bsz, int topk, int Hi, int I, int Ho, bool gated, int cap_a, int cap_b,
-                int device, void* ka, void* kb, int ks_a_req, int ks_b_req) {
+                int device, void* ka, void* kb, int ks_a_req, int ks_b_req,
+                int slot_a = -1, int slot_b = -1) {
     using namespace arbi_moe_decode_ns;
     const int slots = bsz * topk;
     const int nproj = gated ? 2 : 1;
     const int cg_a = AK_CEIL_DIV(I, GCOLS);
     const int cg_b = AK_CEIL_DIV(Ho, GCOLS);
     const int sms = cached_num_sms(device);
-    const int fill_pct = env_int("ARBI_MOE_DECODE_FILL", 100);
-    const int fill_a = std::max(1, sms * occupancy(ka, device) * fill_pct / 100);
-    const int fill_b = std::max(1, sms * occupancy(kb, device) * fill_pct / 100);
+    const int fill_env = decode_fill_env();
+    const int fill_pct = fill_env >= 0 ? fill_env : 100;
+    const int fill_a = std::max(1, sms * occupancy(ka, device, slot_a) * fill_pct / 100);
+    const int fill_b = std::max(1, sms * occupancy(kb, device, slot_b) * fill_pct / 100);
     const int ca = Hi / KC;
     const int cbk = I / KC;
     const int kcap_a = std::max(1, std::min(ca, cap_a / slots));
@@ -454,20 +490,40 @@ Plan build_plan(int bsz, int topk, int Hi, int I, int Ho, bool gated, int cap_a,
     Plan pl;
     pl.grid_a = std::min(fill_a, slots * nproj * cg_a * kcap_a);
     pl.grid_b = std::min(fill_b, slots * cg_b * kcap_b);
-    const int fa = ks_a_req > 0 ? ks_a_req : env_int("ARBI_MOE_DECODE_KSA", 0);
-    const int fb = ks_b_req > 0 ? ks_b_req : env_int("ARBI_MOE_DECODE_KSB", 0);
+    static const int ksa_env = env_int("ARBI_MOE_DECODE_KSA", 0);
+    static const int ksb_env = env_int("ARBI_MOE_DECODE_KSB", 0);
+    const int fa = ks_a_req > 0 ? ks_a_req : ksa_env;
+    const int fb = ks_b_req > 0 ? ks_b_req : ksb_env;
     pl.ks_a = fa > 0 ? std::min(fa, kcap_a) : 0;
     pl.ks_b = fb > 0 ? std::min(fb, kcap_b) : 0;
     return pl;
 }
 
 bool kernel_waits_cached(void* kernel) {
-    static std::mutex mtx;
-    static std::map<void*, bool> cache;
-    std::lock_guard<std::mutex> lock(mtx);
-    auto it = cache.find(kernel);
-    if (it == cache.end()) it = cache.emplace(kernel, ::arbi_pdl::kernel_waits(kernel)).first;
-    return it->second;
+    constexpr size_t kTableSize = 256;
+    static std::atomic<uintptr_t> keys[kTableSize]{};
+    static std::atomic<int8_t> vals[kTableSize]{};
+    const uintptr_t k = reinterpret_cast<uintptr_t>(kernel);
+    if (k == 0) return false;
+    size_t idx = (k >> 4) & (kTableSize - 1);
+    for (size_t probe = 0; probe < kTableSize; ++probe) {
+        const size_t slot = (idx + probe) & (kTableSize - 1);
+        const uintptr_t existing = keys[slot].load(std::memory_order_acquire);
+        if (existing == k) {
+            const int8_t v = vals[slot].load(std::memory_order_acquire);
+            if (v != 0) return v == 2;
+            break;
+        }
+        if (existing == 0) {
+            const bool waits = ::arbi_pdl::kernel_waits(kernel);
+            uintptr_t expected = 0;
+            if (keys[slot].compare_exchange_strong(expected, k, std::memory_order_acq_rel)) {
+                vals[slot].store(waits ? 2 : 1, std::memory_order_release);
+            }
+            return waits;
+        }
+    }
+    return ::arbi_pdl::kernel_waits(kernel);
 }
 
 void launch_coop(bool pdl, void* kernel, int grid, cudaStream_t stream, const MoeCoop2Params& p) {
@@ -594,7 +650,8 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
                 "arbi_moe_decode: partial-sum scratch smaller than step slots");
 
     const Plan pl = build_plan(p.bsz, p.topk, p.Hi, p.I, p.Ho, gated, p.cap_a, p.cap_b, device,
-                               ka, kb, static_cast<int>(ks_a), static_cast<int>(ks_b));
+                               ka, kb, static_cast<int>(ks_a), static_cast<int>(ks_b),
+                               arbi_occ_slot(0, r_gu, cb), arbi_occ_slot(1, rd, cb));
     p.ks_a = pl.ks_a;
     p.ks_b = pl.ks_b;
     p.cg_a = AK_CEIL_DIV(p.I, GCOLS);
@@ -796,7 +853,7 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
 
             const int nk_a = p.Hi >> 7;
             const int base_a_raw = p.slots * nproj * (p.I >> 7);
-            const int ksa_override = env_int("ARBI_MOE_T1_GRP_KSA", 0);
+            static const int ksa_override = env_int("ARBI_MOE_T1_GRP_KSA", 0);
             const int t1_ksa = (ksa_override > 0 && (nk_a % ksa_override) == 0)
                                    ? ksa_override
                                    : pick_divisor(nk_a, base_a_raw, max_grid);
@@ -889,22 +946,25 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
     }
 
     const bool full_ctr = ctr.numel() >= exl3_moe_coop2_ctr_len(slots_cap, p.I, p.Ho);
-    const bool fused = r_gu == rd &&
-                       env_int("ARBI_MOE_DECODE_FUSED", two_launch_req ? 0 : 1) != 0 &&
-                       full_ctr && p.cg_a <= 32 && p.out_half == nullptr;
+    const int fused_env = decode_fused_env();
+    const bool fused_cfg = fused_env >= 0 ? (fused_env != 0) : !two_launch_req;
+    const bool fused = r_gu == rd && fused_cfg && full_ctr && p.cg_a <= 32 && p.out_half == nullptr;
     if (fused) {
         const bool is_q4 =
             p.gated && p.act_auto && p.x_bf16 && p.rw_bf16 && p.min_expert == -1 &&
             p.max_expert == -1 && p.H == 2048 && p.H_out == 2048 && p.x_stride == 2048 &&
             p.out_stride == 2048 && p.Hi == 2048 && p.Ho == 2048 && p.I == 512 &&
             p.n_local == 256 && p.topk == 8 && p.act == MOE_COOP2_ACT_SILU;
-        void* kf = (is_q4 && kernel_fq4(r_gu, cb) != nullptr) ? kernel_fq4(r_gu, cb) : kernel_f(r_gu, cb);
+        const bool use_fq4 = is_q4 && kernel_fq4(r_gu, cb) != nullptr;
+        void* kf = use_fq4 ? kernel_fq4(r_gu, cb) : kernel_f(r_gu, cb);
+        const int slot_f = arbi_occ_slot(use_fq4 ? 3 : 2, r_gu, cb);
         p.fctr = p.ctr_b + p.ctr_b_len;
         const int default_fill = p.slots >= 32 ? 100 : 80;
-        const int fill_pct = env_int(
-            "ARBI_MOE_DECODE_FILL",
-            fill_pct_req > 0 ? static_cast<int>(fill_pct_req) : default_fill);
-        const int fill = std::max(1, cached_num_sms(device) * occupancy(kf, device) * fill_pct / 100);
+        const int fill_env = decode_fill_env();
+        const int fill_pct =
+            fill_env >= 0 ? fill_env : (fill_pct_req > 0 ? static_cast<int>(fill_pct_req) : default_fill);
+        const int fill =
+            std::max(1, cached_num_sms(device) * occupancy(kf, device, slot_f) * fill_pct / 100);
         const int ca = p.Hi / KC;
         const int cbk = p.I / KC;
         const int max_units =
@@ -1011,7 +1071,8 @@ void exl3_moe_decode(
                 "exl3_moe_decode: partial-sum scratch smaller than step slots");
 
     const Plan pl = build_plan(p.bsz, p.topk, p.Hi, p.I, p.Ho, gated, p.cap_a, p.cap_b, device,
-                               ka, kb, static_cast<int>(ks_a), static_cast<int>(ks_b));
+                               ka, kb, static_cast<int>(ks_a), static_cast<int>(ks_b),
+                               exl3_occ_slot(0, r2_gu, cb), exl3_occ_slot(1, r2_dn, cb));
     p.ks_a = pl.ks_a;
     p.ks_b = pl.ks_b;
     p.cg_a = AK_CEIL_DIV(p.I, GCOLS);
@@ -1043,15 +1104,19 @@ void exl3_moe_decode(
     }
 
     const bool full_ctr = ctr.numel() >= exl3_moe_coop2_ctr_len(slots_cap, p.I, p.Ho);
-    const bool fused = r2_gu == r2_dn &&
-                       env_int("ARBI_MOE_DECODE_FUSED", two_launch_req ? 0 : 1) != 0 &&
-                       full_ctr && p.cg_a <= 32 && p.out_half == nullptr;
+    const int fused_env = decode_fused_env();
+    const bool fused_cfg = fused_env >= 0 ? (fused_env != 0) : !two_launch_req;
+    const bool fused =
+        r2_gu == r2_dn && fused_cfg && full_ctr && p.cg_a <= 32 && p.out_half == nullptr;
     if (fused) {
         void* kf = exl3_kernel_f(r2_gu, cb);
+        const int slot_f = exl3_occ_slot(2, r2_gu, cb);
         p.fctr = p.ctr_b + p.ctr_b_len;
+        const int fill_env = decode_fill_env();
         const int fill_pct =
-            env_int("ARBI_MOE_DECODE_FILL", fill_pct_req > 0 ? static_cast<int>(fill_pct_req) : 80);
-        const int fill = std::max(1, cached_num_sms(device) * occupancy(kf, device) * fill_pct / 100);
+            fill_env >= 0 ? fill_env : (fill_pct_req > 0 ? static_cast<int>(fill_pct_req) : 80);
+        const int fill =
+            std::max(1, cached_num_sms(device) * occupancy(kf, device, slot_f) * fill_pct / 100);
         const int ca = p.Hi / KC;
         const int cbk = p.I / KC;
         const int max_units =
