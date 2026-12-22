@@ -73,7 +73,9 @@ _EXTENSION_SOURCES: tuple[str, ...] = (
     "csrc/moe/nvfp4/mxfp8_w8a16_moe_bind.cu",
     # Engine 6: GGUF grouped-MoE transposed Stream-K decode
     "csrc/moe/gguf/gguf_moe_bind.cu",
-    # Engine 7: Unified WeightFormat BF16/FP16 & FP8 E4M3FN Fused MoE (decode + prefill)
+    # Engine 7: First-party Mamba-2 SSD decode & multi-step verify scan
+    "csrc/mamba2/arbi_mamba2_decode.cu",
+    # Engine 8: Unified WeightFormat BF16/FP16 & FP8 E4M3FN Fused MoE (decode + prefill)
     "csrc/moe/wf_moe_bind.cu",
 )
 
