@@ -76,7 +76,14 @@ jobs:
             printf '%s\n' \
               '#include <cmath>' \
               '#include <cstdint>' \
+              '#include <cuda_fp16.h>' \
               'unsigned int __byte_perm(unsigned int, unsigned int, unsigned int);' \
+              'int __dp4a(int, int, int);' \
+              'unsigned int __dp4a(unsigned int, unsigned int, unsigned int);' \
+              '__half __hfma(__half, __half, __half);' \
+              '__half2 __hfma2(__half2, __half2, __half2);' \
+              'unsigned int __shfl_sync(unsigned int, unsigned int, int, int = 32);' \
+              'int __shfl_sync(unsigned int, int, int, int = 32);' \
               'float __shfl_xor_sync(unsigned int, float, int, int = 32);' \
               'float __fmul_rn(float, float);' \
               'float __fmaf_rn(float, float, float);' \
