@@ -137,6 +137,174 @@ def test_nvfp4_w4a16_moe_decode_gpu_parity(m_tokens: int) -> None:
     assert cos > 0.9998, f"NVFP4 W4A16 MoE M={m_tokens}: cos={cos:.6f}"
 
 
+@pytest.mark.parametrize("m_tokens", [1, 2])
+@pytest.mark.parametrize("scale_mode", ["row", "block128", "tensor", "f16"])
+@pytest.mark.parametrize("with_gate", [False, True])
+def test_nvfp4_w4a16_moe_decode_fused_shared_fp8_and_balanced_down(
+    m_tokens: int, scale_mode: str, with_gate: bool
+) -> None:
+    """Verify balanced sm_count down_combine (H=2048) + FP8/FP16 fused shared_expert parity."""
+    ops = _require_ops()
+    dev = torch.device("cuda")
+    rng = np.random.default_rng(4000 + m_tokens * 17 + (1 if with_gate else 0))
+    n_exp, top_k, hidden, inter, sh_inter = 4, 2, 2048, 512, 512
+    slots = m_tokens * top_k
+
+    w13_code = rng.integers(0, 256, size=(n_exp, 2 * inter, hidden // 2), dtype=np.uint8)
+    w13_scale = rng.integers(0x18, 0x48, size=(n_exp, 2 * inter, hidden // 16), dtype=np.uint8)
+    w13_gs = rng.uniform(0.05, 0.25, size=(n_exp, 1)).astype(np.float32)
+
+    w2_code = rng.integers(0, 256, size=(n_exp, hidden, inter // 2), dtype=np.uint8)
+    w2_scale = rng.integers(0x18, 0x48, size=(n_exp, hidden, inter // 16), dtype=np.uint8)
+    w2_gs = rng.uniform(0.05, 0.25, size=(n_exp, 1)).astype(np.float32)
+
+    g = torch.Generator(device="cpu").manual_seed(4100 + m_tokens)
+    x = (torch.randn((m_tokens, hidden), dtype=torch.bfloat16, generator=g) * 0.5).to(dev)
+    topk_ids = torch.stack(
+        [
+            torch.arange(m_tokens, dtype=torch.int32) % n_exp,
+            (torch.arange(m_tokens, dtype=torch.int32) + 1) % n_exp,
+        ],
+        dim=1,
+    ).to(dev)
+    raw_w = torch.rand((m_tokens, top_k), generator=g) + 0.1
+    weights = (raw_w / raw_w.sum(dim=1, keepdim=True)).to(torch.float32).to(dev)
+
+    sh_w13_f32 = torch.randn((2 * sh_inter, hidden), generator=g) * 0.05
+    sh_w2_f32 = torch.randn((hidden, sh_inter), generator=g) * 0.05
+    sh_gate_w = (
+        (torch.randn((hidden,), generator=g) * 0.05).to(torch.bfloat16).to(dev)
+        if with_gate
+        else None
+    )
+
+    sh_w13_scale = None
+    sh_w2_scale = None
+    sh_w13_gs = None
+    sh_w2_gs = None
+
+    if scale_mode == "f16":
+        sh_w13_code = sh_w13_f32.to(torch.float16).to(dev).contiguous()
+        sh_w2_code = sh_w2_f32.to(torch.float16).to(dev).contiguous()
+        sh_w13_ref = sh_w13_code.float()
+        sh_w2_ref = sh_w2_code.float()
+    elif scale_mode == "row":
+        s13 = (sh_w13_f32.abs().amax(dim=1).clamp(min=1e-6) / 448.0).to(torch.float32)
+        s2 = (sh_w2_f32.abs().amax(dim=1).clamp(min=1e-6) / 448.0).to(torch.float32)
+        sh_w13_code = (sh_w13_f32 / s13[:, None]).to(torch.float8_e4m3fn).to(dev).contiguous()
+        sh_w2_code = (sh_w2_f32 / s2[:, None]).to(torch.float8_e4m3fn).to(dev).contiguous()
+        sh_w13_scale = s13.to(dev).contiguous()
+        sh_w2_scale = s2.to(dev).contiguous()
+        sh_w13_ref = sh_w13_code.float() * sh_w13_scale[:, None]
+        sh_w2_ref = sh_w2_code.float() * sh_w2_scale[:, None]
+    elif scale_mode == "block128":
+        g13 = sh_w13_f32.reshape(2 * sh_inter, hidden // 128, 128)
+        s13 = (g13.abs().amax(dim=2).clamp(min=1e-6) / 448.0).to(torch.float32)
+        q13 = (g13 / s13[:, :, None]).reshape(2 * sh_inter, hidden).to(torch.float8_e4m3fn)
+        g2 = sh_w2_f32.reshape(hidden, sh_inter // 128, 128)
+        s2 = (g2.abs().amax(dim=2).clamp(min=1e-6) / 448.0).to(torch.float32)
+        q2 = (g2 / s2[:, :, None]).reshape(hidden, sh_inter).to(torch.float8_e4m3fn)
+        sh_w13_code = q13.to(dev).contiguous()
+        sh_w2_code = q2.to(dev).contiguous()
+        sh_w13_scale = s13.to(dev).contiguous()
+        sh_w2_scale = s2.to(dev).contiguous()
+        sh_w13_ref = (
+            sh_w13_code.float().reshape(2 * sh_inter, hidden // 128, 128)
+            * sh_w13_scale[:, :, None]
+        ).reshape(2 * sh_inter, hidden)
+        sh_w2_ref = (
+            sh_w2_code.float().reshape(hidden, sh_inter // 128, 128) * sh_w2_scale[:, :, None]
+        ).reshape(hidden, sh_inter)
+    else:  # tensor
+        gs13 = torch.tensor(
+            [
+                float(sh_w13_f32[:sh_inter].abs().max().clamp(min=1e-6) / 448.0),
+                float(sh_w13_f32[sh_inter:].abs().max().clamp(min=1e-6) / 448.0),
+            ],
+            dtype=torch.float32,
+        )
+        gs2 = torch.tensor(
+            [float(sh_w2_f32.abs().max().clamp(min=1e-6) / 448.0)], dtype=torch.float32
+        )
+        q13 = torch.cat(
+            [
+                (sh_w13_f32[:sh_inter] / gs13[0]).to(torch.float8_e4m3fn),
+                (sh_w13_f32[sh_inter:] / gs13[1]).to(torch.float8_e4m3fn),
+            ],
+            dim=0,
+        )
+        q2 = (sh_w2_f32 / gs2[0]).to(torch.float8_e4m3fn)
+        sh_w13_code = q13.to(dev).contiguous()
+        sh_w2_code = q2.to(dev).contiguous()
+        sh_w13_gs = gs13.to(dev).contiguous()
+        sh_w2_gs = gs2.to(dev).contiguous()
+        sh_w13_ref = torch.cat(
+            [sh_w13_code[:sh_inter].float() * sh_w13_gs[0], sh_w13_code[sh_inter:].float() * sh_w13_gs[1]],
+            dim=0,
+        )
+        sh_w2_ref = sh_w2_code.float() * sh_w2_gs[0]
+
+    i32_scratch = torch.zeros((max(1024, 4 * n_exp + 4 * slots),), dtype=torch.int32, device=dev)
+    x_f16_buf = torch.empty((m_tokens, hidden), dtype=torch.float16, device=dev)
+    h_mid_buf = torch.empty((slots, inter), dtype=torch.float16, device=dev)
+    slot_out_buf = torch.empty((slots, hidden), dtype=torch.float32, device=dev)
+    tickets = torch.zeros((max(16, hidden // 64),), dtype=torch.int32, device=dev)
+    out = torch.empty((m_tokens, hidden), dtype=torch.bfloat16, device=dev)
+
+    ops.nvfp4_w4a16_moe_decode(
+        x,
+        weights,
+        topk_ids,
+        torch.from_numpy(w13_code).to(dev),
+        torch.from_numpy(w13_scale).to(dev),
+        torch.from_numpy(w13_gs).to(dev),
+        torch.from_numpy(w2_code).to(dev),
+        torch.from_numpy(w2_scale).to(dev),
+        torch.from_numpy(w2_gs).to(dev),
+        None,
+        i32_scratch,
+        x_f16_buf,
+        h_mid_buf,
+        slot_out_buf,
+        tickets,
+        out,
+        0,  # SiLU gated
+        0.0,
+        0.0,
+        0,  # NVFP4
+        sh_w13_code,
+        sh_w13_scale,
+        sh_w13_gs,
+        sh_w2_code,
+        sh_w2_scale,
+        sh_w2_gs,
+        sh_gate_w,
+    )
+    torch.cuda.synchronize()
+
+    w13_ref = torch.from_numpy(_dequant_nvfp4_3d(w13_code, w13_scale, w13_gs)).to(dev)
+    w2_ref = torch.from_numpy(_dequant_nvfp4_3d(w2_code, w2_scale, w2_gs)).to(dev)
+    y_ref = torch.zeros((m_tokens, hidden), dtype=torch.float32, device=dev)
+    for t in range(m_tokens):
+        for k_idx in range(top_k):
+            e = int(topk_ids[t, k_idx].item())
+            wt = float(weights[t, k_idx].item())
+            gu = F.linear(x[t : t + 1].float(), w13_ref[e])
+            mid = F.silu(gu[:, :inter]) * gu[:, inter:]
+            y_ref[t] += wt * F.linear(mid, w2_ref[e]).squeeze(0)
+        sh_gu = F.linear(x[t : t + 1].float(), sh_w13_ref)
+        sh_mid = F.silu(sh_gu[:, :sh_inter]) * sh_gu[:, sh_inter:]
+        sh_out = F.linear(sh_mid, sh_w2_ref).squeeze(0)
+        if sh_gate_w is not None:
+            gv = torch.sigmoid((x[t].float() * sh_gate_w.float()).sum())
+            sh_out = sh_out * gv
+        y_ref[t] += sh_out
+
+    rel_l2, cos = _rel_l2_and_cos(out, y_ref)
+    assert rel_l2 < 0.02, f"NVFP4+shared({scale_mode}, gate={with_gate}, M={m_tokens}): rel_l2={rel_l2:.5f}"
+    assert cos >= 0.9999, f"NVFP4+shared({scale_mode}, gate={with_gate}, M={m_tokens}): cos={cos:.6f}"
+
+
 @pytest.mark.parametrize("m_tokens", [1, 4])
 def test_mxfp8_w8a16_moe_decode_gpu_parity(m_tokens: int) -> None:
     ops = _require_ops()
