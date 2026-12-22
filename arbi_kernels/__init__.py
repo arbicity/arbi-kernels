@@ -42,6 +42,11 @@ from arbi_kernels.linear import (
     nvfp4_w4a16_dense_decode,
     prep_h128_int8,
 )
+from arbi_kernels.mamba2 import (
+    mamba2_ssd_decode,
+    mamba2_ssd_prefill,
+    mamba2_ssd_verify_scan,
+)
 from arbi_kernels.moe import moe_forward, nvfp4_moe_prefill
 
 #: True when ``nvfp4_w4a16_moe_decode`` supports dense FP16 ``sh_w13_code``/``sh_w2_code`` fused shared experts.
@@ -69,6 +74,9 @@ __all__ = [
     "gptq_int4_dense_decode",
     "has_cuda_extension",
     "linear_forward",
+    "mamba2_ssd_decode",
+    "mamba2_ssd_prefill",
+    "mamba2_ssd_verify_scan",
     "moe_forward",
     "nvfp4_moe_prefill",
     "nvfp4_w4a16_dense_decode",
