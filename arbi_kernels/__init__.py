@@ -26,10 +26,13 @@ from arbi_kernels.moe import moe_forward, nvfp4_moe_prefill
 
 #: True when ``nvfp4_w4a16_moe_decode`` supports dense FP16 ``sh_w13_code``/``sh_w2_code`` fused shared experts.
 NVFP4_MOE_FUSED_SHARED_F16 = True
+#: True when ``nvfp4_w4a16_moe_decode`` supports dense FP8 E4M3FN ``sh_w13_code``/``sh_w2_code`` fused shared experts.
+NVFP4_MOE_FUSED_SHARED_FP8 = True
 
 __all__ = [
     "FORMAT_VERSION",
     "NVFP4_MOE_FUSED_SHARED_F16",
+    "NVFP4_MOE_FUSED_SHARED_FP8",
     "DispatchHooks",
     "dequant",
     "dequant_fractional_q4",
