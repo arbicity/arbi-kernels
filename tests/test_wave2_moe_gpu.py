@@ -209,8 +209,7 @@ def test_nvfp4_w4a16_moe_decode_fused_shared_fp8_and_balanced_down(
         sh_w13_scale = s13.to(dev).contiguous()
         sh_w2_scale = s2.to(dev).contiguous()
         sh_w13_ref = (
-            sh_w13_code.float().reshape(2 * sh_inter, hidden // 128, 128)
-            * sh_w13_scale[:, :, None]
+            sh_w13_code.float().reshape(2 * sh_inter, hidden // 128, 128) * sh_w13_scale[:, :, None]
         ).reshape(2 * sh_inter, hidden)
         sh_w2_ref = (
             sh_w2_code.float().reshape(hidden, sh_inter // 128, 128) * sh_w2_scale[:, :, None]
@@ -239,7 +238,10 @@ def test_nvfp4_w4a16_moe_decode_fused_shared_fp8_and_balanced_down(
         sh_w13_gs = gs13.to(dev).contiguous()
         sh_w2_gs = gs2.to(dev).contiguous()
         sh_w13_ref = torch.cat(
-            [sh_w13_code[:sh_inter].float() * sh_w13_gs[0], sh_w13_code[sh_inter:].float() * sh_w13_gs[1]],
+            [
+                sh_w13_code[:sh_inter].float() * sh_w13_gs[0],
+                sh_w13_code[sh_inter:].float() * sh_w13_gs[1],
+            ],
             dim=0,
         )
         sh_w2_ref = sh_w2_code.float() * sh_w2_gs[0]
@@ -301,8 +303,12 @@ def test_nvfp4_w4a16_moe_decode_fused_shared_fp8_and_balanced_down(
         y_ref[t] += sh_out
 
     rel_l2, cos = _rel_l2_and_cos(out, y_ref)
-    assert rel_l2 < 0.02, f"NVFP4+shared({scale_mode}, gate={with_gate}, M={m_tokens}): rel_l2={rel_l2:.5f}"
-    assert cos >= 0.9999, f"NVFP4+shared({scale_mode}, gate={with_gate}, M={m_tokens}): cos={cos:.6f}"
+    assert rel_l2 < 0.02, (
+        f"NVFP4+shared({scale_mode}, gate={with_gate}, M={m_tokens}): rel_l2={rel_l2:.5f}"
+    )
+    assert cos >= 0.9999, (
+        f"NVFP4+shared({scale_mode}, gate={with_gate}, M={m_tokens}): cos={cos:.6f}"
+    )
 
 
 @pytest.mark.parametrize("m_tokens", [1, 4])
