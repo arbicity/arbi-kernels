@@ -231,10 +231,10 @@ struct SrcHalf
 // Stated precisely, because the obvious shorter claim is wrong. A bf16
 // significand is 8 bits against fp16's 11, so the MANTISSA never rounds. The
 // EXPONENT range does not nest -- bf16 carries fp32's range and fp16 saturates
-// at 65504 -- so a large magnitude becomes inf here exactly as it already
-// became inf in the cast this replaces. Identical, not lossless, and the
-// equality witness holds for that reason rather than because the conversion is
-// free.
+// at 65504 -- so a large magnitude becomes inf in the stage; the un-rotated
+// arm re-reads that group in fp32 (``load_f32``, see REFILLS in the kernel),
+// and the rotated arm keeps the inf the cast it replaced produced. Below
+// fp16's smallest normal the fp16 grid rounds too.
 struct SrcBf16
 {
     using Stage = StageHalf;
@@ -280,12 +280,11 @@ struct SrcSiluMul
     int size_k;
     int64_t ld;
 
-    __device__ __forceinline__ float stage(size_t row, int off, Stage& s) const
+    __device__ __forceinline__ void load_f32(size_t row, int off, float m[4]) const
     {
         const size_t r = ld == size_k ? row : row / size_k * ld;
         const T* gp = gate + r + off;
         const T* up_ = up + r + off;
-        float m[4];
         #pragma unroll
         for (int i = 0; i < 4; ++i)
         {
@@ -296,6 +295,11 @@ struct SrcSiluMul
             if (limit > 0.0f) arbi_glu::clamp_operands<false>(gf, uf, limit);
             m[i] = gf * sigmoid_f32(gf) * uf;
         }
+    }
+    __device__ __forceinline__ float stage(size_t row, int off, Stage& s) const
+    {
+        float m[4];
+        load_f32(row, off, m);
         s.a = __floats2half2_rn(m[0], m[1]);
         s.b = __floats2half2_rn(m[2], m[3]);
         return 0.0f;
@@ -315,14 +319,18 @@ struct SrcGateMul
     const T* __restrict__ attn;
     const T* __restrict__ gate;
 
-    __device__ __forceinline__ float stage(size_t row, int off, Stage& s) const
+    __device__ __forceinline__ void load_f32(size_t row, int off, float m[4]) const
     {
         const T* ap = attn + row + off;
         const T* gp = gate + row + off;
-        float m[4];
         #pragma unroll
         for (int i = 0; i < 4; ++i)
             m[i] = to_f32<T>(ap[i]) * sigmoid_f32(to_f32<T>(gp[i]));
+    }
+    __device__ __forceinline__ float stage(size_t row, int off, Stage& s) const
+    {
+        float m[4];
+        load_f32(row, off, m);
         s.a = __floats2half2_rn(m[0], m[1]);
         s.b = __floats2half2_rn(m[2], m[3]);
         return 0.0f;
@@ -552,6 +560,132 @@ struct GroupPtrs
 // no amount of tuning recovers a doubling. The fidelity it reached, and the
 // bar a replacement must clear, are recorded in
 // docs/gguf-int8-activation-plane-bar.md.
+//: q = rint(v * iv) clamped, its row sums and the relabelled store, for one 128-block: the
+//: overflow tail's copy of a_prep_kernel's inline quant loop. The kernel keeps its own
+//: inline: calling this from it moved ptxas allocations and added spill to instantiations
+//: that never take the tail.
+template <bool FRAG>
+__device__ __forceinline__ void quant_store(const float (&v)[4], float iv, int b, int lane,
+                                            int out_row, size_t row, int size_k, int8_t* out,
+                                            half* rsum, bool rsum16)
+{
+    int q0 = max(-127, min(127, __float2int_rn(v[0] * iv)));
+    int q1 = max(-127, min(127, __float2int_rn(v[1] * iv)));
+    int q2 = max(-127, min(127, __float2int_rn(v[2] * iv)));
+    int q3 = max(-127, min(127, __float2int_rn(v[3] * iv)));
+    uint32_t packed = ((uint32_t) (q0 & 0xff))
+                    | ((uint32_t) (q1 & 0xff) << 8)
+                    | ((uint32_t) (q2 & 0xff) << 16)
+                    | ((uint32_t) (q3 & 0xff) << 24);
+    if (rsum != nullptr)
+    {
+        // the row sums as the kernel's inline loop writes them (see the comment there)
+        int s = q0 + q1 + q2 + q3;
+        s += __shfl_xor_sync(0xffffffff, s, 1);
+        s += __shfl_xor_sync(0xffffffff, s, 2);
+        if (rsum16)
+        {
+            if ((lane & 3) == 0)
+                rsum[(size_t) out_row * (size_k >> 4) + 8 * b + (lane >> 2)] =
+                    __int2half_rn(s);
+        }
+        else
+        {
+            s += __shfl_xor_sync(0xffffffff, s, 4);
+            if ((lane & 7) == 0)
+                rsum[(size_t) out_row * (size_k >> 5) + 4 * b + (lane >> 3)] =
+                    __int2half_rn(s);
+        }
+    }
+    uint32_t w = sigma_gather(packed, lane);
+    if constexpr (FRAG)
+        *((uint32_t*) (out + frag_offset(out_row, b, lane, size_k))) = w;
+    else
+        *((uint32_t*) (out + row + (b << 7) + (lane << 2))) = w;
+}
+
+// THE fp16-OVERFLOW TAIL of the un-rotated prep (see REFILLS in a_prep_kernel). Out of line,
+// so the fast path pays one predicate for it: an amax that overflowed fp16 is redone here
+// from the fp32 source -- the row (per token) or each overflowing group -- over what the fast
+// path stored, by the same threads.
+template <int ITERS, int NWARPS, bool FRAG, bool GROUPED, int GROUP_W, typename SRC>
+__device__ __noinline__ void overflow_tail(const SRC src, int8_t* out, float* scale,
+                                           int scale_ld, half* rsum, bool rsum16, int out_row,
+                                           size_t row, int b_base, int nblocks, int size_k,
+                                           float* sh_amax)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if constexpr (GROUPED)
+    {
+        constexpr int LANES_PER_GROUP = GROUP_W / 4;
+        constexpr int GROUPS_PER_BLOCK = 128 / GROUP_W;
+        #pragma unroll 1
+        for (int it = 0; it < ITERS; ++it)
+        {
+            const int b = b_base + warp + it * NWARPS;
+            float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            if (b < nblocks) src.load_f32(row, (b << 7) + (lane << 2), v);
+            float a = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            #pragma unroll
+            for (int i = LANES_PER_GROUP >> 1; i; i >>= 1)
+                a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, i));
+            // the fp16 path's amax was inf exactly when this rounds past 65504
+            const bool redo = a >= 65520.0f;
+            if (!__any_sync(0xffffffff, redo) || b >= nblocks) continue;  // warp-uniform
+            // the row sums shuffle across the warp, so every lane re-stores; a group that
+            // did not overflow re-stores its fp16 values, the bytes it already holds
+            if (!redo)
+            {
+                const half2 c0 = __floats2half2_rn(v[0], v[1]);
+                const half2 c1 = __floats2half2_rn(v[2], v[3]);
+                v[0] = __low2float(c0); v[1] = __high2float(c0);
+                v[2] = __low2float(c1); v[3] = __high2float(c1);
+                a = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+            }
+            #pragma unroll
+            for (int i = LANES_PER_GROUP >> 1; i; i >>= 1)
+                a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, i));
+            if (redo && (lane % LANES_PER_GROUP) == 0)
+                scale[(size_t) (b * GROUPS_PER_BLOCK + lane / LANES_PER_GROUP) * scale_ld
+                      + out_row] = a * (1.0f / 127.0f);
+            quant_store<FRAG>(v, a > 0.0f ? 127.0f / a : 0.0f, b, lane, out_row, row, size_k,
+                              out, rsum, rsum16);
+        }
+    }
+    else
+    {
+        float a = 0.0f;
+        #pragma unroll 1
+        for (int it = 0; it < ITERS; ++it)
+        {
+            const int b = b_base + warp + it * NWARPS;
+            if (b >= nblocks) continue;
+            float v[4];
+            src.load_f32(row, (b << 7) + (lane << 2), v);
+            a = fmaxf(a, fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+        }
+        #pragma unroll
+        for (int i = 16; i; i >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, i));
+        __syncthreads();
+        if (lane == 0) sh_amax[warp] = a;
+        __syncthreads();
+        a = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < NWARPS; ++w) a = fmaxf(a, sh_amax[w]);
+        if (threadIdx.x == 0) scale[out_row] = a * (1.0f / 127.0f);
+        const float iv = a > 0.0f ? 127.0f / a : 0.0f;
+        #pragma unroll 1
+        for (int it = 0; it < ITERS; ++it)
+        {
+            const int b = b_base + warp + it * NWARPS;
+            if (b >= nblocks) continue;
+            float v[4];
+            src.load_f32(row, (b << 7) + (lane << 2), v);
+            quant_store<FRAG>(v, iv, b, lane, out_row, row, size_k, out, rsum, rsum16);
+        }
+    }
+}
 template <int ITERS, int NWARPS, bool FRAG, bool GROUPED, typename SRC,
           bool ROTATE = true, int GROUP_W = 128, int RED_ITERS = 0, int RED_WARPS = 0>
 __global__ __launch_bounds__(WARP * NWARPS)
@@ -660,6 +794,15 @@ void a_prep_kernel
         }
     }
 
+    // fp16 saturates at 65504 where the engine's bf16 does not: a DiT's SwiGLU
+    // product reaches 7e4 and its residual 2e6. Un-rotated, a scale group (or,
+    // per token, the row) whose fp16 amax is inf is re-read in fp32 from the
+    // source and quantised from that; every finite group keeps the fp16 value,
+    // so its int8 is unchanged. The rotated (EXL3) arm keeps fp16 throughout:
+    // its suh product and Hadamard are fp16 parity with exllamav3, and the
+    // norm sources' fp32 row is gone by the time the amax is known.
+    constexpr bool REFILLS = !ROTATE && !SRC::ROW_REDUCE
+                             && requires(float* v) { src.load_f32(size_t{0}, 0, v); };
     // The shared half: the activation is produced ONCE and kept in registers,
     // so G consumers cost one production rather than G -- whether that
     // production is a read from HBM (SrcHalf) or the glue this prep absorbed.
@@ -853,6 +996,9 @@ void a_prep_kernel
         const int out_row = (int) block_row;
         float inv = 0.0f;
         float invb[ITERS];
+        //: an amax that overflowed fp16 (see REFILLS): re-quantised from fp32 below.
+        bool over = false;
+        (void) over;
         if constexpr (GROUPED)
         {
             // A warp OWNS the 128-wide block b, so the reduction never
@@ -878,6 +1024,7 @@ void a_prep_kernel
                     a = fmaxf(a, __shfl_xor_sync(0xffffffff, a, i));
                 invb[it] = a > 0.0f ? 127.0f / a : 0.0f;
                 const int b = b_base + warp + it * NWARPS;
+                if constexpr (REFILLS) over |= isinf(a);
                 if ((lane % LANES_PER_GROUP) == 0 && b < nblocks)
                 {
                     const int grp = b * GROUPS_PER_BLOCK + lane / LANES_PER_GROUP;
@@ -899,6 +1046,7 @@ void a_prep_kernel
             amax = 0.0f;
             #pragma unroll
             for (int w = 0; w < NWARPS; ++w) amax = fmaxf(amax, sh_amax[w]);
+            if constexpr (REFILLS) over = isinf(amax);  // block-uniform
             inv = amax > 0.0f ? 127.0f / amax : 0.0f;
             if (threadIdx.x == 0) gp.scale[g][out_row] = amax * (1.0f / 127.0f);
             #pragma unroll
@@ -956,6 +1104,14 @@ void a_prep_kernel
                 *((uint32_t*) (gp.out[g] + frag_offset(out_row, b, lane, size_k))) = w;
             else
                 *((uint32_t*) (gp.out[g] + row + (b << 7) + (lane << 2))) = w;
+        }
+        if constexpr (REFILLS)
+        {
+            // GROUPED: any lane's group; per token: block-uniform
+            if (GROUPED ? __any_sync(0xffffffff, over) : over)
+                overflow_tail<ITERS, NWARPS, FRAG, GROUPED, GROUP_W>(
+                    src, gp.out[g], gp.scale[g], gp.scale_ld[g], gp.rsum[g], gp.rsum16, out_row,
+                    row, b_base, nblocks, size_k, sh_amax);
         }
     }
 
@@ -1289,7 +1445,9 @@ void a_prep_impl(const SRC src, const at::Tensor& x, at::TensorList suh, at::Ten
     int grid_y = 1;
     if constexpr (!SRC::ROW_REDUCE)
     {
-        if (grouped && rotate)
+        // An un-rotated grouped prep takes it past 192 blocks, where a one-CTA
+        // row would outgrow the register ladder; it has no width ceiling.
+        if (grouped && (rotate || nblocks > 192))
         {
             grid_y = (nblocks + 3) / 4;
             LAUNCH(1, 4);
