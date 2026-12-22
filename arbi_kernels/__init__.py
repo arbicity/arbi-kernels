@@ -20,6 +20,12 @@ from arbi_kernels.fractional_q4 import (
     unpack_fractional_q4,
     w4a4_linear,
 )
+from arbi_kernels.fused_quant import (
+    add_rmsnorm_fp8_quant,
+    add_rmsnorm_nvfp4_quant,
+    swiglu_fp8_quant,
+    swiglu_nvfp4_quant,
+)
 from arbi_kernels.gdn import (
     GDN_CHUNK_SIZE,
     chunk_gated_delta_rule_fwd,
@@ -68,16 +74,21 @@ NVFP4_MOE_FUSED_SHARED_FP8 = True
 HAS_GDN_KERNELS = True
 #: True when zero-sync M=1 W4A16 GEMV + M=2..16 transposed m16n8k16 INT4 ring is exported.
 HAS_INT4_RING_W4A16_DECODE = True
+#: True when epilogue-fused RMSNorm+Quant and SwiGLU+Quant (NVFP4 & FP8) ops are exported.
+HAS_FUSED_NORM_SWIGLU_QUANT = True
 
 __all__ = [
     "DEFAULT_SPARSE_LMHEAD_MAX_ALLOWED",
     "FORMAT_VERSION",
     "GDN_CHUNK_SIZE",
+    "HAS_FUSED_NORM_SWIGLU_QUANT",
     "HAS_GDN_KERNELS",
     "HAS_INT4_RING_W4A16_DECODE",
     "NVFP4_MOE_FUSED_SHARED_F16",
     "NVFP4_MOE_FUSED_SHARED_FP8",
     "DispatchHooks",
+    "add_rmsnorm_fp8_quant",
+    "add_rmsnorm_nvfp4_quant",
     "awq_int4_dense_decode",
     "bf16_moe_forward",
     "bitmask_to_allowed_ids",
@@ -111,6 +122,8 @@ __all__ = [
     "repack_int4_to_ring",
     "sparse_lmhead_bf16",
     "sparse_lmhead_nvfp4",
+    "swiglu_fp8_quant",
+    "swiglu_nvfp4_quant",
     "unpack_fractional_q4",
     "w4a4_linear",
 ]
