@@ -84,7 +84,7 @@ static TrellisPrefillPlan plan_trellis_prefill(
     if (force256) use256 = true;
     if (use256) {
         plan.tile256 = true;
-        const int sk_tiles = max_slots_256 < 1 ? 0 : trellis_split::sk_tiles(t256, k_tiles, S);
+        const int sk_tiles = max_slots_256 < 1 ? 0 : trellis_split::sk_tiles(t256, k_tiles, S, force256);
         plan.dp_tiles = t256 - sk_tiles;
         plan.sk_ctas = trellis_split::sk_ctas(sk_tiles, k_tiles, S, max_slots_256);
         return plan;
@@ -553,7 +553,10 @@ void streamk_arbi_prep_exact_bf16(
     const int blocks = (M * (K >> 7) + 7) / 8;
     auto* o = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
     with_prep_source(kind, x, y, weight, eps, M, K, [&](auto src) {
-        if (M > 0) trellis_prefill::prep_exact_bf16_kernel<<<blocks, 256, 0, stream>>>(src, o, M, K);
+        if (M > 0) {
+            auto kernel = trellis_prefill::prep_exact_bf16_kernel<decltype(src)>;
+            ARBI_PDL_LAUNCH(kernel, dim3(blocks), dim3(256), 0, stream, src, o, M, K);
+        }
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -580,9 +583,17 @@ void streamk_arbi_prep_group_int8(
     namespace tp = trellis_prefill;
     with_prep_source(kind, x, y, weight, eps, M, K, [&](auto src) {
         if (M == 0) return;
-        if (G == 32) tp::prep_group_int8_kernel<32><<<blocks, 256, 0, stream>>>(src, a, sp, S, M, K);
-        else if (G == 64) tp::prep_group_int8_kernel<64><<<blocks, 256, 0, stream>>>(src, a, sp, S, M, K);
-        else tp::prep_group_int8_kernel<128><<<blocks, 256, 0, stream>>>(src, a, sp, S, M, K);
+        using SrcT = decltype(src);
+        if (G == 32) {
+            auto kernel = tp::prep_group_int8_kernel<32, SrcT>;
+            ARBI_PDL_LAUNCH(kernel, dim3(blocks), dim3(256), 0, stream, src, a, sp, S, M, K);
+        } else if (G == 64) {
+            auto kernel = tp::prep_group_int8_kernel<64, SrcT>;
+            ARBI_PDL_LAUNCH(kernel, dim3(blocks), dim3(256), 0, stream, src, a, sp, S, M, K);
+        } else {
+            auto kernel = tp::prep_group_int8_kernel<128, SrcT>;
+            ARBI_PDL_LAUNCH(kernel, dim3(blocks), dim3(256), 0, stream, src, a, sp, S, M, K);
+        }
     });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -617,13 +628,16 @@ std::tuple<at::Tensor, at::Tensor> streamk_arbi_prep_h128_int8(at::Tensor x, int
         trellis_pb::SrcPlain src{reinterpret_cast<const __nv_bfloat16*>(x.data_ptr())};
         namespace tp = trellis_prefill;
         if (group_size == 32) {
-            tp::prep_group_int8_kernel<32><<<blocks, 256, 0, stream>>>(
+            auto kernel = tp::prep_group_int8_kernel<32, trellis_pb::SrcPlain>;
+            ARBI_PDL_LAUNCH(kernel, dim3(blocks), dim3(256), 0, stream,
                 src, a, sp, static_cast<int>(s_stride), static_cast<int>(M), static_cast<int>(K));
         } else if (group_size == 64) {
-            tp::prep_group_int8_kernel<64><<<blocks, 256, 0, stream>>>(
+            auto kernel = tp::prep_group_int8_kernel<64, trellis_pb::SrcPlain>;
+            ARBI_PDL_LAUNCH(kernel, dim3(blocks), dim3(256), 0, stream,
                 src, a, sp, static_cast<int>(s_stride), static_cast<int>(M), static_cast<int>(K));
         } else {
-            tp::prep_group_int8_kernel<128><<<blocks, 256, 0, stream>>>(
+            auto kernel = tp::prep_group_int8_kernel<128, trellis_pb::SrcPlain>;
+            ARBI_PDL_LAUNCH(kernel, dim3(blocks), dim3(256), 0, stream,
                 src, a, sp, static_cast<int>(s_stride), static_cast<int>(M), static_cast<int>(K));
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();

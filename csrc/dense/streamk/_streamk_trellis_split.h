@@ -23,7 +23,7 @@ inline constexpr int kMinWholeSteps = 96;
 // would leave the rest less than a wave to spread. Past that the whole waves run as tiles and the tail streams alone
 // when it gives every SM kMinSteps, else with one whole wave; and every tile streams when the waves left whole are
 // too short to pay for the second launch.
-constexpr int sk_tiles(int tiles, int k_tiles, int sms)
+constexpr int sk_tiles(int tiles, int k_tiles, int sms, bool block_wide = false)
 {
     const int tail = tiles % sms;
     if (tail == 0) return 0;
@@ -31,7 +31,11 @@ constexpr int sk_tiles(int tiles, int k_tiles, int sms)
     // When a grid fills >= (whole + 0.75) waves (e.g., 320 tiles on 170 SMs = 1.88 waves),
     // running all tiles whole in gemm_dp_kernel avoids Stream-K partial-sum writes/reads and
     // CTA-wide __syncthreads() per K-step at > 87% wave efficiency.
-    if (whole >= 1 && tail * 4 >= sms * 3) return 0;
+    // For block-scaled activations (kActBlock/B64/B32), gemm_dp_kernel runs 0-spill with per-warp
+    // mbarriers whereas gemm_sk_kernel uses CTA barriers + spills, so extend pure-DP to >= 0.75 waves
+    // at whole == 0 (e.g., 128 tiles on 170 SMs) and >= (whole + 0.5) waves for K <= 2048 (k_tiles <= 32).
+    if ((whole >= 1 || block_wide) && tail * 4 >= sms * 3) return 0;
+    if (block_wide && whole >= 1 && tail * 2 >= sms && k_tiles <= 32) return 0;
     // When a short-K grid has fewer total K-steps than Stream-K needs to exceed `tiles` CTAs
     // (e.g., 128 tiles x 8 k-tiles on 170 SMs -> only 64 SK CTAs vs 128 DP CTAs), running all
     // tiles whole in gemm_dp_kernel utilizes strictly more SMs with zero partial-sum traffic.
