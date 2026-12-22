@@ -595,8 +595,15 @@ static inline int arbi_i8_moe_walk(I8MoeSeg& seg, int n_tiles, int n_proj, int r
         else                                                                                  \
         {                                                                                     \
         /* one resident wave: the column walk across the n_proj planes, or the balanced  */   \
-        /* walk over every (projection, tile) item, whichever arbi_i8_moe_walk picks      */   \
+        /* walk over every (projection, tile) item, whichever arbi_i8_moe_walk picks.    */   \
+        /* For ARBI trellis MoE, default planned walk (-1) to the hole-free linear       */   \
+        /* mt-major balanced walk (1) so gate+up share a_in in L2 and partial waves      */   \
+        /* stay 1-tile balanced regardless of the static mt_max bound.                   */   \
         I8MoeSeg _seg = seg;                                                                  \
+        if constexpr (is_arbi_trellis_cb(CBI))                                                \
+        {                                                                                     \
+            if (_seg.walk < 0) _seg.walk = 1;                                                 \
+        }                                                                                     \
         const int _grid = arbi_i8_moe_walk(_seg, _nt, n_proj, _waves);                        \
         if (_seg.band != 0)                                                                   \
         {                                                                                     \
@@ -908,10 +915,24 @@ EXL3_I8_MOE_DISPATCH_LINKAGE void EXL3_I8_MOE_DISPATCH_NAME(EXL3_I8_MOE_DISPATCH
         case 98: LAUNCHC(16, 128, 128, 1, 8, 2, 8, false, false, true, false, true, true, true, 128, 1); break;
 #endif
 #if EXL3_I8_SV(94)
+#if defined(EXL3_I8_TU_ARBI)
+        // ARBI w20lloyd-tb: single-bank MSERIAL (BA=2) stages a_scale in SMEM instead of
+        // per-k-tile global loads (3 stages, 37.5 KB SMEM -> 2 CTAs/SM, 0 spills, bit-exact).
+        case 94: LAUNCHC(32, 128, 128, 1, 8, 2, 8, false, false, true, false, true, true, true, 128, 2); break;
+#else
         case 94: LAUNCHC(32, 128, 128, 1, 8, 2, 8, false, false, true, false, true, true, true, 128, 1); break;
 #endif
+#endif
 #if EXL3_I8_SV(85)
+#if defined(EXL3_I8_TU_ARBI)
+        // ARBI w20lloyd-tb: 1x4 warps (128T, WNT=2, WMT=4), single-bank MSERIAL (BA=2),
+        // 2-stage cp.async (33.5 KB SMEM -> 2 CTAs/SM, 0 spills): halves sA shared loads per MMA
+        // and eliminates per-k-tile global a_scale reads (+9.2% gu / +8.4% dn on sm_120,
+        // +17.7% gu / +35.5% dn on sm_89, bit-exact).
+        case 85: LAUNCHC(64, 128, 128, 1, 4, 2, 8, false, false, true, false, true, true, true, 128, 2); break;
+#else
         case 85: LAUNCHC(64, 128, 128, 1, 8, 2, 8, false, false, true, false, true, true, true, 128, 1); break;
+#endif
 #endif
         // 83: the dense ladder's 128-row two-bank tile (2x8 warps, 64x16 each, the
         // 64-row tile's own warp footprint) -- the split operands' wide-row form

@@ -4021,6 +4021,18 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
         // The mainloop leaves cp.async groups in flight against these same
         // bytes.  Staging over them before they land corrupts the output
         // silently, and only at some k_iters.
+        // Hoist the single 128-wide `svh` vector once per tile (overlapped with
+        // CP_WAIT) when GN == 1 instead of reloading it per row inside the loop.
+        exl3_had128::half4 sv_hoist{};
+        float svf0 = 0.0f, svf1 = 0.0f, svf2 = 0.0f, svf3 = 0.0f;
+        if constexpr (GN == 1 && FOLD_F32)
+        {
+            sv_hoist = *((const exl3_had128::half4*) (svh + block_n + 4 * lane));
+            svf0 = __low2float(sv_hoist.x);
+            svf1 = __high2float(sv_hoist.x);
+            svf2 = __low2float(sv_hoist.y);
+            svf3 = __high2float(sv_hoist.y);
+        }
         CP_WAIT(0);
 
         #pragma unroll
@@ -4212,6 +4224,78 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
             // 128-group of one row, lane t holding elements 4t..4t+3.  Every
             // index below is warp-uniform, which is what keeps the butterfly's
             // full-mask shuffles legal across the `continue`.
+            if constexpr (GN == 1 && FOLD_F32 && !RANGED && std::is_same_v<Output, OutC> &&
+                          (TASKS % (2 * NWARPS) == 0))
+            {
+                const int gcol = block_n + 4 * lane;
+                #pragma unroll
+                for (int task = warp; task < TASKS; task += 2 * NWARPS)
+                {
+                    const int sr0 = task;
+                    const int sr1 = task + NWARPS;
+                    const int wm0 = sr0 / (CM * 16), rem0 = sr0 - wm0 * (CM * 16);
+                    const int wm1 = sr1 / (CM * 16), rem1 = sr1 - wm1 * (CM * 16);
+                    const int row0 = block_m + wm0 * WM + (ch * CM + (rem0 >> 4)) * 16 + (rem0 & 15);
+                    const int row1 = block_m + wm1 * WM + (ch * CM + (rem1 >> 4)) * 16 + (rem1 & 15);
+                    if (row0 >= M && row1 >= M) continue;
+                    const float4 v0 = *((const float4*) (sC32 + (size_t) sr0 * SROW + 4 * lane));
+                    const float4 v1 = *((const float4*) (sC32 + (size_t) sr1 * SROW + 4 * lane));
+                    float x0[4] = {v0.x, v0.y, v0.z, v0.w};
+                    float x1[4] = {v1.x, v1.y, v1.z, v1.w};
+                    {
+                        const float a0 = __fadd_rn(x0[0], x0[1]), a1 = __fsub_rn(x0[0], x0[1]);
+                        const float a2 = __fadd_rn(x0[2], x0[3]), a3 = __fsub_rn(x0[2], x0[3]);
+                        const float b0 = __fadd_rn(x1[0], x1[1]), b1 = __fsub_rn(x1[0], x1[1]);
+                        const float b2 = __fadd_rn(x1[2], x1[3]), b3 = __fsub_rn(x1[2], x1[3]);
+                        x0[0] = __fadd_rn(a0, a2); x0[1] = __fadd_rn(a1, a3);
+                        x0[2] = __fsub_rn(a0, a2); x0[3] = __fsub_rn(a1, a3);
+                        x1[0] = __fadd_rn(b0, b2); x1[1] = __fadd_rn(b1, b3);
+                        x1[2] = __fsub_rn(b0, b2); x1[3] = __fsub_rn(b1, b3);
+                    }
+                    #pragma unroll
+                    for (int partner = 1; partner < 32; partner <<= 1)
+                    {
+                        const unsigned int flip =
+                            static_cast<unsigned int>(-static_cast<int>(lane & partner) >> 31) &
+                            0x80000000u;
+                        const float p00 = __shfl_xor_sync(0xFFFFFFFFu, x0[0], partner);
+                        const float p01 = __shfl_xor_sync(0xFFFFFFFFu, x0[1], partner);
+                        const float p02 = __shfl_xor_sync(0xFFFFFFFFu, x0[2], partner);
+                        const float p03 = __shfl_xor_sync(0xFFFFFFFFu, x0[3], partner);
+                        const float p10 = __shfl_xor_sync(0xFFFFFFFFu, x1[0], partner);
+                        const float p11 = __shfl_xor_sync(0xFFFFFFFFu, x1[1], partner);
+                        const float p12 = __shfl_xor_sync(0xFFFFFFFFu, x1[2], partner);
+                        const float p13 = __shfl_xor_sync(0xFFFFFFFFu, x1[3], partner);
+                        x0[0] = __fadd_rn(__uint_as_float(__float_as_uint(x0[0]) ^ flip), p00);
+                        x0[1] = __fadd_rn(__uint_as_float(__float_as_uint(x0[1]) ^ flip), p01);
+                        x0[2] = __fadd_rn(__uint_as_float(__float_as_uint(x0[2]) ^ flip), p02);
+                        x0[3] = __fadd_rn(__uint_as_float(__float_as_uint(x0[3]) ^ flip), p03);
+                        x1[0] = __fadd_rn(__uint_as_float(__float_as_uint(x1[0]) ^ flip), p10);
+                        x1[1] = __fadd_rn(__uint_as_float(__float_as_uint(x1[1]) ^ flip), p11);
+                        x1[2] = __fadd_rn(__uint_as_float(__float_as_uint(x1[2]) ^ flip), p12);
+                        x1[3] = __fadd_rn(__uint_as_float(__float_as_uint(x1[3]) ^ flip), p13);
+                    }
+                    if (row0 < M)
+                    {
+                        exl3_had128::half4 o0;
+                        o0.x = __floats2half2_rn(x0[0] * exl3_had128::HAD_R_SCALE * svf0,
+                                                 x0[1] * exl3_had128::HAD_R_SCALE * svf1);
+                        o0.y = __floats2half2_rn(x0[2] * exl3_had128::HAD_R_SCALE * svf2,
+                                                 x0[3] * exl3_had128::HAD_R_SCALE * svf3);
+                        C.store_fold4((size_t) row0 * ldc + gcol, o0);
+                    }
+                    if (row1 < M)
+                    {
+                        exl3_had128::half4 o1;
+                        o1.x = __floats2half2_rn(x1[0] * exl3_had128::HAD_R_SCALE * svf0,
+                                                 x1[1] * exl3_had128::HAD_R_SCALE * svf1);
+                        o1.y = __floats2half2_rn(x1[2] * exl3_had128::HAD_R_SCALE * svf2,
+                                                 x1[3] * exl3_had128::HAD_R_SCALE * svf3);
+                        C.store_fold4((size_t) row1 * ldc + gcol, o1);
+                    }
+                }
+            }
+            else
             for (int task = warp; task < TASKS; task += NWARPS)
             {
                 const int g = task % GN;
@@ -4227,7 +4311,9 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
                 // offset here and there is no argument that could add one; a
                 // caller emitting a window of a wider output has to settle who
                 // owns that offset first -- see the refusal in `arbi_i8_gemm`.
-                exl3_had128::half4 sv = *((const exl3_had128::half4*) (svh + gcol));
+                exl3_had128::half4 sv =
+                    (GN == 1 && FOLD_F32) ? sv_hoist
+                                          : *((const exl3_had128::half4*) (svh + gcol));
                 exl3_had128::half4 o;
                 if constexpr (FOLD_F32)
                     o = exl3_had128::exl3_had_r_128_post_f32(*((const float4*) (sC32 + soff)),
