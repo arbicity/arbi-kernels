@@ -59,7 +59,7 @@ jobs:
   build-wheels:
     name: Build CUDA abi3 wheel (cp312-abi3, ${{ matrix.cuda.tag }})
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 240
     container:
       image: ${{ matrix.cuda.image }}
     strategy:
