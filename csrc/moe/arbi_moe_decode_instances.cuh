@@ -10,8 +10,10 @@
     void* arbi_moe_decode_kernel_b_r##R(int cb);          \
     void* arbi_moe_decode_kernel_f_r##R(int cb);          \
     void* arbi_moe_decode_kernel_fq4_r##R(int cb);        \
-    void* arbi_moe_decode_t1_gu_r##R(int cb, int r_sh);   \
-    void* arbi_moe_decode_t1_down_r##R(int cb, int r_sh);
+    void* arbi_moe_decode_t1_gu_r##R(int cb, int r_sh);        \
+    void* arbi_moe_decode_t1_down_r##R(int cb, int r_sh);      \
+    void* arbi_moe_decode_t1_gu_grp_r##R(int cb, int r_sh);    \
+    void* arbi_moe_decode_t1_down_grp_r##R(int cb, int r_sh);
 
 ARBI_MOE_DECODE_INST_DECL(6)
 ARBI_MOE_DECODE_INST_DECL(7)
@@ -118,5 +120,19 @@ EXL3_MOE_DECODE_INST_DECL(h3)
         if (r_sh == 0 || r_sh == R) return (void*)arbi_moe_t1_down_dp4a_kernel<R, R, 3>;            \
         if (r_sh == 10) return (void*)arbi_moe_t1_down_dp4a_kernel<R, 10, 3>;                       \
         if (r_sh == 8) return (void*)arbi_moe_t1_down_dp4a_kernel<R, 8, 3>;                         \
+        return nullptr;                                                                             \
+    }                                                                                               \
+    void* arbi_moe_decode_t1_gu_grp_r##R(int cb, int r_sh) {                                        \
+        if (cb != 3) return nullptr;                                                                \
+        if (r_sh == 0 || r_sh == R) return (void*)arbi_moe_t1_gu_grouped_dp4a_kernel<R, R, 3>;      \
+        if (r_sh == 10) return (void*)arbi_moe_t1_gu_grouped_dp4a_kernel<R, 10, 3>;                 \
+        if (r_sh == 8) return (void*)arbi_moe_t1_gu_grouped_dp4a_kernel<R, 8, 3>;                   \
+        return nullptr;                                                                             \
+    }                                                                                               \
+    void* arbi_moe_decode_t1_down_grp_r##R(int cb, int r_sh) {                                      \
+        if (cb != 3) return nullptr;                                                                \
+        if (r_sh == 0 || r_sh == R) return (void*)arbi_moe_t1_down_grouped_dp4a_kernel<R, R, 3>;    \
+        if (r_sh == 10) return (void*)arbi_moe_t1_down_grouped_dp4a_kernel<R, 10, 3>;               \
+        if (r_sh == 8) return (void*)arbi_moe_t1_down_grouped_dp4a_kernel<R, 8, 3>;                 \
         return nullptr;                                                                             \
     }

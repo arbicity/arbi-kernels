@@ -20,6 +20,121 @@
 #include "moe/arbi_moe_decode.cuh"
 
 namespace arbi_kernels::moe {
+
+__global__ __launch_bounds__(256) void arbi_moe_t1_group_prep_kernel(const ArbiMoeT1Params p) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int bid = static_cast<int>(blockIdx.x);
+
+    if (bid == 0) {
+        // CTA 0: parallel O(1)-sync deduplication of slots (up to 256) into groups of <= 4.
+        __shared__ int s_loc[256];
+        __shared__ int s_warp_cnt[8];
+        __shared__ int s_head_gid[256];
+        __shared__ int s_grp_cnt[256];
+        __shared__ int s_total_ng;
+
+        const int slots = p.bsz * p.topk;
+        int e = -2;
+        if (tid < slots) {
+            e = t1_detail::slot_local(p, tid);
+            s_loc[tid] = e;
+        }
+        __syncthreads();
+
+        int rank = 0;
+        int head_s = tid;
+        bool is_head = false;
+        if (tid < slots) {
+            for (int k = 0; k < tid; ++k) {
+                if (s_loc[k] == e) {
+                    if ((rank & 3) == 0) head_s = k;
+                    ++rank;
+                }
+            }
+            if ((rank & 3) == 0) {
+                head_s = tid;
+                is_head = true;
+            }
+        }
+
+        const unsigned m = __ballot_sync(0xFFFFFFFFu, is_head);
+        const int w_off = __popc(m & ((1u << lane) - 1u));
+        if (lane == 0) s_warp_cnt[warp] = __popc(m);
+        __syncthreads();
+
+        int base_gid = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) base_gid += s_warp_cnt[w];
+        }
+        const int my_gid = base_gid + w_off;
+        if (is_head) {
+            s_head_gid[tid] = my_gid;
+            p.grp_expert[my_gid] = e;
+            s_grp_cnt[my_gid] = 0;
+        }
+        if (tid == 0) {
+            int total_ng = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) total_ng += s_warp_cnt[w];
+            s_total_ng = total_ng;
+            *p.num_groups = total_ng;
+        }
+        __syncthreads();
+
+        if (tid < slots) {
+            const int gid = s_head_gid[head_s];
+            const int pos = rank & 3;
+            p.grp_slots[gid * 4 + pos] = tid;
+            atomicAdd(&s_grp_cnt[gid], 1);
+        }
+        __syncthreads();
+
+        const int ng = s_total_ng;
+        if (tid < ng) p.grp_count[tid] = s_grp_cnt[tid];
+        return;
+    }
+
+    // CTAs 1..bsz: pre-quantize x[row] once into x_i8 + x_scale (and optional sh_gate_val[row]).
+    const int row = bid - 1;
+    const int nk_a = p.Hi >> 7;
+    const int x_row_words = p.Hi >> 2;
+    for (int kt = warp; kt < nk_a; kt += 8) {
+        float v0, v1, v2, v3;
+        t1_detail::load_x4(p, row, (kt << 7) + (lane << 2), v0, v1, v2, v3);
+        arbi::streamk::trellis_detail::quant_block_f(
+            v0, v1, v2, v3, lane,
+            p.x_i8 + static_cast<int64_t>(row) * x_row_words + kt * 32,
+            p.x_scale + static_cast<int64_t>(row) * nk_a + kt);
+    }
+
+    if (p.has_shared && p.sh_gate_w != nullptr && warp == 0) {
+        float sum = 0.0f;
+        for (int col = lane * 4; col < p.H; col += 128) {
+            float x0, x1, x2, x3;
+            t1_detail::load_x4(p, row, col, x0, x1, x2, x3);
+            float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+            if (col + 3 < p.H) {
+                const uint64_t raw = __ldg(reinterpret_cast<const uint64_t*>(
+                    reinterpret_cast<const uint16_t*>(p.sh_gate_w) + col));
+                if (p.sh_gate_bf16) {
+                    arbi::streamk::ring::bf16x4(raw, w0, w1, w2, w3);
+                } else {
+                    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw));
+                    const float2 f1 = __half22float2(*(reinterpret_cast<const __half2*>(&raw) + 1));
+                    w0 = f0.x; w1 = f0.y; w2 = f1.x; w3 = f1.y;
+                }
+            }
+            sum += x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+        if (lane == 0) p.sh_gate_val[row] = __fdividef(1.0f, 1.0f + __expf(-sum));
+    }
+}
+
 namespace {
 
 #define AK_CEIL_DIV(x, size) (((x) + (size) - 1) / (size))
@@ -44,6 +159,18 @@ int cached_num_sms(int device) {
     AK_CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, device));
     cache[device] = n;
     return n;
+}
+
+int cached_cc_major(int device) {
+    static std::mutex mtx;
+    static std::map<int, int> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(device);
+    if (it != cache.end()) return it->second;
+    int major = 0;
+    AK_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+    cache[device] = major;
+    return major;
 }
 
 void* kernel_a(int R, int cb) {
@@ -112,6 +239,28 @@ void* kernel_t1_down(int R, int cb, int r_sh) {
     }
 }
 
+void* kernel_t1_gu_grp(int R, int cb, int r_sh) {
+    switch (R) {
+        case 6: return arbi_moe_decode_t1_gu_grp_r6(cb, r_sh);
+        case 7: return arbi_moe_decode_t1_gu_grp_r7(cb, r_sh);
+        case 8: return arbi_moe_decode_t1_gu_grp_r8(cb, r_sh);
+        case 9: return arbi_moe_decode_t1_gu_grp_r9(cb, r_sh);
+        case 10: return arbi_moe_decode_t1_gu_grp_r10(cb, r_sh);
+        default: return nullptr;
+    }
+}
+
+void* kernel_t1_down_grp(int R, int cb, int r_sh) {
+    switch (R) {
+        case 6: return arbi_moe_decode_t1_down_grp_r6(cb, r_sh);
+        case 7: return arbi_moe_decode_t1_down_grp_r7(cb, r_sh);
+        case 8: return arbi_moe_decode_t1_down_grp_r8(cb, r_sh);
+        case 9: return arbi_moe_decode_t1_down_grp_r9(cb, r_sh);
+        case 10: return arbi_moe_decode_t1_down_grp_r10(cb, r_sh);
+        default: return nullptr;
+    }
+}
+
 struct T1Workspace {
     at::Tensor part_a;
     at::Tensor ctr_a;
@@ -128,9 +277,16 @@ struct T1Workspace {
     at::Tensor sh_part_b;
     at::Tensor sh_ctr_b;
     at::Tensor sh_gate_val;
+    // Grouped-expert workspace (bsz in 2..8)
+    at::Tensor x_i8;
+    at::Tensor x_scale;
+    at::Tensor grp_expert;
+    at::Tensor grp_count;
+    at::Tensor grp_slots;
+    at::Tensor num_groups;
 };
 
-T1Workspace& get_t1_workspace(int device, int bsz, int topk, int nproj, int I, int Ho, int I_sh) {
+T1Workspace& get_t1_workspace(int device, int bsz, int topk, int nproj, int Hi, int I, int Ho, int I_sh) {
     static std::mutex mtx;
     static std::map<int, T1Workspace> cache;
     std::lock_guard<std::mutex> lock(mtx);
@@ -162,6 +318,22 @@ T1Workspace& get_t1_workspace(int device, int bsz, int topk, int nproj, int I, i
         ws.out_f32 = at::zeros({std::max<int64_t>(need_of, 8 * 8192)}, opts_f);
     if (!ws.ctr_out.defined() || ws.ctr_out.numel() < need_co)
         ws.ctr_out = at::zeros({std::max<int64_t>(need_co, 8 * 64)}, opts_i);
+    if (bsz >= 2) {
+        const int64_t need_xi = static_cast<int64_t>(bsz) * (Hi >> 2);
+        const int64_t need_xs = static_cast<int64_t>(bsz) * (Hi >> 7);
+        if (!ws.x_i8.defined() || ws.x_i8.numel() < need_xi)
+            ws.x_i8 = at::empty({std::max<int64_t>(need_xi, 8 * 2048)}, opts_i);
+        if (!ws.x_scale.defined() || ws.x_scale.numel() < need_xs)
+            ws.x_scale = at::empty({std::max<int64_t>(need_xs, 8 * 64)}, opts_f);
+        if (!ws.grp_expert.defined() || ws.grp_expert.numel() < slots)
+            ws.grp_expert = at::empty({std::max<int64_t>(slots, 256)}, opts_i);
+        if (!ws.grp_count.defined() || ws.grp_count.numel() < slots)
+            ws.grp_count = at::empty({std::max<int64_t>(slots, 256)}, opts_i);
+        if (!ws.grp_slots.defined() || ws.grp_slots.numel() < slots * 8)
+            ws.grp_slots = at::empty({std::max<int64_t>(slots * 8, 256 * 8)}, opts_i);
+        if (!ws.num_groups.defined())
+            ws.num_groups = at::empty({1}, opts_i);
+    }
     if (I_sh > 0) {
         const int64_t need_spa = static_cast<int64_t>(bsz) * nproj * I_sh;
         const int64_t need_sca = static_cast<int64_t>(bsz) * (I_sh >> 7);
@@ -498,7 +670,7 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
             TORCH_CHECK(I_sh > 0 && (I_sh % 128) == 0,
                         "arbi_moe_decode: fused shared expert I_sh must be a multiple of 128");
         }
-        T1Workspace& ws = get_t1_workspace(device, p.bsz, p.topk, nproj, p.I, p.Ho, I_sh);
+        T1Workspace& ws = get_t1_workspace(device, p.bsz, p.topk, nproj, p.Hi, p.I, p.Ho, I_sh);
         ArbiMoeT1Params tp = {};
         tp.x = x.data_ptr();
         tp.x_stride = p.x_stride;
@@ -597,6 +769,76 @@ void arbi_moe_decode(const at::Tensor& x, const at::Tensor& sel, const at::Tenso
             }
             return best;
         };
+
+        // Grouped-expert path for bsz in 3..8: deduplicate experts across tokens so each
+        // unique hit expert (and the fused shared expert) reads its trellis weights ONCE.
+        // Enabled by default on sm_80..sm_90 (RTX 4090: -7 to -12 us/layer = -284 to -492 us
+        // across 40 layers); opt-in via ARBI_MOE_T1_GROUPED=1 on sm_100+ (RTX 5090's 96 MB L2
+        // + 170 SMs already caches repeated experts in ungrouped GU without prep overhead).
+        static const int grouped_env = env_int("ARBI_MOE_T1_GROUPED", -1);
+        const bool enable_grouped =
+            (grouped_env >= 0) ? (grouped_env != 0) : (cached_cc_major(device) < 10);
+        static const int min_grouped_bsz = env_int("ARBI_MOE_T1_GROUPED_MIN_BSZ", 3);
+        void* k_t1_gu_grp = kernel_t1_gu_grp(r_gu, cb, r_sh);
+        void* k_t1_dn_grp = kernel_t1_down_grp(rd, cb, r_sh);
+        if (p.bsz >= min_grouped_bsz && p.slots <= 256 && enable_grouped &&
+            k_t1_gu_grp != nullptr && k_t1_dn_grp != nullptr) {
+            tp.x_i8 = reinterpret_cast<uint32_t*>(ws.x_i8.data_ptr<int>());
+            tp.x_scale = ws.x_scale.data_ptr<float>();
+            tp.grp_expert = ws.grp_expert.data_ptr<int>();
+            tp.grp_count = ws.grp_count.data_ptr<int>();
+            tp.grp_slots = ws.grp_slots.data_ptr<int>();
+            tp.num_groups = ws.num_groups.data_ptr<int>();
+
+            const int prep_grid = 1 + p.bsz;
+            arbi_moe_t1_group_prep_kernel<<<dim3(prep_grid), dim3(256), 0, stream>>>(tp);
+            AK_CUDA_CHECK(cudaGetLastError());
+
+            const int nk_a = p.Hi >> 7;
+            const int base_a_raw = p.slots * nproj * (p.I >> 7);
+            const int ksa_override = env_int("ARBI_MOE_T1_GRP_KSA", 0);
+            const int t1_ksa = (ksa_override > 0 && (nk_a % ksa_override) == 0)
+                                   ? ksa_override
+                                   : pick_divisor(nk_a, base_a_raw, max_grid);
+            const int k_per_a = nk_a / t1_ksa;
+            const int routed_grid_a = base_a_raw * t1_ksa;
+            const int sh_groups = (p.bsz + 3) / 4;
+            int shared_grid_a = 0, ks_a_sh = 1, k_per_a_sh = nk_a;
+            if (has_shared) {
+                ks_a_sh = t1_ksa;
+                k_per_a_sh = nk_a / ks_a_sh;
+                shared_grid_a = sh_groups * nproj * (I_sh >> 7) * ks_a_sh;
+            }
+            const size_t smem_a = static_cast<size_t>(8 * 2 * 128 * std::max(r_gu, r_sh));
+            // Launch GU normally after prep (no gdc_wait stall on sm_120);
+            // GU calls arbi_pdl_release() so Down overlaps its d_words prefetch via PDL.
+            ::arbi_pdl::launch_as(
+                false,
+                reinterpret_cast<void (*)(const ArbiMoeT1Params, int, int, int, int, int)>(k_t1_gu_grp),
+                dim3(shared_grid_a + routed_grid_a), dim3(256), smem_a, stream, tp, t1_ksa, k_per_a,
+                shared_grid_a, ks_a_sh, k_per_a_sh);
+
+            const int nk_b = p.I >> 7;
+            const int base_b_raw = p.slots * (p.Ho >> 7);
+            const int t1_ksb = (base_b_raw * 4 >= sms * 3) ? 1 : pick_divisor(nk_b, base_b_raw, max_grid);
+            const int k_per_b = nk_b / t1_ksb;
+            const int routed_grid_b = base_b_raw * t1_ksb;
+            int shared_grid_b = 0, ks_b_sh = 1, k_per_b_sh = 1;
+            if (has_shared) {
+                const int nk_b_sh = I_sh >> 7;
+                ks_b_sh = (base_b_raw * 4 >= sms * 3) ? 1 : pick_divisor(nk_b_sh, sh_groups * (p.Ho >> 7), max_grid);
+                k_per_b_sh = nk_b_sh / ks_b_sh;
+                shared_grid_b = sh_groups * (p.Ho >> 7) * ks_b_sh;
+            }
+            const size_t smem_b = static_cast<size_t>(8 * 2 * 128 * std::max(rd, r_sh));
+            const bool use_pdl_b = kernel_waits_cached(k_t1_dn_grp);
+            ::arbi_pdl::launch_as(
+                use_pdl_b,
+                reinterpret_cast<void (*)(const ArbiMoeT1Params, int, int, int, int, int)>(k_t1_dn_grp),
+                dim3(shared_grid_b + routed_grid_b), dim3(256), smem_b, stream, tp, t1_ksb, k_per_b,
+                shared_grid_b, ks_b_sh, k_per_b_sh);
+            return;
+        }
 
         const int nk_a = p.Hi >> 7;
         const int base_a = p.slots * nproj * (p.I >> 7);
