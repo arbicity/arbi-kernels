@@ -69,6 +69,19 @@ __device__ __forceinline__ uint4 dense_ldg_u4_l2_128b(const uint4* ptr)
 #endif
 }
 
+__device__ __forceinline__ uint4 dense_ldg_u4_evict_l2_128b(const uint4* ptr)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint4 v;
+    asm("ld.global.L1::evict_first.L2::128B.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr));
+    return v;
+#else
+    return __ldg(ptr);
+#endif
+}
+
 __device__ __forceinline__ uint32_t dense_e2m1x2_f16x2(uint8_t b)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
@@ -239,8 +252,8 @@ __device__ __forceinline__ void dense_store_epilogue_row(
     }
 }
 
-template <typename ActT, int BlockThreads = 256, bool HasNorm = false>
-__global__ __launch_bounds__(BlockThreads, 2) void nvfp4_w4a16_dense_m1_kernel(
+template <typename ActT, int BlockThreads = 128, bool HasNorm = false>
+__global__ __launch_bounds__(BlockThreads, BlockThreads <= 128 ? 6 : 2) void nvfp4_w4a16_dense_m1_kernel(
     const ActT* __restrict__ x,
     const uint8_t* __restrict__ w_code,
     const uint8_t* __restrict__ w_scale,
@@ -286,18 +299,18 @@ __global__ __launch_bounds__(BlockThreads, 2) void nvfp4_w4a16_dense_m1_kernel(
     uint16_t sc1_pre = 0u;
     bool has_pre = false;
     if (first_r0 < r_end && lane < n_blk32) {
-        w0_pre = dense_ldg_u4_l2_128b(wc_u4 + static_cast<size_t>(first_r0) * ld_code_u4 + lane);
+        w0_pre =
+            dense_ldg_u4_evict_l2_128b(wc_u4 + static_cast<size_t>(first_r0) * ld_code_u4 + lane);
         sc0_pre = __ldg(ws_u16 + static_cast<size_t>(first_r0) * ld_scale_u16 + lane);
         if (first_r1 < r_end) {
-            w1_pre =
-                dense_ldg_u4_l2_128b(wc_u4 + static_cast<size_t>(first_r1) * ld_code_u4 + lane);
+            w1_pre = dense_ldg_u4_evict_l2_128b(
+                wc_u4 + static_cast<size_t>(first_r1) * ld_code_u4 + lane);
             sc1_pre = __ldg(ws_u16 + static_cast<size_t>(first_r1) * ld_scale_u16 + lane);
         }
         has_pre = true;
     }
 
     arbi_pdl_wait();
-    arbi_pdl_release();
 
     // Stage x [1, K] into SMEM as FP16 once per CTA (with optional fused RMSNorm).
     if constexpr (HasNorm) {
@@ -396,8 +409,8 @@ __global__ __launch_bounds__(BlockThreads, 2) void nvfp4_w4a16_dense_m1_kernel(
                 sc1_cur = sc1_pre;
                 has_pre = false;
             } else {
-                w0_cur = dense_ldg_u4_l2_128b(wc0 + lane);
-                w1_cur = dense_ldg_u4_l2_128b(wc1 + lane);
+                w0_cur = dense_ldg_u4_evict_l2_128b(wc0 + lane);
+                w1_cur = dense_ldg_u4_evict_l2_128b(wc1 + lane);
                 sc0_cur = __ldg(ws0 + lane);
                 sc1_cur = __ldg(ws1 + lane);
             }
@@ -408,8 +421,8 @@ __global__ __launch_bounds__(BlockThreads, 2) void nvfp4_w4a16_dense_m1_kernel(
                 uint16_t sc0_nxt, sc1_nxt;
                 const int kb_nxt = kb + 32;
                 if (kb_nxt < n_blk32) {
-                    w0_nxt = dense_ldg_u4_l2_128b(wc0 + kb_nxt);
-                    w1_nxt = dense_ldg_u4_l2_128b(wc1 + kb_nxt);
+                    w0_nxt = dense_ldg_u4_evict_l2_128b(wc0 + kb_nxt);
+                    w1_nxt = dense_ldg_u4_evict_l2_128b(wc1 + kb_nxt);
                     sc0_nxt = __ldg(ws0 + kb_nxt);
                     sc1_nxt = __ldg(ws1 + kb_nxt);
                 }
@@ -459,7 +472,7 @@ __global__ __launch_bounds__(BlockThreads, 2) void nvfp4_w4a16_dense_m1_kernel(
                 sc0_cur = sc0_pre;
                 has_pre = false;
             } else {
-                w0_cur = dense_ldg_u4_l2_128b(wc0 + lane);
+                w0_cur = dense_ldg_u4_evict_l2_128b(wc0 + lane);
                 sc0_cur = __ldg(ws0 + lane);
             }
 
@@ -469,7 +482,7 @@ __global__ __launch_bounds__(BlockThreads, 2) void nvfp4_w4a16_dense_m1_kernel(
                 uint16_t sc0_nxt;
                 const int kb_nxt = kb + 32;
                 if (kb_nxt < n_blk32) {
-                    w0_nxt = dense_ldg_u4_l2_128b(wc0 + kb_nxt);
+                    w0_nxt = dense_ldg_u4_evict_l2_128b(wc0 + kb_nxt);
                     sc0_nxt = __ldg(ws0 + kb_nxt);
                 }
                 const uint4* xp = s_xu4 + kb * 4;
@@ -490,6 +503,126 @@ __global__ __launch_bounds__(BlockThreads, 2) void nvfp4_w4a16_dense_m1_kernel(
                                      acc0);
         }
     }
+    arbi_pdl_release();
+}
+
+// ---------------------------------------------------------------------------
+// Path 1B: M == 1 Zero-SMEM KSplit=4 Half-Warp GEMV (2 rows/CTA, 128 threads)
+//   - Designed for narrow-to-medium N (e.g. N=512..4096, K>=2048) where 8-row
+//     CTAs under-fill high-SM GPUs (sm_120 170 SMs, sm_89 128 SMs).
+//   - 8 half-warps per CTA: 4 half-warps split K on row 0, 4 on row 1.
+//   - Zero SMEM staging of x (direct L1/L2 __ldg), zero initial __syncthreads,
+//     pre-PDL-wait prefetch, L1::evict_first.L2::128B streaming weight loads,
+//     late arbi_pdl_release(), bit-exact deterministic 4-way SMEM reduction.
+// ---------------------------------------------------------------------------
+template <typename ActT>
+__device__ __forceinline__ void dense_load_x32_f16(
+    const ActT* __restrict__ x, int kb, uint4& x0, uint4& x1, uint4& x2, uint4& x3)
+{
+    const uint4* x_u4 = reinterpret_cast<const uint4*>(x) + static_cast<size_t>(kb) * 4;
+    const uint4 r0 = __ldg(x_u4 + 0);
+    const uint4 r1 = __ldg(x_u4 + 1);
+    const uint4 r2 = __ldg(x_u4 + 2);
+    const uint4 r3 = __ldg(x_u4 + 3);
+    if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+        x0 = make_uint4(dense_bf16x2_to_f16x2(r0.x), dense_bf16x2_to_f16x2(r0.y),
+                        dense_bf16x2_to_f16x2(r0.z), dense_bf16x2_to_f16x2(r0.w));
+        x1 = make_uint4(dense_bf16x2_to_f16x2(r1.x), dense_bf16x2_to_f16x2(r1.y),
+                        dense_bf16x2_to_f16x2(r1.z), dense_bf16x2_to_f16x2(r1.w));
+        x2 = make_uint4(dense_bf16x2_to_f16x2(r2.x), dense_bf16x2_to_f16x2(r2.y),
+                        dense_bf16x2_to_f16x2(r2.z), dense_bf16x2_to_f16x2(r2.w));
+        x3 = make_uint4(dense_bf16x2_to_f16x2(r3.x), dense_bf16x2_to_f16x2(r3.y),
+                        dense_bf16x2_to_f16x2(r3.z), dense_bf16x2_to_f16x2(r3.w));
+    } else {
+        x0 = r0;
+        x1 = r1;
+        x2 = r2;
+        x3 = r3;
+    }
+}
+
+template <typename ActT>
+__global__ __launch_bounds__(128, 6) void nvfp4_w4a16_dense_m1_ks4_kernel(
+    const ActT* __restrict__ x,
+    const uint8_t* __restrict__ w_code,
+    const uint8_t* __restrict__ w_scale,
+    const float* __restrict__ w_gs,
+    const ActT* __restrict__ bias,
+    ActT* __restrict__ out,
+    int N,
+    int K,
+    int ld_scale,
+    int w_groups,
+    float alpha)
+{
+    __shared__ float s_part[2][4];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int hw = tid >> 4;       // 0..7
+    const int lane = tid & 15;     // 0..15
+    const int row_local = hw >> 2; // 0 or 1
+    const int k_grp = hw & 3;      // 0..3
+    const int row = static_cast<int>(blockIdx.x) * 2 + row_local;
+
+    const int n_blk32 = K >> 5;
+    const size_t ld_code_u4 = static_cast<size_t>(K >> 5);
+    const size_t ld_scale_u16 = static_cast<size_t>(ld_scale >> 1);
+    const uint4* wc_row =
+        reinterpret_cast<const uint4*>(w_code) + static_cast<size_t>(row) * ld_code_u4;
+    const uint16_t* ws_row =
+        reinterpret_cast<const uint16_t*>(w_scale) + static_cast<size_t>(row) * ld_scale_u16;
+
+    const int kb0 = k_grp * 16 + lane;
+    uint4 w_cur = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t sc_cur = 0u;
+    if (kb0 < n_blk32) {
+        w_cur = dense_ldg_u4_evict_l2_128b(wc_row + kb0);
+        sc_cur = __ldg(ws_row + kb0);
+    }
+
+    arbi_pdl_wait();
+
+    float acc = 0.0f;
+    if (kb0 < n_blk32) {
+        #pragma unroll 1
+        for (int kb = kb0; kb < n_blk32; kb += 64) {
+            uint4 w_nxt;
+            uint16_t sc_nxt;
+            const int kb_nxt = kb + 64;
+            if (kb_nxt < n_blk32) {
+                w_nxt = dense_ldg_u4_evict_l2_128b(wc_row + kb_nxt);
+                sc_nxt = __ldg(ws_row + kb_nxt);
+            }
+            uint4 x0, x1, x2, x3;
+            dense_load_x32_f16<ActT>(x, kb, x0, x1, x2, x3);
+            acc += dot32_nvfp4_f16_regs(w_cur, sc_cur, x0, x1, x2, x3);
+            if (kb_nxt < n_blk32) {
+                w_cur = w_nxt;
+                sc_cur = sc_nxt;
+            }
+        }
+    }
+
+    const uint32_t hw_mask = (hw & 1) ? 0xffff0000u : 0x0000ffffu;
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        acc += __shfl_xor_sync(hw_mask, acc, off);
+    }
+    if (lane == 0) {
+        s_part[row_local][k_grp] = acc;
+    }
+    __syncthreads();
+
+    if (tid < 2) {
+        const int r_out = static_cast<int>(blockIdx.x) * 2 + tid;
+        const float total =
+            (s_part[tid][0] + s_part[tid][1]) + (s_part[tid][2] + s_part[tid][3]);
+        const int per_group = (w_groups > 1) ? (N / w_groups) : N;
+        const float wg_single = (w_gs != nullptr && w_groups <= 1) ? w_gs[0] : 1.0f;
+        dense_store_epilogue_row(out, w_gs, bias, r_out, per_group, w_groups, wg_single, alpha,
+                                 total);
+    }
+    arbi_pdl_release();
 }
 
 // ---------------------------------------------------------------------------

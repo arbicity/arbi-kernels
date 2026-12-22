@@ -289,9 +289,10 @@ void w4a16_moe_decode(
         x.get_device(), T, H, non_gated, sh_w13_code, sh_w13_scale, sh_w13_gs, sh_w2_code,
         sh_w2_scale, sh_w2_gs, sh_gate_weight);
     if (T <= 2) {
-        const int max_inter = has_fused_sh ? std::max(inter, sh.sh_inter) : inter;
-        const dim3 gu_grid(static_cast<unsigned>(max_inter / 8),
-                           static_cast<unsigned>(top_k + (has_fused_sh ? 1 : 0)),
+        const int routed_ctas_per_e = inter / 4;
+        const int routed_ctas = top_k * routed_ctas_per_e;
+        const int sh_ctas = has_fused_sh ? (sh.sh_inter / 4) : 0;
+        const dim3 gu_grid(static_cast<unsigned>(sh_ctas + routed_ctas),
                            static_cast<unsigned>(T));
         const size_t gu_smem = static_cast<size_t>(H) * sizeof(__half);
         auto launch_t1_gu = [&]<bool IsBf16, bool IsMx, bool NonGated>() {
@@ -300,7 +301,7 @@ void w4a16_moe_decode(
                 gu_smem, stream, topk_ids.data_ptr<int32_t>(), w13_code.data_ptr<uint8_t>(),
                 w13_scale.data_ptr<uint8_t>(), w13_gs_ptr, w13_groups,
                 reinterpret_cast<const uint16_t*>(x.data_ptr()), h_ptr, H, inter, top_k, E,
-                static_cast<int>(act), p0f, p1f, inv_p0, inv_p1, sh);
+                static_cast<int>(act), p0f, p1f, inv_p0, inv_p1, sh, sh_ctas, routed_ctas_per_e);
         };
         auto dispatch_t1_gu = [&]<bool IsBf16>() {
             if (is_mx) {

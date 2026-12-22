@@ -27,6 +27,7 @@ struct DenseStreamkWs {
     at::Tensor tree_slots;
     int max_ctas = 0;
     int sm_count = 0;
+    int cc_major = 0;
 };
 
 DenseStreamkWs& get_dense_ws(int device)
@@ -39,6 +40,7 @@ DenseStreamkWs& get_dense_ws(int device)
         cudaDeviceProp prop{};
         C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
         ws.sm_count = std::max(1, prop.multiProcessorCount);
+        ws.cc_major = prop.major;
         ws.max_ctas = ws.sm_count * 2;
         constexpr int kSlotElems = 16 * 64;
         const auto opt = at::TensorOptions().device(at::kCUDA, device);
@@ -74,29 +76,61 @@ void launch_typed(
     cudaStream_t stream)
 {
     const int sm_count = ws_buf.sm_count;
+    const bool is_blackwell = (ws_buf.cc_major >= 12);
     const bool has_norm = (norm_weight_ptr != nullptr);
 
-    // Path 1: M == 1 persistent zero-sync warp-local 2-row GEMV.
-    // Use whenever x_fp16 fits cleanly in SMEM (K <= 16384 -> <= 32 KiB).
-    // Even for narrow N (e.g. N=128..640 on 170-SM RTX 5090), zero-sync m1_kernel
-    // is 2.0-2.7x faster than Path 2's Stream-K TileM=8 Tensor-Core reduction.
+    // Path 1: M == 1 high-occupancy GEMV (zero-workspace, zero-atomic).
+    // - Path 1B (KSplit=4 half-warp, 2 rows/CTA, zero SMEM): fires for narrow-to-medium N
+    //   where 8-row CTAs under-fill the GPU (on sm_120+ up to 4*sm_count 8-row groups;
+    //   on sm_89 and older when N/8 < sm_count).
+    // - Path 1A: on sm_120+, 128-thread (4 warps/CTA, 6 CTAs/SM, up to 12*sm_count CTAs)
+    //   hits 84-90% of GDDR7 HBM roofline; on sm_89 and older, 256-thread 2*sm_count
+    //   preserves peak L2/SMEM efficiency with zero regression.
+    const int ks4_max_groups8 = is_blackwell ? (sm_count * 4) : sm_count;
+    if (M == 1 && !has_norm && K >= 2048 && (N / 8) < ks4_max_groups8) {
+        const int grid = N / 2;
+        auto kernel = nvfp4_w4a16_dense_m1_ks4_kernel<ActT>;
+        ARBI_PDL_LAUNCH(
+            kernel, dim3(static_cast<unsigned>(grid)), dim3(128u), 0, stream,
+            x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, out_ptr,
+            N, K, ld_scale, w_groups, alpha);
+        return;
+    }
     if (M == 1 && K <= 16384) {
-        constexpr int kBlockThreads = 256;  // 8 warps/CTA
-        const int max_groups = (N + 7) / 8;
-        const int grid = std::min(sm_count * 2, max_groups);
+        const int max_groups8 = (N + 7) / 8;
         const size_t smem_bytes = static_cast<size_t>(K) * sizeof(__half);
-        if (has_norm) {
-            auto kernel = nvfp4_w4a16_dense_m1_kernel<ActT, kBlockThreads, true>;
-            ARBI_PDL_LAUNCH(
-                kernel, dim3(static_cast<unsigned>(grid)), dim3(kBlockThreads), smem_bytes, stream,
-                x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, norm_weight_ptr, out_ptr,
-                N, K, ld_scale, w_groups, alpha, rms_eps);
+        if (is_blackwell) {
+            constexpr int kBlockThreads = 128;
+            const int grid = std::min(sm_count * 12, max_groups8);
+            if (has_norm) {
+                auto kernel = nvfp4_w4a16_dense_m1_kernel<ActT, kBlockThreads, true>;
+                ARBI_PDL_LAUNCH(
+                    kernel, dim3(static_cast<unsigned>(grid)), dim3(kBlockThreads), smem_bytes,
+                    stream, x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, norm_weight_ptr,
+                    out_ptr, N, K, ld_scale, w_groups, alpha, rms_eps);
+            } else {
+                auto kernel = nvfp4_w4a16_dense_m1_kernel<ActT, kBlockThreads, false>;
+                ARBI_PDL_LAUNCH(
+                    kernel, dim3(static_cast<unsigned>(grid)), dim3(kBlockThreads), smem_bytes,
+                    stream, x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, norm_weight_ptr,
+                    out_ptr, N, K, ld_scale, w_groups, alpha, rms_eps);
+            }
         } else {
-            auto kernel = nvfp4_w4a16_dense_m1_kernel<ActT, kBlockThreads, false>;
-            ARBI_PDL_LAUNCH(
-                kernel, dim3(static_cast<unsigned>(grid)), dim3(kBlockThreads), smem_bytes, stream,
-                x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, norm_weight_ptr, out_ptr,
-                N, K, ld_scale, w_groups, alpha, rms_eps);
+            constexpr int kBlockThreads = 256;
+            const int grid = std::min(sm_count * 2, max_groups8);
+            if (has_norm) {
+                auto kernel = nvfp4_w4a16_dense_m1_kernel<ActT, kBlockThreads, true>;
+                ARBI_PDL_LAUNCH(
+                    kernel, dim3(static_cast<unsigned>(grid)), dim3(kBlockThreads), smem_bytes,
+                    stream, x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, norm_weight_ptr,
+                    out_ptr, N, K, ld_scale, w_groups, alpha, rms_eps);
+            } else {
+                auto kernel = nvfp4_w4a16_dense_m1_kernel<ActT, kBlockThreads, false>;
+                ARBI_PDL_LAUNCH(
+                    kernel, dim3(static_cast<unsigned>(grid)), dim3(kBlockThreads), smem_bytes,
+                    stream, x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, norm_weight_ptr,
+                    out_ptr, N, K, ld_scale, w_groups, alpha, rms_eps);
+            }
         }
         return;
     }

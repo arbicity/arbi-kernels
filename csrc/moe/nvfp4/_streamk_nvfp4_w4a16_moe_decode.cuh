@@ -559,7 +559,9 @@ __global__ __launch_bounds__(128, 6) void w4a16_moe_t1_gate_up_kernel(
     float p1,
     float inv_p0,
     float inv_p1,
-    W4A16SharedParams sh)
+    W4A16SharedParams sh,
+    int sh_ctas,
+    int routed_ctas_per_e)
 {
     extern __shared__ __align__(16) uint8_t smem[];
     __half2* s_xh2 = reinterpret_cast<__half2*>(smem);
@@ -568,11 +570,20 @@ __global__ __launch_bounds__(128, 6) void w4a16_moe_t1_gate_up_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int q = static_cast<int>(blockIdx.y);
-    const int t_idx = static_cast<int>(blockIdx.z);
-    const bool is_shared = (q == top_k);
+    const int u = static_cast<int>(blockIdx.x);
+    const int t_idx = static_cast<int>(blockIdx.y);
+    const bool is_shared = (u < sh_ctas);
+    int q = top_k;
+    int ch = 0;
+    if (is_shared) {
+        ch = u * 4 + warp;
+    } else {
+        const int ru = u - sh_ctas;
+        q = ru / routed_ctas_per_e;
+        const int ch_blk = ru - q * routed_ctas_per_e;
+        ch = ch_blk * 4 + warp;
+    }
     const int cur_inter = is_shared ? sh.sh_inter : inter;
-    const int ch0 = static_cast<int>(blockIdx.x) * 8 + warp * 2;
 
     arbi_pdl_wait();
 
@@ -580,7 +591,7 @@ __global__ __launch_bounds__(128, 6) void w4a16_moe_t1_gate_up_kernel(
     const int slot = t_idx * top_k + q;
     const int e = is_shared ? 0 : topk_ids[slot];
 
-    if (is_shared && blockIdx.x == 0 && sh.gate_w != nullptr && warp == 0) {
+    if (is_shared && u == 0 && sh.gate_w != nullptr && warp == 0) {
         float gsum = 0.0f;
         for (int col = lane * 2; col < K; col += 64) {
             float x0, x1, w0, w1;
@@ -614,15 +625,18 @@ __global__ __launch_bounds__(128, 6) void w4a16_moe_t1_gate_up_kernel(
         }
     }
 
-    if (ch0 >= cur_inter) return;
+    if (ch >= cur_inter) {
+        arbi_pdl_release();
+        return;
+    }
 
     __half* h_out = is_shared ? (sh.sh_h + static_cast<size_t>(t_idx) * sh.sh_inter)
                               : (H + static_cast<size_t>(slot) * inter);
     if (!is_shared && (e < 0 || e >= n_experts)) {
         if (lane == 0) {
-            if (ch0 < cur_inter) h_out[ch0] = __float2half_rn(0.0f);
-            if (ch0 + 1 < cur_inter) h_out[ch0 + 1] = __float2half_rn(0.0f);
+            h_out[ch] = __float2half_rn(0.0f);
         }
+        arbi_pdl_release();
         return;
     }
 
@@ -662,108 +676,117 @@ __global__ __launch_bounds__(128, 6) void w4a16_moe_t1_gate_up_kernel(
                           : 1.0f;
 
     using ScElemT = std::conditional_t<IsMxFp4, uint8_t, uint16_t>;
-    float out_hv[2];
+    float out_hv = 0.0f;
     if (is_shared && sh.sh_fmt == kShFmtF16) {
         const int k_u4 = K >> 3;
         const uint4* wc_f16 = reinterpret_cast<const uint4*>(sh.w13_code);
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int ch = ch0 + p;
-            const uint4* wcg = wc_f16 + static_cast<size_t>(ch) * k_u4;
-            const uint4* wcu =
-                NonGated ? nullptr : (wc_f16 + static_cast<size_t>(cur_inter + ch) * k_u4);
-            __half2 ag0 = __float2half2_rn(0.0f);
-            __half2 ag1 = __float2half2_rn(0.0f);
-            __half2 au0 = __float2half2_rn(0.0f);
-            __half2 au1 = __float2half2_rn(0.0f);
+        const uint4* wcg = wc_f16 + static_cast<size_t>(ch) * k_u4;
+        const uint4* wcu =
+            NonGated ? nullptr : (wc_f16 + static_cast<size_t>(cur_inter + ch) * k_u4);
+        __half2 ag0 = __float2half2_rn(0.0f);
+        __half2 ag1 = __float2half2_rn(0.0f);
+        __half2 au0 = __float2half2_rn(0.0f);
+        __half2 au1 = __float2half2_rn(0.0f);
 #pragma unroll 2
-            for (int i = lane; i < k_u4; i += 32) {
-                const uint4 xv = s_xu4[i];
-                const __half2* hx = reinterpret_cast<const __half2*>(&xv);
-                const uint4 wg = w4a16_ldg_u4_l2_128b(wcg + i);
-                const __half2* hwg = reinterpret_cast<const __half2*>(&wg);
-                ag0 = __hfma2(hwg[0], hx[0], ag0);
-                ag1 = __hfma2(hwg[1], hx[1], ag1);
-                ag0 = __hfma2(hwg[2], hx[2], ag0);
-                ag1 = __hfma2(hwg[3], hx[3], ag1);
-                if constexpr (!NonGated) {
-                    const uint4 wu = w4a16_ldg_u4_l2_128b(wcu + i);
-                    const __half2* hwu = reinterpret_cast<const __half2*>(&wu);
-                    au0 = __hfma2(hwu[0], hx[0], au0);
-                    au1 = __hfma2(hwu[1], hx[1], au1);
-                    au0 = __hfma2(hwu[2], hx[2], au0);
-                    au1 = __hfma2(hwu[3], hx[3], au1);
-                }
-            }
-            const float2 fg = __half22float2(__hadd2(ag0, ag1));
-            float acc_g = fg.x + fg.y;
-            float acc_u = 0.0f;
+        for (int i = lane; i < k_u4; i += 32) {
+            const uint4 xv = s_xu4[i];
+            const __half2* hx = reinterpret_cast<const __half2*>(&xv);
+            const uint4 wg = w4a16_ldg_u4_evict_l2_128b(wcg + i);
+            const __half2* hwg = reinterpret_cast<const __half2*>(&wg);
+            ag0 = __hfma2(hwg[0], hx[0], ag0);
+            ag1 = __hfma2(hwg[1], hx[1], ag1);
+            ag0 = __hfma2(hwg[2], hx[2], ag0);
+            ag1 = __hfma2(hwg[3], hx[3], ag1);
             if constexpr (!NonGated) {
-                const float2 fu = __half22float2(__hadd2(au0, au1));
-                acc_u = fu.x + fu.y;
+                const uint4 wu = w4a16_ldg_u4_evict_l2_128b(wcu + i);
+                const __half2* hwu = reinterpret_cast<const __half2*>(&wu);
+                au0 = __hfma2(hwu[0], hx[0], au0);
+                au1 = __hfma2(hwu[1], hx[1], au1);
+                au0 = __hfma2(hwu[2], hx[2], au0);
+                au1 = __hfma2(hwu[3], hx[3], au1);
             }
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                acc_g += __shfl_xor_sync(0xffffffffu, acc_g, off);
-                if constexpr (!NonGated) {
-                    acc_u += __shfl_xor_sync(0xffffffffu, acc_u, off);
-                }
-            }
-            out_hv[p] = w4a16_activation(
-                acc_g, NonGated ? 0.0f : acc_u, act, p0, p1, inv_p0, inv_p1);
         }
+        const float2 fg = __half22float2(__hadd2(ag0, ag1));
+        float acc_g = fg.x + fg.y;
+        float acc_u = 0.0f;
+        if constexpr (!NonGated) {
+            const float2 fu = __half22float2(__hadd2(au0, au1));
+            acc_u = fu.x + fu.y;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc_g += __shfl_xor_sync(0xffffffffu, acc_g, off);
+            if constexpr (!NonGated) {
+                acc_u += __shfl_xor_sync(0xffffffffu, acc_u, off);
+            }
+        }
+        out_hv =
+            w4a16_activation(acc_g, NonGated ? 0.0f : acc_u, act, p0, p1, inv_p0, inv_p1);
     } else if (is_shared && sh.sh_fmt == kShFmtFp8) {
         const int k_u4 = K >> 4;  // 16 FP8 weights per uint4
         const uint4* wc_fp8 = reinterpret_cast<const uint4*>(sh.w13_code);
         const bool has_blk_sc = (sh.w13_fp8_scale != nullptr && sh.w13_fp8_k_blocks > 1);
         const bool has_row_sc = (sh.w13_fp8_scale != nullptr && sh.w13_fp8_k_blocks == 1);
-#pragma unroll
-        for (int p = 0; p < 2; ++p) {
-            const int ch = ch0 + p;
-            const uint4* wcg = wc_fp8 + static_cast<size_t>(ch) * k_u4;
-            const uint4* wcu =
-                NonGated ? nullptr : (wc_fp8 + static_cast<size_t>(cur_inter + ch) * k_u4);
-            const float* scg_row =
-                has_blk_sc ? (sh.w13_fp8_scale + static_cast<size_t>(ch) * sh.w13_fp8_k_blocks)
-                           : nullptr;
-            const float* scu_row =
-                (has_blk_sc && !NonGated)
-                    ? (sh.w13_fp8_scale +
-                       static_cast<size_t>(cur_inter + ch) * sh.w13_fp8_k_blocks)
-                    : nullptr;
-            float acc_g = 0.0f;
-            float acc_u = 0.0f;
-#pragma unroll 2
+        const uint4* wcg = wc_fp8 + static_cast<size_t>(ch) * k_u4;
+        const uint4* wcu =
+            NonGated ? nullptr : (wc_fp8 + static_cast<size_t>(cur_inter + ch) * k_u4);
+        const float* scg_row =
+            has_blk_sc ? (sh.w13_fp8_scale + static_cast<size_t>(ch) * sh.w13_fp8_k_blocks)
+                       : nullptr;
+        const float* scu_row =
+            (has_blk_sc && !NonGated)
+                ? (sh.w13_fp8_scale + static_cast<size_t>(cur_inter + ch) * sh.w13_fp8_k_blocks)
+                : nullptr;
+        float acc_g = 0.0f;
+        float acc_u = 0.0f;
+        if (lane < k_u4) {
+            uint4 wg_cur = w4a16_ldg_u4_evict_l2_128b(wcg + lane);
+            uint4 wu_cur = make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (!NonGated) {
+                wu_cur = w4a16_ldg_u4_evict_l2_128b(wcu + lane);
+            }
+            #pragma unroll 1
             for (int i = lane; i < k_u4; i += 32) {
+                uint4 wg_nxt, wu_nxt;
+                if (i + 32 < k_u4) {
+                    wg_nxt = w4a16_ldg_u4_evict_l2_128b(wcg + i + 32);
+                    if constexpr (!NonGated) {
+                        wu_nxt = w4a16_ldg_u4_evict_l2_128b(wcu + i + 32);
+                    }
+                }
                 const uint4 x0 = s_xu4[2 * i];
                 const uint4 x1 = s_xu4[2 * i + 1];
-                const uint4 wg = w4a16_ldg_u4_l2_128b(wcg + i);
-                const float dg = dot16_fp8_f16(wg, x0, x1);
+                const float dg = dot16_fp8_f16(wg_cur, x0, x1);
                 acc_g += has_blk_sc ? (dg * __ldg(scg_row + (i >> 3))) : dg;
                 if constexpr (!NonGated) {
-                    const uint4 wu = w4a16_ldg_u4_l2_128b(wcu + i);
-                    const float du = dot16_fp8_f16(wu, x0, x1);
+                    const float du = dot16_fp8_f16(wu_cur, x0, x1);
                     acc_u += has_blk_sc ? (du * __ldg(scu_row + (i >> 3))) : du;
                 }
-            }
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                acc_g += __shfl_xor_sync(0xffffffffu, acc_g, off);
-                if constexpr (!NonGated) {
-                    acc_u += __shfl_xor_sync(0xffffffffu, acc_u, off);
+                if (i + 32 < k_u4) {
+                    wg_cur = wg_nxt;
+                    if constexpr (!NonGated) {
+                        wu_cur = wu_nxt;
+                    }
                 }
             }
-            const float rg = has_row_sc ? __ldg(sh.w13_fp8_scale + ch) : 1.0f;
-            const float ru =
-                (has_row_sc && !NonGated) ? __ldg(sh.w13_fp8_scale + cur_inter + ch) : 1.0f;
-            out_hv[p] = w4a16_activation(
-                __fmul_rn(acc_g, sg * rg), NonGated ? 0.0f : __fmul_rn(acc_u, su * ru), act, p0,
-                p1, inv_p0, inv_p1);
         }
-    } else {
 #pragma unroll
-    for (int p = 0; p < 2; ++p) {
-        const int ch = ch0 + p;
+        for (int off = 16; off > 0; off >>= 1) {
+            acc_g += __shfl_xor_sync(0xffffffffu, acc_g, off);
+            if constexpr (!NonGated) {
+                acc_u += __shfl_xor_sync(0xffffffffu, acc_u, off);
+            }
+        }
+        const float rg = has_row_sc ? __ldg(sh.w13_fp8_scale + ch) : 1.0f;
+        const float ru =
+            (has_row_sc && !NonGated) ? __ldg(sh.w13_fp8_scale + cur_inter + ch) : 1.0f;
+        out_hv = w4a16_activation(
+            __fmul_rn(acc_g, sg * rg), NonGated ? 0.0f : __fmul_rn(acc_u, su * ru), act, p0, p1,
+            inv_p0, inv_p1);
+    } else {
+        // Zero-spill 1-channel-per-warp (4 ch/CTA) double-buffered K-loop:
+        // doubles CTA occupancy (e.g. 1024 CTAs = 6 CTAs/SM on 170-SM sm_120)
+        // with <48 regs/thread and zero local-memory spills.
         const uint4* wcg =
             reinterpret_cast<const uint4*>(wc + static_cast<size_t>(ch) * code_row_b);
         const ScElemT* wsg =
@@ -832,15 +855,13 @@ __global__ __launch_bounds__(128, 6) void w4a16_moe_t1_gate_up_kernel(
                 acc_u += __shfl_xor_sync(0xffffffffu, acc_u, off);
             }
         }
-        out_hv[p] = w4a16_activation(
+        out_hv = w4a16_activation(
             __fmul_rn(acc_g, sg), NonGated ? 0.0f : __fmul_rn(acc_u, su), act, p0, p1, inv_p0,
             inv_p1);
     }
-    }
 
     if (lane == 0) {
-        h_out[ch0] = __float2half_rn(out_hv[0]);
-        h_out[ch0 + 1] = __float2half_rn(out_hv[1]);
+        h_out[ch] = __float2half_rn(out_hv);
     }
     arbi_pdl_release();
 }
