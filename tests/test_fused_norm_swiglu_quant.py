@@ -20,8 +20,22 @@ from arbi_kernels import (
 
 _E2M1_LUT = torch.tensor(
     [
-        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        4.0,
+        6.0,
+        -0.0,
+        -0.5,
+        -1.0,
+        -1.5,
+        -2.0,
+        -3.0,
+        -4.0,
+        -6.0,
     ],
     dtype=torch.float32,
 )
@@ -30,9 +44,7 @@ _E2M1_LUT = torch.tensor(
 def _dequant_nvfp4(code: torch.Tensor, scale: torch.Tensor, gs: torch.Tensor) -> torch.Tensor:
     lut = _E2M1_LUT.to(code.device)
     if code.ndim == 3:
-        return sum(
-            _dequant_nvfp4(code[t], scale[t], gs) for t in range(int(code.shape[0]))
-        )
+        return sum(_dequant_nvfp4(code[t], scale[t], gs) for t in range(int(code.shape[0])))
     rows, half_k = code.shape
     k = half_k * 2
     lo = lut[(code & 0x0F).long()]
@@ -97,7 +109,9 @@ def test_add_rmsnorm_nvfp4_quant_parity(rows, k, with_residual, weight_offset, t
     torch.manual_seed(42)
     x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * 0.5
     w = torch.randn(k, device="cuda", dtype=torch.bfloat16) * 0.2 + (0.0 if weight_offset else 1.0)
-    res_fused = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * 0.5 if with_residual else None
+    res_fused = (
+        torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * 0.5 if with_residual else None
+    )
     res_ref = res_fused.clone() if with_residual else None
 
     code, scale, gs = add_rmsnorm_nvfp4_quant(
@@ -125,7 +139,9 @@ def test_add_rmsnorm_nvfp4_quant_parity(rows, k, with_residual, weight_offset, t
     deq_fused = _dequant_nvfp4(code, scale, gs)
     deq_ref = _dequant_nvfp4(ref_code, ref_scale, ref_gs)
     cos = _cos(deq_fused, deq_ref)
-    assert cos >= 0.9999, f"cos={cos:.6f} < 0.9999 (rows={rows}, k={k}, res={with_residual}, off={weight_offset}, t={terms})"
+    assert cos >= 0.9999, (
+        f"cos={cos:.6f} < 0.9999 (rows={rows}, k={k}, res={with_residual}, off={weight_offset}, t={terms})"
+    )
     torch.testing.assert_close(gs, ref_gs, rtol=1e-4, atol=1e-5)
 
 
@@ -167,7 +183,9 @@ def test_swiglu_nvfp4_quant_parity(rows, inter, separate_up, clamp_limit, terms)
     deq_fused = _dequant_nvfp4(code, scale, gs)
     deq_ref = _dequant_nvfp4(ref_code, ref_scale, ref_gs)
     cos = _cos(deq_fused, deq_ref)
-    assert cos >= 0.9999, f"cos={cos:.6f} < 0.9999 (rows={rows}, I={inter}, sep={separate_up}, clamp={clamp_limit}, t={terms})"
+    assert cos >= 0.9999, (
+        f"cos={cos:.6f} < 0.9999 (rows={rows}, I={inter}, sep={separate_up}, clamp={clamp_limit}, t={terms})"
+    )
     torch.testing.assert_close(gs, ref_gs, rtol=1e-4, atol=1e-5)
 
 
@@ -180,8 +198,14 @@ def test_swiglu_nvfp4_quant_parity(rows, inter, separate_up, clamp_limit, terms)
 def test_add_rmsnorm_fp8_quant_parity(rows, k, mode):
     torch.manual_seed(77)
     x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * 0.5
-    w = None if mode == "standalone" else (torch.randn(k, device="cuda", dtype=torch.bfloat16) * 0.2 + 1.0)
-    res_fused = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * 0.5 if "add" in mode else None
+    w = (
+        None
+        if mode == "standalone"
+        else (torch.randn(k, device="cuda", dtype=torch.bfloat16) * 0.2 + 1.0)
+    )
+    res_fused = (
+        torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * 0.5 if "add" in mode else None
+    )
     res_ref = res_fused.clone() if res_fused is not None else None
     w_off = 1.0 if mode == "add_norm_off1" else 0.0
 
@@ -238,5 +262,7 @@ def test_swiglu_fp8_quant_parity(rows, inter, separate_up, clamp_limit):
     deq_fused = out_fp8.float() * sa
     deq_ref = fp8_ref.float() * sa_ref
     cos = _cos(deq_fused, deq_ref)
-    assert cos >= 0.9999, f"cos={cos:.6f} < 0.9999 (rows={rows}, I={inter}, sep={separate_up}, clamp={clamp_limit})"
+    assert cos >= 0.9999, (
+        f"cos={cos:.6f} < 0.9999 (rows={rows}, I={inter}, sep={separate_up}, clamp={clamp_limit})"
+    )
     torch.testing.assert_close(sa, sa_ref, rtol=1e-4, atol=1e-5)

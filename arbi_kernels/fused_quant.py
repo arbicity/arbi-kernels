@@ -85,7 +85,16 @@ def add_rmsnorm_nvfp4_quant(
         out_scale = torch.empty((rows, k // 16), dtype=torch.uint8, device=dev)
     out_gs = torch.empty((rows,), dtype=torch.float32, device=dev)
     ops.add_rmsnorm_nvfp4_quant(
-        x_2d, res_2d, w, float(eps), float(weight_offset), out_code, out_scale, out_gs, bool(search), t
+        x_2d,
+        res_2d,
+        w,
+        float(eps),
+        float(weight_offset),
+        out_code,
+        out_scale,
+        out_gs,
+        bool(search),
+        t,
     )
     return out_code, out_scale, out_gs
 
