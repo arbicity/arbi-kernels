@@ -287,9 +287,11 @@ def nvfp4_w4a16_dense_decode(
     *,
     bias: torch.Tensor | None = None,
     alpha: float = 1.0,
+    norm_weight: torch.Tensor | None = None,
+    rms_eps: float = 1e-6,
     hooks: DispatchHooks | None = None,
 ) -> torch.Tensor:
-    """High-throughput NVFP4 W4A16 dense decode linear (`M = 1..8`, BF16/FP16).
+    """High-throughput NVFP4 W4A16 dense decode linear (`M = 1..16`, BF16/FP16).
 
     Dispatches to the compiled Blackwell (sm_120a) / Ada (sm_89) / Ampere (sm_80+)
     CUDA engine ``torch.ops.arbi_kernels.nvfp4_w4a16_dense_decode`` when available,
@@ -297,7 +299,7 @@ def nvfp4_w4a16_dense_decode(
 
     Args:
         x: Activations ``[..., K]`` in ``bfloat16`` or ``float16`` with flattened
-            ``1 <= M <= 8`` and ``K % 128 == 0``.
+            ``1 <= M <= 16`` and ``K % 128 == 0``.
         w_packed: Packed E2M1 weights ``[N, K // 2]`` (``uint8``, low nibble = even k),
             with ``N % 16 == 0``.
         w_scale: Row-major block-16 FP8 E4M3FN scales ``[N, K // 16]`` (or padded
@@ -307,6 +309,9 @@ def nvfp4_w4a16_dense_decode(
             (``weight_scale_2``).
         bias: Optional ``[N]`` bias matching ``x.dtype``.
         alpha: Optional scalar output multiplier (default ``1.0``).
+        norm_weight: Optional ``[K]`` RMSNorm weight fused into ``x`` staging
+            (zero overhead when ``None``).
+        rms_eps: Epsilon for fused RMSNorm when ``norm_weight`` is provided.
         hooks: Optional :class:`DispatchHooks` telemetry collector.
     """
     orig_shape = x.shape
@@ -316,14 +321,18 @@ def nvfp4_w4a16_dense_decode(
     x_2d = x.reshape(-1, k_in)
     m_rows = int(x_2d.shape[0])
     n_out = int(w_packed.shape[0])
-    if not (1 <= m_rows <= 8):
-        raise ValueError(f"nvfp4_w4a16_dense_decode: M must be in 1..8, got {m_rows}")
+    if not (1 <= m_rows <= 16):
+        raise ValueError(f"nvfp4_w4a16_dense_decode: M must be in 1..16, got {m_rows}")
     if k_in <= 0 or k_in % 128 != 0:
         raise ValueError(f"nvfp4_w4a16_dense_decode: K must be divisible by 128, got {k_in}")
     if n_out <= 0 or n_out % 16 != 0:
         raise ValueError(f"nvfp4_w4a16_dense_decode: N must be divisible by 16, got {n_out}")
     if x_2d.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError(f"nvfp4_w4a16_dense_decode: x must be bf16 or fp16, got {x_2d.dtype}")
+    if norm_weight is not None and norm_weight.numel() != k_in:
+        raise ValueError(
+            f"nvfp4_w4a16_dense_decode: norm_weight numel {norm_weight.numel()} != K={k_in}"
+        )
 
     ops = get_cuda_ops() if (x_2d.is_cuda and w_packed.is_cuda and w_scale.is_cuda) else None
     if ops is not None and hasattr(ops, "nvfp4_w4a16_dense_decode"):
@@ -335,6 +344,7 @@ def nvfp4_w4a16_dense_decode(
             ws = ws[:n_out, : k_in // 16].contiguous()
         gs = w_global_scale.to(torch.float32).contiguous() if w_global_scale is not None else None
         b = bias.contiguous() if bias is not None else None
+        nw = norm_weight.to(x_2d.dtype).contiguous() if norm_weight is not None else None
         out_2d = ops.nvfp4_w4a16_dense_decode(
             x_2d.contiguous(),
             w_packed.contiguous(),
@@ -342,6 +352,8 @@ def nvfp4_w4a16_dense_decode(
             gs,
             b,
             float(alpha),
+            nw,
+            float(rms_eps),
         )
         return out_2d.reshape(*orig_shape[:-1], n_out)
 
@@ -349,7 +361,11 @@ def nvfp4_w4a16_dense_decode(
         hooks.record_dispatch("reference_nvfp4_w4a16_dense_decode")
         hooks.record_site("nvfp4_dense", "exact", "f32_ref")
     w_f32 = _nvfp4_dequant_ref(w_packed, w_scale, w_global_scale)
-    out_f32 = F.linear(x_2d.float(), w_f32) * float(alpha)
+    x_f32 = x_2d.float()
+    if norm_weight is not None:
+        inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + float(rms_eps))
+        x_f32 = x_f32 * inv_rms * norm_weight.reshape(1, k_in).float()
+    out_f32 = F.linear(x_f32, w_f32) * float(alpha)
     if bias is not None:
         out_f32 = out_f32 + bias.float()
     return out_f32.to(x.dtype).reshape(*orig_shape[:-1], n_out)

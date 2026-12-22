@@ -23,23 +23,138 @@ namespace {
 struct W4A16SharedWorkspace {
     at::Tensor sh_h;
     at::Tensor sh_gate_val;
+    at::Tensor sh_out;
 };
 
-W4A16SharedWorkspace& get_shared_ws(int device, int T, int sh_inter) {
+W4A16SharedWorkspace& get_shared_ws(int device, int T, int sh_inter, int H) {
     static std::mutex mtx;
     static std::map<int, W4A16SharedWorkspace> cache;
     std::lock_guard<std::mutex> lock(mtx);
     W4A16SharedWorkspace& ws = cache[device];
     const int64_t need_h = static_cast<int64_t>(T) * sh_inter;
     if (!ws.sh_h.defined() || ws.sh_h.numel() < need_h) {
-        ws.sh_h = at::empty({std::max<int64_t>(need_h, 4 * 4096)},
+        ws.sh_h = at::empty({std::max<int64_t>(need_h, 16 * 4096)},
                             at::TensorOptions().device(at::kCUDA, device).dtype(at::kHalf));
     }
     if (!ws.sh_gate_val.defined() || ws.sh_gate_val.numel() < T) {
-        ws.sh_gate_val = at::empty({std::max<int64_t>(T, 16)},
+        ws.sh_gate_val = at::empty({std::max<int64_t>(T, 64)},
                                    at::TensorOptions().device(at::kCUDA, device).dtype(at::kFloat));
     }
+    const int64_t need_out = static_cast<int64_t>(T) * H;
+    if (!ws.sh_out.defined() || ws.sh_out.numel() < need_out) {
+        ws.sh_out = at::empty({std::max<int64_t>(need_out, 16 * 8192)},
+                              at::TensorOptions().device(at::kCUDA, device).dtype(at::kBFloat16));
+    }
     return ws;
+}
+
+W4A16SharedParams build_shared_params(
+    int device,
+    int T,
+    int H,
+    bool non_gated,
+    const std::optional<at::Tensor>& sh_w13_code,
+    const std::optional<at::Tensor>& sh_w13_scale,
+    const std::optional<at::Tensor>& sh_w13_gs,
+    const std::optional<at::Tensor>& sh_w2_code,
+    const std::optional<at::Tensor>& sh_w2_scale,
+    const std::optional<at::Tensor>& sh_w2_gs,
+    const std::optional<at::Tensor>& sh_gate_weight)
+{
+    W4A16SharedParams sh = {};
+    if (!(sh_w13_code.has_value() && sh_w2_code.has_value())) {
+        return sh;
+    }
+    const bool is_f16 = (sh_w13_code->dtype() == at::kHalf && sh_w2_code->dtype() == at::kHalf);
+    const bool is_fp8 = (sh_w13_code->dtype() == at::kFloat8_e4m3fn &&
+                         sh_w2_code->dtype() == at::kFloat8_e4m3fn);
+    if (is_f16) {
+        sh.sh_fmt = kShFmtF16;
+        TORCH_CHECK(sh_w13_code->is_cuda() && sh_w13_code->is_contiguous() &&
+                        sh_w2_code->is_cuda() && sh_w2_code->is_contiguous(),
+                    "w4a16_moe_decode: FP16 fused shared weights must be contiguous CUDA");
+        sh.sh_inter = static_cast<int>(sh_w2_code->size(-1));
+        TORCH_CHECK(sh.sh_inter > 0 && (sh.sh_inter % 128) == 0,
+                    "w4a16_moe_decode: sh_inter must be a multiple of 128");
+        sh.w13_code = reinterpret_cast<const uint8_t*>(sh_w13_code->data_ptr<at::Half>());
+        sh.w2_code = reinterpret_cast<const uint8_t*>(sh_w2_code->data_ptr<at::Half>());
+        sh.w13_groups = 1;
+        sh.w2_groups = 1;
+    } else if (is_fp8) {
+        sh.sh_fmt = kShFmtFp8;
+        TORCH_CHECK(sh_w13_code->is_cuda() && sh_w13_code->is_contiguous() &&
+                        sh_w2_code->is_cuda() && sh_w2_code->is_contiguous(),
+                    "w4a16_moe_decode: FP8 fused shared weights must be contiguous CUDA");
+        sh.sh_inter = static_cast<int>(sh_w2_code->size(-1));
+        TORCH_CHECK(sh.sh_inter > 0 && (sh.sh_inter % 128) == 0,
+                    "w4a16_moe_decode: sh_inter must be a multiple of 128");
+        const int sh_w13_rows = non_gated ? sh.sh_inter : (2 * sh.sh_inter);
+        TORCH_CHECK(sh_w13_code->size(-2) == sh_w13_rows && sh_w13_code->size(-1) == H &&
+                        sh_w2_code->size(-2) == H,
+                    "w4a16_moe_decode: FP8 fused shared weights shape mismatch");
+        sh.w13_code = reinterpret_cast<const uint8_t*>(sh_w13_code->data_ptr());
+        sh.w2_code = reinterpret_cast<const uint8_t*>(sh_w2_code->data_ptr());
+        if (sh_w13_scale.has_value()) {
+            TORCH_CHECK(sh_w13_scale->is_cuda() && sh_w13_scale->is_contiguous() &&
+                            sh_w13_scale->dtype() == at::kFloat,
+                        "w4a16_moe_decode: FP8 sh_w13_scale must be contiguous fp32");
+            sh.w13_fp8_scale = sh_w13_scale->data_ptr<float>();
+            if (sh_w13_scale->numel() == sh_w13_rows) {
+                sh.w13_fp8_k_blocks = 1;
+            } else {
+                TORCH_CHECK(sh_w13_scale->dim() == 2 && sh_w13_scale->size(0) == sh_w13_rows &&
+                                sh_w13_scale->size(1) == (H / 128),
+                            "w4a16_moe_decode: FP8 sh_w13_scale must be [rows] or [rows, H/128]");
+                sh.w13_fp8_k_blocks = H / 128;
+            }
+        }
+        if (sh_w2_scale.has_value()) {
+            TORCH_CHECK(sh_w2_scale->is_cuda() && sh_w2_scale->is_contiguous() &&
+                            sh_w2_scale->dtype() == at::kFloat,
+                        "w4a16_moe_decode: FP8 sh_w2_scale must be contiguous fp32");
+            sh.w2_fp8_scale = sh_w2_scale->data_ptr<float>();
+            if (sh_w2_scale->numel() == H) {
+                sh.w2_fp8_k_blocks = 1;
+            } else {
+                TORCH_CHECK(sh_w2_scale->dim() == 2 && sh_w2_scale->size(0) == H &&
+                                sh_w2_scale->size(1) == (sh.sh_inter / 128),
+                            "w4a16_moe_decode: FP8 sh_w2_scale must be [H] or [H, sh_inter/128]");
+                sh.w2_fp8_k_blocks = sh.sh_inter / 128;
+            }
+        }
+        sh.w13_gs = sh_w13_gs.has_value() ? sh_w13_gs->data_ptr<float>() : nullptr;
+        sh.w13_groups = sh_w13_gs.has_value() ? static_cast<int>(sh_w13_gs->numel()) : 1;
+        sh.w2_gs = sh_w2_gs.has_value() ? sh_w2_gs->data_ptr<float>() : nullptr;
+        sh.w2_groups = sh_w2_gs.has_value() ? static_cast<int>(sh_w2_gs->numel()) : 1;
+    } else {
+        sh.sh_fmt = kShFmtFp4;
+        TORCH_CHECK(sh_w13_scale.has_value() && sh_w2_scale.has_value(),
+                    "w4a16_moe_decode: fused shared expert requires scale tensors");
+        sh.sh_inter = static_cast<int>(sh_w2_code->size(-1) * 2);
+        TORCH_CHECK(sh.sh_inter > 0 && (sh.sh_inter % 128) == 0,
+                    "w4a16_moe_decode: sh_inter must be a multiple of 128");
+        sh.w13_code = sh_w13_code->data_ptr<uint8_t>();
+        sh.w13_scale = sh_w13_scale->data_ptr<uint8_t>();
+        sh.w13_gs = sh_w13_gs.has_value() ? sh_w13_gs->data_ptr<float>() : nullptr;
+        sh.w13_groups = sh_w13_gs.has_value() ? static_cast<int>(sh_w13_gs->numel()) : 1;
+        sh.w2_code = sh_w2_code->data_ptr<uint8_t>();
+        sh.w2_scale = sh_w2_scale->data_ptr<uint8_t>();
+        sh.w2_gs = sh_w2_gs.has_value() ? sh_w2_gs->data_ptr<float>() : nullptr;
+        sh.w2_groups = sh_w2_gs.has_value() ? static_cast<int>(sh_w2_gs->numel()) : 1;
+    }
+    if (sh_gate_weight.has_value()) {
+        TORCH_CHECK(sh_gate_weight->is_contiguous() && sh_gate_weight->numel() == H &&
+                        (sh_gate_weight->dtype() == at::kBFloat16 ||
+                         sh_gate_weight->dtype() == at::kHalf),
+                    "w4a16_moe_decode: sh_gate_weight must be contiguous bf16/fp16 [H]");
+        sh.gate_w = sh_gate_weight->data_ptr();
+        sh.gate_bf16 = (sh_gate_weight->dtype() == at::kBFloat16);
+    }
+    W4A16SharedWorkspace& sws = get_shared_ws(device, T, sh.sh_inter, H);
+    sh.sh_h = reinterpret_cast<__half*>(sws.sh_h.data_ptr<at::Half>());
+    sh.sh_gate_val = sws.sh_gate_val.data_ptr<float>();
+    sh.sh_out = reinterpret_cast<__nv_bfloat16*>(sws.sh_out.data_ptr<at::BFloat16>());
+    return sh;
 }
 }  // namespace
 
@@ -170,100 +285,10 @@ void w4a16_moe_decode(
     //         optional fused shared_expert + shared_gate in registers!)
     // -----------------------------------------------------------------------
     const bool has_fused_sh = sh_w13_code.has_value() && sh_w2_code.has_value();
+    const W4A16SharedParams sh = build_shared_params(
+        x.get_device(), T, H, non_gated, sh_w13_code, sh_w13_scale, sh_w13_gs, sh_w2_code,
+        sh_w2_scale, sh_w2_gs, sh_gate_weight);
     if (T <= 2) {
-        W4A16SharedParams sh = {};
-        if (has_fused_sh) {
-            const bool is_f16 =
-                (sh_w13_code->dtype() == at::kHalf && sh_w2_code->dtype() == at::kHalf);
-            const bool is_fp8 = (sh_w13_code->dtype() == at::kFloat8_e4m3fn &&
-                                 sh_w2_code->dtype() == at::kFloat8_e4m3fn);
-            if (is_f16) {
-                sh.sh_fmt = kShFmtF16;
-                TORCH_CHECK(sh_w13_code->is_cuda() && sh_w13_code->is_contiguous() &&
-                                sh_w2_code->is_cuda() && sh_w2_code->is_contiguous(),
-                            "w4a16_moe_decode: FP16 fused shared weights must be contiguous CUDA");
-                sh.sh_inter = static_cast<int>(sh_w2_code->size(-1));
-                TORCH_CHECK(sh.sh_inter > 0 && (sh.sh_inter % 128) == 0,
-                            "w4a16_moe_decode: sh_inter must be a multiple of 128");
-                sh.w13_code = reinterpret_cast<const uint8_t*>(sh_w13_code->data_ptr<at::Half>());
-                sh.w2_code = reinterpret_cast<const uint8_t*>(sh_w2_code->data_ptr<at::Half>());
-                sh.w13_groups = 1;
-                sh.w2_groups = 1;
-            } else if (is_fp8) {
-                sh.sh_fmt = kShFmtFp8;
-                TORCH_CHECK(sh_w13_code->is_cuda() && sh_w13_code->is_contiguous() &&
-                                sh_w2_code->is_cuda() && sh_w2_code->is_contiguous(),
-                            "w4a16_moe_decode: FP8 fused shared weights must be contiguous CUDA");
-                sh.sh_inter = static_cast<int>(sh_w2_code->size(-1));
-                TORCH_CHECK(sh.sh_inter > 0 && (sh.sh_inter % 128) == 0,
-                            "w4a16_moe_decode: sh_inter must be a multiple of 128");
-                const int sh_w13_rows = non_gated ? sh.sh_inter : (2 * sh.sh_inter);
-                TORCH_CHECK(sh_w13_code->size(-2) == sh_w13_rows && sh_w13_code->size(-1) == H &&
-                                sh_w2_code->size(-2) == H,
-                            "w4a16_moe_decode: FP8 fused shared weights shape mismatch");
-                sh.w13_code = reinterpret_cast<const uint8_t*>(sh_w13_code->data_ptr());
-                sh.w2_code = reinterpret_cast<const uint8_t*>(sh_w2_code->data_ptr());
-                if (sh_w13_scale.has_value()) {
-                    TORCH_CHECK(sh_w13_scale->is_cuda() && sh_w13_scale->is_contiguous() &&
-                                    sh_w13_scale->dtype() == at::kFloat,
-                                "w4a16_moe_decode: FP8 sh_w13_scale must be contiguous fp32");
-                    sh.w13_fp8_scale = sh_w13_scale->data_ptr<float>();
-                    if (sh_w13_scale->numel() == sh_w13_rows) {
-                        sh.w13_fp8_k_blocks = 1;
-                    } else {
-                        TORCH_CHECK(sh_w13_scale->dim() == 2 &&
-                                        sh_w13_scale->size(0) == sh_w13_rows &&
-                                        sh_w13_scale->size(1) == (H / 128),
-                                    "w4a16_moe_decode: FP8 sh_w13_scale must be [rows] or [rows, H/128]");
-                        sh.w13_fp8_k_blocks = H / 128;
-                    }
-                }
-                if (sh_w2_scale.has_value()) {
-                    TORCH_CHECK(sh_w2_scale->is_cuda() && sh_w2_scale->is_contiguous() &&
-                                    sh_w2_scale->dtype() == at::kFloat,
-                                "w4a16_moe_decode: FP8 sh_w2_scale must be contiguous fp32");
-                    sh.w2_fp8_scale = sh_w2_scale->data_ptr<float>();
-                    if (sh_w2_scale->numel() == H) {
-                        sh.w2_fp8_k_blocks = 1;
-                    } else {
-                        TORCH_CHECK(sh_w2_scale->dim() == 2 && sh_w2_scale->size(0) == H &&
-                                        sh_w2_scale->size(1) == (sh.sh_inter / 128),
-                                    "w4a16_moe_decode: FP8 sh_w2_scale must be [H] or [H, sh_inter/128]");
-                        sh.w2_fp8_k_blocks = sh.sh_inter / 128;
-                    }
-                }
-                sh.w13_gs = sh_w13_gs.has_value() ? sh_w13_gs->data_ptr<float>() : nullptr;
-                sh.w13_groups = sh_w13_gs.has_value() ? static_cast<int>(sh_w13_gs->numel()) : 1;
-                sh.w2_gs = sh_w2_gs.has_value() ? sh_w2_gs->data_ptr<float>() : nullptr;
-                sh.w2_groups = sh_w2_gs.has_value() ? static_cast<int>(sh_w2_gs->numel()) : 1;
-            } else {
-                sh.sh_fmt = kShFmtFp4;
-                TORCH_CHECK(sh_w13_scale.has_value() && sh_w2_scale.has_value(),
-                            "w4a16_moe_decode: fused shared expert requires scale tensors");
-                sh.sh_inter = static_cast<int>(sh_w2_code->size(-1) * 2);
-                TORCH_CHECK(sh.sh_inter > 0 && (sh.sh_inter % 128) == 0,
-                            "w4a16_moe_decode: sh_inter must be a multiple of 128");
-                sh.w13_code = sh_w13_code->data_ptr<uint8_t>();
-                sh.w13_scale = sh_w13_scale->data_ptr<uint8_t>();
-                sh.w13_gs = sh_w13_gs.has_value() ? sh_w13_gs->data_ptr<float>() : nullptr;
-                sh.w13_groups = sh_w13_gs.has_value() ? static_cast<int>(sh_w13_gs->numel()) : 1;
-                sh.w2_code = sh_w2_code->data_ptr<uint8_t>();
-                sh.w2_scale = sh_w2_scale->data_ptr<uint8_t>();
-                sh.w2_gs = sh_w2_gs.has_value() ? sh_w2_gs->data_ptr<float>() : nullptr;
-                sh.w2_groups = sh_w2_gs.has_value() ? static_cast<int>(sh_w2_gs->numel()) : 1;
-            }
-            if (sh_gate_weight.has_value()) {
-                TORCH_CHECK(sh_gate_weight->is_contiguous() && sh_gate_weight->numel() == H &&
-                                (sh_gate_weight->dtype() == at::kBFloat16 ||
-                                 sh_gate_weight->dtype() == at::kHalf),
-                            "w4a16_moe_decode: sh_gate_weight must be contiguous bf16/fp16 [H]");
-                sh.gate_w = sh_gate_weight->data_ptr();
-                sh.gate_bf16 = (sh_gate_weight->dtype() == at::kBFloat16);
-            }
-            W4A16SharedWorkspace& sws = get_shared_ws(x.get_device(), T, sh.sh_inter);
-            sh.sh_h = reinterpret_cast<__half*>(sws.sh_h.data_ptr<at::Half>());
-            sh.sh_gate_val = sws.sh_gate_val.data_ptr<float>();
-        }
         const int max_inter = has_fused_sh ? std::max(inter, sh.sh_inter) : inter;
         const dim3 gu_grid(static_cast<unsigned>(max_inter / 8),
                            static_cast<unsigned>(top_k + (has_fused_sh ? 1 : 0)),
@@ -408,14 +433,19 @@ void w4a16_moe_decode(
         x_f16_ptr = reinterpret_cast<const __half*>(x.data_ptr<at::Half>());
     }
 
-    // 1. Plan kernel (single CTA)
+    // 1. Plan kernel (single CTA; also computes optional fused sh_gate_val[0..T-1])
     ARBI_PDL_LAUNCH(
         w4a16_moe_plan_kernel, dim3(1u), dim3(256u), 0, stream, topk_ids.data_ptr<int32_t>(), slots,
         top_k, E, tile_expert, tile_start, tile_count, tok, dst, total_tiles_ptr, x_bf16_src,
-        x_f16_dst, x_pairs);
+        x_f16_dst, x_pairs, x.data_ptr(), x.dtype() == at::kBFloat16, sh.gate_w, sh.gate_bf16,
+        sh.sh_gate_val, T, H);
 
     // 2. Gate/Up (or NonGated w1) + Fused Activation (KChunk=128, NS=4 -> 3 CTAs/SM)
-    const unsigned gu_grid_x = static_cast<unsigned>(max_tiles * (w13_rows / kW4A16Rows));
+    //    + Optional Fused Shared Expert appended to the same grid (zero extra launches!)
+    const int sh_t_tiles = has_fused_sh ? ((T + kW4A16TT - 1) / kW4A16TT) : 0;
+    const int sh_w13_rows = has_fused_sh ? (non_gated ? sh.sh_inter : (2 * sh.sh_inter)) : 0;
+    const unsigned gu_grid_x = static_cast<unsigned>(
+        max_tiles * (w13_rows / kW4A16Rows) + sh_t_tiles * (sh_w13_rows / kW4A16Rows));
     auto launch_b_gu_dn = [&]<bool IsMx, bool NonGated>() {
         constexpr size_t kSmem128 = static_cast<size_t>(W4A16StageCfg<128, 4, IsMx>::smem_bytes);
         ARBI_PDL_LAUNCH(
@@ -423,16 +453,17 @@ void w4a16_moe_decode(
             dim3(kW4A16Threads), kSmem128, stream, tile_expert, tile_start, tile_count, tok,
             total_tiles_ptr, w13_code.data_ptr<uint8_t>(), w13_scale.data_ptr<uint8_t>(),
             w13_gs_ptr, w13_groups, x_f16_ptr, h_ptr, H, inter, static_cast<int>(act), p0f, p1f,
-            inv_p0, inv_p1);
+            inv_p0, inv_p1, T, max_tiles, sh);
 
         // 3. Down Projection ONLY (zero __threadfence, zero ticket atomics, pre-PDL-wait w2 prefetch!)
-        const unsigned dn_grid_x = static_cast<unsigned>(max_tiles * (H / kW4A16Rows));
+        const unsigned dn_grid_x =
+            static_cast<unsigned>((max_tiles + sh_t_tiles) * (H / kW4A16Rows));
         auto* slot_bf16_ptr = reinterpret_cast<__nv_bfloat16*>(slot_out_buf.data_ptr());
         ARBI_PDL_LAUNCH(
             (w4a16_moe_down_kernel<128, 4, IsMx>), dim3(dn_grid_x), dim3(kW4A16Threads), kSmem128,
             stream, tile_expert, tile_start, tile_count, dst, total_tiles_ptr,
             w2_code.data_ptr<uint8_t>(), w2_scale.data_ptr<uint8_t>(), w2_gs_ptr, w2_groups,
-            h_ptr, slot_bf16_ptr, inter, H);
+            h_ptr, slot_bf16_ptr, inter, H, T, max_tiles, sh);
     };
     if (is_mx) {
         if (non_gated) {
@@ -451,12 +482,13 @@ void w4a16_moe_decode(
 
     // 4. Multi-CTA 1-Warp Zero-SMEM Vectorized PDL Combine (dim3(H/128, T), 32 threads/CTA)
     const dim3 comb_grid(static_cast<unsigned>(H / 128), static_cast<unsigned>(T));
+    const __nv_bfloat16* sh_out_ptr = has_fused_sh ? sh.sh_out : nullptr;
     auto launch_comb = [&]<typename OutT, bool HasShared>() {
         ARBI_PDL_LAUNCH(
             (w4a16_moe_vec_combine_kernel<OutT, HasShared>), comb_grid, dim3(32u), 0, stream,
             slot_bf16_ptr, topk_ids.data_ptr<int32_t>(), weights.data_ptr<float>(),
-            reinterpret_cast<const OutT*>(shared_ptr), reinterpret_cast<OutT*>(out.data_ptr()),
-            top_k, E, H);
+            reinterpret_cast<const OutT*>(shared_ptr), sh_out_ptr,
+            reinterpret_cast<OutT*>(out.data_ptr()), top_k, E, H);
     };
     auto dispatch_comb = [&]<typename OutT>() {
         if (shared_ptr != nullptr) {

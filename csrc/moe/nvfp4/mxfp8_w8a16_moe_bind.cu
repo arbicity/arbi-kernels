@@ -548,7 +548,7 @@ void w8a16_moe_decode(
     ARBI_PDL_LAUNCH(
         w4a16_moe_plan_kernel, dim3(1u), dim3(256u), 0, stream, topk_ids.data_ptr<int32_t>(), slots,
         top_k, E, tile_expert, tile_start, tile_count, tok, dst, total_tiles_ptr, nullptr, nullptr,
-        0);
+        0, nullptr, true, nullptr, false, nullptr, T, H);
 
     // 2. Gate/Up + Fused Activation (KChunk=128, NS=3 -> 32,640 B -> 3 CTAs/SM)
     constexpr size_t kSmem128 = static_cast<size_t>(W8A16StageCfg<128, 3>::smem_bytes);
@@ -573,8 +573,8 @@ void w8a16_moe_decode(
         ARBI_PDL_LAUNCH(
             (w4a16_moe_vec_combine_kernel<OutT, HasShared>), comb_grid, dim3(32u), 0, stream,
             slot_bf16_ptr, topk_ids.data_ptr<int32_t>(), weights.data_ptr<float>(),
-            reinterpret_cast<const OutT*>(shared_ptr), reinterpret_cast<OutT*>(out.data_ptr()),
-            top_k, E, H);
+            reinterpret_cast<const OutT*>(shared_ptr), static_cast<const __nv_bfloat16*>(nullptr),
+            reinterpret_cast<OutT*>(out.data_ptr()), top_k, E, H);
     };
     auto dispatch_comb = [&]<typename OutT>() {
         if (shared_ptr != nullptr) {
