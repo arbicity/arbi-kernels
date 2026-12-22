@@ -24,6 +24,7 @@
 #include "dense/streamk/_streamk_arbi_trellis_ops.h"
 #include "dense/streamk/_streamk_trellis_prefill.cuh"
 #include "dense/streamk/_streamk_trellis_prefill_exact.cuh"
+#include "dense/streamk/_streamk_trellis_short_prefill.cuh"
 #include "dense/streamk/_streamk_trellis_split.h"
 #include "common/had128.cuh"
 #include "common/pdl.cuh"
@@ -202,10 +203,55 @@ struct OutTag {
     using type = T;
 };
 
-void streamk_arbi_dense_trellis_zerodrain(
+// Short-prefill variant IDs (exposed via dense_trellis_zerodrain_variant for boot-race selection):
+//   0 = auto (empirical default per card/shape/M)
+//   1 = legacy (existing tile256 / skinny / 128x128 dispatch)
+//   2 = nt128_dp (Arm A: 128x128 non-transposed DP, row + G=128 block scale)
+//   3 = nt128_sk (Arm A: 128x128 non-transposed Stream-K, row + G=128 block scale)
+//   4 = tr32_dp  (Arm B: 32x128 transposed m16n8k32 DP, row + G=128 block scale)
+//   5 = tr32_sk  (Arm B: 32x128 transposed m16n8k32 Stream-K, row + G=128 block scale)
+//   6 = tr64_dp  (Arm B: 64x128 transposed m16n8k32 DP, row + G=128 block scale)
+//   7 = tr64_sk  (Arm B: 64x128 transposed m16n8k32 Stream-K, row + G=128 block scale)
+static int select_short_prefill_variant(
+    int M, int N, int K, int sm_count, bool is_block128, bool sk_ok)
+{
+    if (M <= 16 || M > 512 || (K & 127) != 0) return 1;
+    const int grid_n = (N + 127) / 128;
+    const int k_tiles = K >> 6;
+    // Small-N / short-K (e.g. Qwen4 2048x1536): transposed 32/64-row tiles saturate SMs cleanly.
+    if (grid_n <= 16 && k_tiles <= 32) {
+        if (M <= 64) return sk_ok ? 5 : 4;
+        if (M <= 128) return sk_ok ? 7 : 6;
+        if (M <= 256) return 4;
+        return 6;
+    }
+    if (M <= 32) {
+        if (grid_n >= 2 * sm_count) return 4;
+        if (grid_n <= 32 && sk_ok) return 5;
+        return 1;
+    }
+    if (M <= 64) {
+        return (is_block128 && sk_ok) ? 7 : 1;
+    }
+    if (M <= 128) {
+        if (is_block128 && (grid_n >= sm_count || k_tiles >= 256)) return sk_ok ? 3 : 2;
+        if (grid_n < sm_count && k_tiles < 256) return sk_ok ? 7 : 6;
+        return 1;
+    }
+    return 1;
+}
+
+static void dispatch_short_prefill_variant(
+    int variant, int dev, cudaStream_t stream,
+    const int8_t* a_ptr, const float* as_ptr, const uint8_t* w_ptr, const half* ws_ptr,
+    float* p_ptr, int64_t p_elems, int* d_ptr, int64_t d_cnt, __nv_bfloat16* c_ptr,
+    int M, int N, int K, int sm_count, int a_scale_stride,
+    int64_t r_bits, bool dual_had, int64_t codebook_id, bool is_block);
+
+static void streamk_arbi_dense_trellis_zerodrain_impl(
     at::Tensor A, at::Tensor a_scale, at::Tensor w_main, at::Tensor w_scale,
     at::Tensor partials_f32, at::Tensor tile_done,
-    at::Tensor C, int64_t r_bits, int64_t stages, bool dual_had, int64_t codebook_id)
+    at::Tensor C, int64_t r_bits, int64_t stages, bool dual_had, int64_t codebook_id, int64_t variant)
 {
     c10::cuda::CUDAGuard guard(A.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -221,6 +267,31 @@ void streamk_arbi_dense_trellis_zerodrain(
     const int group = trellis_scale_group(a_scale, M, K);
     const int block_stride = group == 128 ? block_scale_stride(a_scale, M, K) : group > 0 ? static_cast<int>(a_scale.size(1)) : 0;
     TORCH_CHECK(a_scale.dim() == 1 || block_stride > 0, "a_scale must be [M] or [K / G, S]");
+    const bool out_f16 = C.scalar_type() == at::kHalf;
+    check_trellis_out(C, r_bits, codebook_id);
+
+    // Short-prefill fast path (Arm A nt128 + Arm B transposed 32/64) for served codebooks, bf16 out, row or G=128 block scale.
+    const bool short_eligible = !out_f16 && trellis_served_cb(codebook_id) && (group == 0 || group == 128) && (K & 127) == 0;
+    const bool sk_ok = partials_f32.numel() >= 128 * 128 && tile_done.numel() >= 1;
+    int chosen = static_cast<int>(variant);
+    if (chosen == 0 && short_eligible) {
+        chosen = select_short_prefill_variant(M, N, K, sm_count, group == 128, sk_ok);
+    }
+    if (chosen >= 2 && chosen <= 7) {
+        TORCH_CHECK(short_eligible, "short-prefill variant ", chosen,
+                    " requires bf16 output, served codebook (2 or 3), K%128==0, and row or G=128 block scale");
+        dispatch_short_prefill_variant(
+            chosen, dev, stream,
+            A.data_ptr<int8_t>(), a_scale.data_ptr<float>(), w_main.data_ptr<uint8_t>(),
+            reinterpret_cast<const half*>(w_scale.data_ptr<at::Half>()),
+            partials_f32.data_ptr<float>(), partials_f32.numel(),
+            tile_done.data_ptr<int>(), tile_done.numel(),
+            reinterpret_cast<__nv_bfloat16*>(C.data_ptr<at::BFloat16>()),
+            M, N, K, sm_count, group == 128 ? static_cast<int>(a_scale.size(1)) : 0,
+            r_bits, dual_had, codebook_id, group == 128);
+        return;
+    }
+
     const int k_tiles = K >> 6;
     const int grid_m = (M + 127) / 128;
     const int grid_n = (N + 127) / 128;
@@ -250,8 +321,6 @@ void streamk_arbi_dense_trellis_zerodrain(
                 trellis_pb::kBlockScaleRows, " rows need the 256-row kernels");
     // An fp16 C is a head's logits (check_trellis_out): the skinny kernel stores it in either scale form, the 128-
     // and 256-row kernels in the per-row form.
-    const bool out_f16 = C.scalar_type() == at::kHalf;
-    check_trellis_out(C, r_bits, codebook_id);
     TORCH_CHECK(!out_f16 || plan.skinny || block_stride == 0,
                 "an fp16 C past the skinny kernel's rows is built for per-row activation scales; got ", M,
                 " rows with group scales");
@@ -615,6 +684,127 @@ void streamk_arbi_dense_trellis_exact_gemm(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <int TILE_M, int R_BITS, bool DUAL_HAD, bool STREAMK, bool BLOCK_SCALE, int CODEBOOK, class OutT>
+static void launch_nt_short(
+    int dev, cudaStream_t stream,
+    const int8_t* A, const float* a_scale, const uint8_t* w_main, const half* w_scale,
+    float* partials_f32, int64_t partial_elems, int* tile_done, int64_t done_count,
+    OutT* C, int M, int N, int K, int sm_count, int a_scale_stride)
+{
+    namespace sp = short_prefill;
+    constexpr int smem = sp::nt_smem_bytes<TILE_M, R_BITS>();
+    const int grid_m = (M + TILE_M - 1) / TILE_M;
+    const int grid_n = (N + 127) / 128;
+    const int k_tiles = K >> 6;
+    const int total_work = grid_m * grid_n * k_tiles;
+    auto kernel = sp::trellis_gemm_nt_kernel<TILE_M, R_BITS, DUAL_HAD, STREAMK, BLOCK_SCALE, CODEBOOK, OutT>;
+    _ensure_trellis_smem(kernel, dev, smem);
+    if constexpr (STREAMK) {
+        const int max_slots = static_cast<int>(std::min<int64_t>(partial_elems / (TILE_M * 128), done_count));
+        const int num_ctas = std::max(1, std::min(std::min(sm_count * 2, total_work), max_slots));
+        kernel<<<num_ctas, 256, smem, stream>>>(
+            A, a_scale, w_main, w_scale, partials_f32, tile_done, C, M, N, K, grid_m, grid_n, total_work, a_scale_stride);
+    } else {
+        dim3 grid(grid_n, grid_m);
+        kernel<<<grid, 256, smem, stream>>>(
+            A, a_scale, w_main, w_scale, partials_f32, tile_done, C, M, N, K, grid_m, grid_n, total_work, a_scale_stride);
+    }
+}
+
+template <int TILE_M, int R_BITS, bool DUAL_HAD, bool STREAMK, bool BLOCK_SCALE, int CODEBOOK, class OutT>
+static void launch_tr_short(
+    int dev, cudaStream_t stream,
+    const int8_t* A, const float* a_scale, const uint8_t* w_main, const half* w_scale,
+    float* partials_f32, int64_t partial_elems, int* tile_done, int64_t done_count,
+    OutT* C, int M, int N, int K, int sm_count, int a_scale_stride)
+{
+    namespace sp = short_prefill;
+    constexpr int smem = sp::tr_smem_bytes<TILE_M, R_BITS>();
+    const int grid_m = (M + TILE_M - 1) / TILE_M;
+    const int grid_n = (N + 127) / 128;
+    const int k_tiles = K >> 6;
+    const int total_work = grid_m * grid_n * k_tiles;
+    auto kernel = sp::trellis_gemm_transposed_kernel<TILE_M, R_BITS, DUAL_HAD, STREAMK, BLOCK_SCALE, CODEBOOK, OutT>;
+    _ensure_trellis_smem(kernel, dev, smem);
+    if constexpr (STREAMK) {
+        const int max_slots = static_cast<int>(std::min<int64_t>(partial_elems / (TILE_M * 128), done_count));
+        const int wave_mult = (TILE_M == 32) ? 2 : 2;
+        const int step_cap = std::max(sm_count, total_work / 8);
+        const int num_ctas = std::max(1, std::min(std::min(std::min(sm_count * wave_mult, step_cap), total_work), max_slots));
+        kernel<<<num_ctas, 256, smem, stream>>>(
+            A, a_scale, w_main, w_scale, partials_f32, tile_done, C, M, N, K, grid_m, grid_n, total_work, a_scale_stride);
+    } else {
+        dim3 grid(grid_n, grid_m);
+        kernel<<<grid, 256, smem, stream>>>(
+            A, a_scale, w_main, w_scale, partials_f32, tile_done, C, M, N, K, grid_m, grid_n, total_work, a_scale_stride);
+    }
+}
+
+static void dispatch_short_prefill_variant(
+    int variant, int dev, cudaStream_t stream,
+    const int8_t* a_ptr, const float* as_ptr, const uint8_t* w_ptr, const half* ws_ptr,
+    float* p_ptr, int64_t p_elems, int* d_ptr, int64_t d_cnt, __nv_bfloat16* c_ptr,
+    int M, int N, int K, int sm_count, int a_scale_stride,
+    int64_t r_bits, bool dual_had, int64_t codebook_id, bool is_block)
+{
+    DISPATCH_TRELLIS_R(r_bits, {
+        DISPATCH_TRELLIS_SERVED_CB(codebook_id, {
+            auto run = [&](auto dh_c, auto blk_c) {
+                constexpr bool DH = decltype(dh_c)::value;
+                constexpr bool BLK = decltype(blk_c)::value;
+                if (variant == 2) {
+                    launch_nt_short<128, R_BITS, DH, false, BLK, CODEBOOK, __nv_bfloat16>(
+                        dev, stream, a_ptr, as_ptr, w_ptr, ws_ptr, p_ptr, p_elems, d_ptr, d_cnt, c_ptr, M, N, K, sm_count, a_scale_stride);
+                } else if (variant == 3) {
+                    launch_nt_short<128, R_BITS, DH, true, BLK, CODEBOOK, __nv_bfloat16>(
+                        dev, stream, a_ptr, as_ptr, w_ptr, ws_ptr, p_ptr, p_elems, d_ptr, d_cnt, c_ptr, M, N, K, sm_count, a_scale_stride);
+                } else if (variant == 4) {
+                    launch_tr_short<32, R_BITS, DH, false, BLK, CODEBOOK, __nv_bfloat16>(
+                        dev, stream, a_ptr, as_ptr, w_ptr, ws_ptr, p_ptr, p_elems, d_ptr, d_cnt, c_ptr, M, N, K, sm_count, a_scale_stride);
+                } else if (variant == 5) {
+                    launch_tr_short<32, R_BITS, DH, true, BLK, CODEBOOK, __nv_bfloat16>(
+                        dev, stream, a_ptr, as_ptr, w_ptr, ws_ptr, p_ptr, p_elems, d_ptr, d_cnt, c_ptr, M, N, K, sm_count, a_scale_stride);
+                } else if (variant == 6) {
+                    launch_tr_short<64, R_BITS, DH, false, BLK, CODEBOOK, __nv_bfloat16>(
+                        dev, stream, a_ptr, as_ptr, w_ptr, ws_ptr, p_ptr, p_elems, d_ptr, d_cnt, c_ptr, M, N, K, sm_count, a_scale_stride);
+                } else if (variant == 7) {
+                    launch_tr_short<64, R_BITS, DH, true, BLK, CODEBOOK, __nv_bfloat16>(
+                        dev, stream, a_ptr, as_ptr, w_ptr, ws_ptr, p_ptr, p_elems, d_ptr, d_cnt, c_ptr, M, N, K, sm_count, a_scale_stride);
+                } else {
+                    TORCH_CHECK(false, "unknown dense_trellis_zerodrain_variant: ", variant);
+                }
+            };
+            if (dual_had && is_block) run(std::true_type{}, std::true_type{});
+            else if (dual_had && !is_block) run(std::true_type{}, std::false_type{});
+            else if (!dual_had && is_block) run(std::false_type{}, std::true_type{});
+            else run(std::false_type{}, std::false_type{});
+        });
+    });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void streamk_arbi_dense_trellis_zerodrain(
+    at::Tensor A, at::Tensor a_scale, at::Tensor w_main, at::Tensor w_scale,
+    at::Tensor partials_f32, at::Tensor tile_done,
+    at::Tensor C, int64_t r_bits, int64_t stages, bool dual_had, int64_t codebook_id)
+{
+    streamk_arbi_dense_trellis_zerodrain_impl(
+        A, a_scale, w_main, w_scale, partials_f32, tile_done, C, r_bits, stages, dual_had, codebook_id, 0);
+}
+
+void streamk_arbi_dense_trellis_zerodrain_variant(
+    at::Tensor A, at::Tensor a_scale, at::Tensor w_main, at::Tensor w_scale,
+    at::Tensor partials_f32, at::Tensor tile_done,
+    at::Tensor C, int64_t r_bits, int64_t stages, bool dual_had, int64_t codebook_id, int64_t variant)
+{
+    streamk_arbi_dense_trellis_zerodrain_impl(
+        A, a_scale, w_main, w_scale, partials_f32, tile_done, C, r_bits, stages, dual_had, codebook_id, variant);
+}
+
+void streamk_arbi_dense_trellis_zerodrain_variant_meta(
+    at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
+    int64_t, int64_t, bool, int64_t, int64_t) {}
+
 void streamk_arbi_trellis_dequant_meta(at::Tensor, at::Tensor, int64_t, int64_t) {}
 void streamk_arbi_dense_trellis_zerodrain_meta(
     at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
@@ -635,6 +825,10 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
         "dense_trellis_zerodrain(Tensor A, Tensor a_scale, Tensor w_main, Tensor w_scale, "
         "Tensor(a!) partials_f32, Tensor(b!) tile_done, Tensor(c!) C, "
         "int r_bits, int stages, bool dual_had, int codebook_id=3) -> ()");
+    m.def(
+        "dense_trellis_zerodrain_variant(Tensor A, Tensor a_scale, Tensor w_main, Tensor w_scale, "
+        "Tensor(a!) partials_f32, Tensor(b!) tile_done, Tensor(c!) C, "
+        "int r_bits, int stages, bool dual_had, int codebook_id, int variant) -> ()");
     m.def("prep_exact_bf16(int kind, Tensor x, Tensor y, Tensor weight, float eps, Tensor(a!) out) -> ()");
     m.def("prep_group_int8(int kind, Tensor x, Tensor y, Tensor weight, float eps, Tensor(a!) a_out, Tensor(b!) s_out) -> ()");
     m.def("prep_h128_int8(Tensor x, int group_size=128) -> (Tensor, Tensor)");
@@ -653,6 +847,7 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
 TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
     m.impl("trellis_dequant", &arbi::streamk::streamk_arbi_trellis_dequant);
     m.impl("dense_trellis_zerodrain", &arbi::streamk::streamk_arbi_dense_trellis_zerodrain);
+    m.impl("dense_trellis_zerodrain_variant", &arbi::streamk::streamk_arbi_dense_trellis_zerodrain_variant);
     m.impl("prep_exact_bf16", &arbi::streamk::streamk_arbi_prep_exact_bf16);
     m.impl("prep_group_int8", &arbi::streamk::streamk_arbi_prep_group_int8);
     m.impl("prep_h128_int8", &arbi::streamk::streamk_arbi_prep_h128_int8);
@@ -664,6 +859,7 @@ TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
 TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m) {
     m.impl("trellis_dequant", &arbi::streamk::streamk_arbi_trellis_dequant_meta);
     m.impl("dense_trellis_zerodrain", &arbi::streamk::streamk_arbi_dense_trellis_zerodrain_meta);
+    m.impl("dense_trellis_zerodrain_variant", &arbi::streamk::streamk_arbi_dense_trellis_zerodrain_variant_meta);
     m.impl("prep_exact_bf16", &arbi::streamk::streamk_arbi_prep_exact_bf16_meta);
     m.impl("prep_group_int8", &arbi::streamk::streamk_arbi_prep_group_int8_meta);
     m.impl("prep_h128_int8", &arbi::streamk::streamk_arbi_prep_h128_int8_meta);

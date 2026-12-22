@@ -48,7 +48,7 @@ def _prefill_scratch(device: torch.device, max_tiles: int = 0) -> tuple[torch.Te
         # Stream-K launches at most 2 * num_sms CTAs (128x128) or num_sms CTAs (256x128);
         # 2 * num_sms 128x128 slots (= num_sms 256x128 slots) is ~16 MiB on RTX 4090.
         slots = max(256, num_sms * 2)
-        partials = torch.empty((slots, 128 * 128), dtype=torch.float32, device=device)
+        partials = torch.zeros((slots, 128 * 128), dtype=torch.float32, device=device)
         done = torch.zeros((slots,), dtype=torch.int32, device=device)
         entry = (partials, done)
         _PREFILL_SCRATCH_POOL[key] = entry
