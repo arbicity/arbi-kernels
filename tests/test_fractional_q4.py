@@ -71,7 +71,7 @@ def test_cpu_reference_parity() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
 @pytest.mark.parametrize("group_size", [32, 64, 128, 256])
-@pytest.mark.parametrize("m_rows", [1, 2, 4, 7, 8, 16, 33, 64, 128, 512])
+@pytest.mark.parametrize("m_rows", [1, 2, 4, 7, 8, 12, 16, 33, 64, 128, 512])
 def test_fractional_q4_gpu_parity_all_groups(group_size: int, m_rows: int) -> None:
     assert has_cuda_extension(), "Compiled arbi_kernels._C CUDA extension required"
     n_out, k_in = 512, 512
@@ -89,7 +89,7 @@ def test_fractional_q4_gpu_parity_all_groups(group_size: int, m_rows: int) -> No
     )
     torch.cuda.synchronize()
 
-    expected_path = "fractional_q4_decode" if m_rows <= 7 else "fractional_q4_prefill"
+    expected_path = "fractional_q4_decode" if m_rows <= 16 else "fractional_q4_prefill"
     assert paths == [expected_path], f"Expected {expected_path}, got {paths}"
     assert y.shape == (m_rows, n_out)
     assert y.dtype == torch.bfloat16
@@ -97,8 +97,12 @@ def test_fractional_q4_gpu_parity_all_groups(group_size: int, m_rows: int) -> No
     w_ref = dequant_fractional_q4(wp, ws, wo, group_size=group_size, dtype=torch.float32)
     y_ref = F.linear(x.float(), w_ref)
     rel_l2, cos = _rel_l2_and_cos(y, y_ref)
-    assert rel_l2 < 0.025, f"G={group_size} M={m_rows}: rel_l2={rel_l2:.5f}"
-    assert cos >= 0.9995, f"G={group_size} M={m_rows}: cos={cos:.6f}"
+    if 2 <= m_rows <= 16:
+        assert rel_l2 < 0.005, f"G={group_size} M={m_rows}: rel_l2={rel_l2:.5f}"
+        assert cos > 0.9999, f"G={group_size} M={m_rows}: cos={cos:.6f}"
+    else:
+        assert rel_l2 < 0.025, f"G={group_size} M={m_rows}: rel_l2={rel_l2:.5f}"
+        assert cos >= 0.9995, f"G={group_size} M={m_rows}: cos={cos:.6f}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
@@ -362,3 +366,69 @@ def test_w4a4_had128_online_rotation(act_group_size: int) -> None:
     rel_l2, cos = _rel_l2_and_cos(y, y_ref)
     assert rel_l2 < 0.16, f"W4A4 had128 act_g={act_group_size}: rel_l2={rel_l2:.5f}"
     assert cos >= 0.985, f"W4A4 had128 act_g={act_group_size}: cos={cos:.6f}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+@pytest.mark.parametrize("m_rows", [1, 2, 4, 8, 12, 16])
+def test_fractional_q4_decode_ring_cudagraph_determinism(m_rows: int) -> None:
+    """Bit-exact CUDAGraph capture & replay for M=1 (DP4A) and M=2..16 (Stream-K FP16 TC)."""
+    assert has_cuda_extension()
+    n_out, k_in, group_size = 6656, 6656, 256
+    wp, ws, wo = _make_fq4_weights(n_out, k_in, group_size, seed=3100 + m_rows, device="cuda")
+    packed, w_so = pack_fractional_q4(wp, ws, wo, group_size=group_size)
+    g = torch.Generator(device="cpu").manual_seed(3200 + m_rows)
+    x = torch.randn((m_rows, k_in), dtype=torch.bfloat16, generator=g).cuda()
+
+    eager = fractional_q4_linear(x, packed, w_so, group_size=group_size, n_out=n_out)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = fractional_q4_linear(x, packed, w_so, group_size=group_size, n_out=n_out)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, eager), f"CUDAGraph mismatch at M={m_rows}"
+
+
+@pytest.mark.parametrize("group_size", [32, 64, 128, 256])
+def test_fractional_q4_w_zero_point_cpu_and_gpu(group_size: int) -> None:
+    """Optional ``w_zero_point`` hook computes ``(q - zp) * scale`` (AWQ / GPTQ-asym)."""
+    n_out, k_in = 256, 512
+    wp, ws, _ = _make_fq4_weights(n_out, k_in, group_size, seed=4100 + group_size)
+    g = torch.Generator(device="cpu").manual_seed(4200 + group_size)
+    zp = (torch.rand((n_out, k_in // group_size), generator=g) * 6.0 + 5.0).to(torch.float16)
+    x = torch.randn((4, k_in), dtype=torch.bfloat16, generator=g)
+
+    w_ref = dequant_fractional_q4(wp, ws, -zp, group_size=group_size, dtype=torch.float32)
+    y_ref = F.linear(x.float(), w_ref).to(torch.bfloat16)
+
+    # CPU reference with unpacked w_zero_point and packed w_zero_point override
+    y_cpu = fractional_q4_linear(x, wp, ws, group_size=group_size, w_zero_point=zp)
+    assert torch.equal(y_cpu, y_ref)
+
+    packed_sym, w_so_sym = pack_fractional_q4(wp, ws, group_size=group_size)
+    y_cpu_override = fractional_q4_linear(
+        x, packed_sym, w_so_sym, group_size=group_size, n_out=n_out, w_zero_point=zp
+    )
+    assert torch.equal(y_cpu_override, y_ref)
+
+    if torch.cuda.is_available() and has_cuda_extension():
+        for m_rows in (1, 2, 4, 8, 12, 16):
+            xg = torch.randn((m_rows, k_in), dtype=torch.bfloat16, generator=g).cuda()
+            y_gpu = fractional_q4_linear(
+                xg,
+                packed_sym.cuda(),
+                w_so_sym.cuda(),
+                group_size=group_size,
+                n_out=n_out,
+                w_zero_point=zp.cuda(),
+            )
+            torch.cuda.synchronize()
+            y_gpu_ref = F.linear(xg.float(), w_ref.cuda())
+            rel_l2, cos = _rel_l2_and_cos(y_gpu, y_gpu_ref)
+            if m_rows >= 2:
+                assert rel_l2 < 0.005, f"zp G={group_size} M={m_rows}: rel_l2={rel_l2:.5f}"
+                assert cos > 0.9999, f"zp G={group_size} M={m_rows}: cos={cos:.6f}"
+            else:
+                assert rel_l2 < 0.025, f"zp G={group_size} M={m_rows}: rel_l2={rel_l2:.5f}"
+                assert cos >= 0.9995, f"zp G={group_size} M={m_rows}: cos={cos:.6f}"

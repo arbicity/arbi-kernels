@@ -353,3 +353,103 @@ def nvfp4_w4a16_dense_decode(
     if bias is not None:
         out_f32 = out_f32 + bias.float()
     return out_f32.to(x.dtype).reshape(*orig_shape[:-1], n_out)
+
+
+def _fp8_dequant_ref(
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    block_n: int = 0,
+    block_k: int = 0,
+) -> torch.Tensor:
+    """Reference PyTorch FP8 E4M3FN dequantizer -> float32 [N, K]."""
+    w_e4m3 = w_fp8.view(torch.float8_e4m3fn) if w_fp8.dtype == torch.uint8 else w_fp8
+    w_f32 = w_e4m3.to(torch.float32)
+    sc = w_scale.to(torch.float32)
+    if block_n > 0 and block_k > 0:
+        n_out, k_in = int(w_f32.shape[0]), int(w_f32.shape[1])
+        sc_exp = sc.repeat_interleave(block_n, dim=0)[:n_out]
+        sc_exp = sc_exp.repeat_interleave(block_k, dim=1)[:, :k_in]
+        return w_f32 * sc_exp
+    if sc.numel() == 1:
+        return w_f32 * sc.reshape(())
+    return w_f32 * sc.reshape(-1, 1)
+
+
+@torch.no_grad()
+def fp8_w8a16_dense_decode(
+    x: torch.Tensor,
+    w_fp8: torch.Tensor,
+    w_scale: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    block_size: tuple[int, int] | None = None,
+    alpha: float = 1.0,
+    hooks: DispatchHooks | None = None,
+) -> torch.Tensor:
+    """High-throughput FP8 E4M3FN W8A16 dense decode linear (``M = 1..16``, BF16/FP16).
+
+    Dispatches to the compiled Blackwell (sm_120a) / Ada (sm_89) / Ampere (sm_80+)
+    CUDA engine ``torch.ops.arbi_kernels.fp8_w8a16_dense_decode`` when available,
+    falling back to an exact PyTorch FP32 reference on CPU or uncompiled builds.
+
+    Args:
+        x: Activations ``[..., K]`` in ``bfloat16`` or ``float16`` with flattened
+            ``1 <= M <= 16`` and ``K % 128 == 0``.
+        w_fp8: Row-major FP8 E4M3FN weights ``[N, K]`` (``float8_e4m3fn`` or ``uint8``)
+            with ``N % 16 == 0``.
+        w_scale: FP32 (or castable) scale tensor: scalar (per-tensor), ``[N]`` / ``[N, 1]``
+            (per-channel), or 2D ``[ceil(N / block_n), ceil(K / block_k)]`` (block-wise,
+            requires ``block_size=(block_n, block_k)`` with ``block_k % 128 == 0``).
+        bias: Optional ``[N]`` bias matching ``x.dtype``.
+        block_size: Optional ``(block_n, block_k)`` for block-wise FP8 scales.
+        alpha: Optional scalar output multiplier (default ``1.0``).
+        hooks: Optional :class:`DispatchHooks` telemetry collector.
+    """
+    orig_shape = x.shape
+    if x.ndim < 2:
+        raise ValueError(f"fp8_w8a16_dense_decode: x must be >=2D, got {x.ndim}D")
+    k_in = int(orig_shape[-1])
+    x_2d = x.reshape(-1, k_in)
+    m_rows = int(x_2d.shape[0])
+    n_out = int(w_fp8.shape[0])
+    if not (1 <= m_rows <= 16):
+        raise ValueError(f"fp8_w8a16_dense_decode: M must be in 1..16, got {m_rows}")
+    if k_in <= 0 or k_in % 128 != 0:
+        raise ValueError(f"fp8_w8a16_dense_decode: K must be divisible by 128, got {k_in}")
+    if n_out <= 0 or n_out % 16 != 0:
+        raise ValueError(f"fp8_w8a16_dense_decode: N must be divisible by 16, got {n_out}")
+    if x_2d.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"fp8_w8a16_dense_decode: x must be bf16 or fp16, got {x_2d.dtype}")
+
+    block_n, block_k = (0, 0) if block_size is None else (int(block_size[0]), int(block_size[1]))
+    if (block_n > 0) != (block_k > 0):
+        raise ValueError(f"fp8_w8a16_dense_decode: invalid block_size={block_size}")
+    if block_k > 0 and block_k % 128 != 0:
+        raise ValueError(f"fp8_w8a16_dense_decode: block_k must be divisible by 128, got {block_k}")
+
+    ops = get_cuda_ops() if (x_2d.is_cuda and w_fp8.is_cuda and w_scale.is_cuda) else None
+    if ops is not None and hasattr(ops, "fp8_w8a16_dense_decode"):
+        if hooks is not None:
+            hooks.record_dispatch("fp8_w8a16_dense_decode")
+            hooks.record_site("fp8_dense", "w8a16_decode", "f16_tc" if m_rows > 1 else "f16_gemv")
+        ws = w_scale.to(torch.float32).contiguous()
+        b = bias.contiguous() if bias is not None else None
+        out_2d = ops.fp8_w8a16_dense_decode(
+            x_2d.contiguous(),
+            w_fp8.contiguous(),
+            ws,
+            b,
+            block_n,
+            block_k,
+            float(alpha),
+        )
+        return out_2d.reshape(*orig_shape[:-1], n_out)
+
+    if hooks is not None:
+        hooks.record_dispatch("reference_fp8_w8a16_dense_decode")
+        hooks.record_site("fp8_dense", "exact", "f32_ref")
+    w_f32 = _fp8_dequant_ref(w_fp8, w_scale, block_n, block_k)
+    out_f32 = F.linear(x_2d.float(), w_f32) * float(alpha)
+    if bias is not None:
+        out_f32 = out_f32 + bias.float()
+    return out_f32.to(x.dtype).reshape(*orig_shape[:-1], n_out)

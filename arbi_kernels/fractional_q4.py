@@ -36,18 +36,24 @@ def _validate_group_size(group_size: int) -> int:
 def pack_fractional_q4(
     weight_packed: torch.Tensor,
     weight_scale: torch.Tensor,
-    weight_offset: torch.Tensor,
+    weight_offset: torch.Tensor | None = None,
     group_size: int = 256,
+    *,
+    w_zero_point: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Pack raw HuggingFace/Muse-Glimmer ``fractional_q4`` tensors for coalesced CUDA execution.
+    """Pack raw HuggingFace/Muse-Glimmer ``fractional_q4`` or AWQ/GPTQ-asym INT4 tensors.
 
     Lossless and bit-exact reversible via :func:`unpack_fractional_q4`.
 
     Args:
         weight_packed: ``uint8 [N, K // 2]`` (low nibble = even k, high nibble = odd k).
         weight_scale: ``float16 [N, K // group_size]``.
-        weight_offset: ``float16 [N, K // group_size]`` (fractional zero-point).
+        weight_offset: Optional ``float16 [N, K // group_size]`` (fractional zero-point for
+            ``(q + offset) * scale``). Mutually exclusive with ``w_zero_point``.
         group_size: Group size in ``{32, 64, 128, 256}``.
+        w_zero_point: Optional ``[N, K // group_size]`` zero-point for asymmetric INT4
+            ``(q - zp) * scale`` (packed as ``offset = -zp``). If both ``weight_offset`` and
+            ``w_zero_point`` are ``None``, defaults to symmetric unsigned INT4 (``offset = -8.0``).
 
     Returns:
         ``(w_packed, w_so)`` where:
@@ -57,6 +63,8 @@ def pack_fractional_q4(
           ``[..., 1] = offset``.
     """
     g = _validate_group_size(group_size)
+    if weight_offset is not None and w_zero_point is not None:
+        raise ValueError("Pass at most one of weight_offset and w_zero_point")
     if weight_packed.dtype != torch.uint8 or weight_packed.ndim != 2:
         raise ValueError(
             f"weight_packed must be uint8 [N, K//2], got {weight_packed.dtype} {tuple(weight_packed.shape)}"
@@ -66,6 +74,13 @@ def pack_fractional_q4(
     if k_in == 0 or k_in % g != 0:
         raise ValueError(f"K={k_in} must be a positive multiple of group_size={g}")
     num_g = k_in // g
+    if weight_offset is None:
+        if w_zero_point is not None:
+            weight_offset = -w_zero_point.to(torch.float16)
+        else:
+            weight_offset = torch.full(
+                (n_out, num_g), -8.0, dtype=torch.float16, device=weight_scale.device
+            )
     if tuple(weight_scale.shape) != (n_out, num_g) or tuple(weight_offset.shape) != (n_out, num_g):
         raise ValueError(
             f"weight_scale/weight_offset must have shape {(n_out, num_g)}, "
@@ -160,6 +175,7 @@ def fractional_q4_linear(
     act_clip: float = 1.0,
     had128: bool = False,
     force_mma: int = 0,
+    w_zero_point: torch.Tensor | None = None,
     hooks: DispatchHooks | None = None,
 ) -> torch.Tensor:
     """Generalized ``fractional_q4`` (W4A8 / native W4A4 ``m16n8k64``) linear forward.
@@ -213,12 +229,33 @@ def fractional_q4_linear(
         w_packed = weight_packed
         w_so = weight_scale
         n_resolved = int(n_out) if n_out is not None else int(w_packed.shape[0]) * 16
+        w_zp_packed: torch.Tensor | None = None
+        if w_zero_point is not None:
+            n_pad16 = int(w_packed.shape[0]) * 16
+            num_g = k_in // g
+            zp = w_zero_point.to(torch.float16)
+            if tuple(zp.shape) == (num_g, n_pad16):
+                w_zp_packed = zp.contiguous()
+            elif tuple(zp.shape) == (n_resolved, num_g):
+                if n_pad16 != n_resolved:
+                    zp = F.pad(zp, (0, 0, 0, n_pad16 - n_resolved), value=0.0)
+                w_zp_packed = zp.t().contiguous()
+            else:
+                raise ValueError(
+                    f"w_zero_point must have shape {(num_g, n_pad16)} or {(n_resolved, num_g)}, "
+                    f"got {tuple(w_zero_point.shape)}"
+                )
     else:
+        if weight_offset is not None and w_zero_point is not None:
+            raise ValueError("Pass at most one of weight_offset and w_zero_point")
+        if weight_offset is None and w_zero_point is not None:
+            weight_offset = -w_zero_point.to(torch.float16)
         if weight_offset is None:
             raise ValueError(
-                "weight_offset is required when passing unpacked 2D weight_packed/weight_scale"
+                "weight_offset or w_zero_point is required when passing unpacked 2D weight_packed/weight_scale"
             )
         n_resolved = int(weight_packed.shape[0])
+        w_zp_packed = None
 
     ops = get_cuda_ops() if x.is_cuda and weight_packed.is_cuda and weight_scale.is_cuda else None
     can_cuda = (
@@ -236,7 +273,12 @@ def fractional_q4_linear(
             )
         if hooks is not None:
             use_decode = (
-                act_bits == 8 and not had128 and act_g == g and 1 <= m_rows <= 7 and k_in % 128 == 0
+                force_mma == 0
+                and act_bits == 8
+                and not had128
+                and act_g == g
+                and 1 <= m_rows <= 16
+                and k_in % 128 == 0
             )
             path = (
                 "fractional_q4_decode"
@@ -244,23 +286,47 @@ def fractional_q4_linear(
                 else ("fractional_q4_w4a4_prefill" if act_bits == 4 else "fractional_q4_prefill")
             )
             hooks.record_dispatch(path)
-            hooks.record_site("fractional_q4", f"g{g}", "w4a4_i4" if act_bits == 4 else "w4a8_i8")
+            hooks.record_site(
+                "fractional_q4",
+                f"g{g}",
+                "w4a16_tc"
+                if (use_decode and m_rows >= 2)
+                else ("w4a4_i4" if act_bits == 4 else "w4a8_i8"),
+            )
         out = torch.empty((m_rows, n_resolved), dtype=target_dtype, device=x.device)
-        ops.fractional_q4_linear(
-            x_2d.contiguous(),
-            w_packed.contiguous(),
-            w_so.contiguous(),
-            g,
-            n_resolved,
-            None,
-            None,
-            out,
-            int(act_bits),
-            int(act_g),
-            float(act_clip),
-            bool(had128),
-            int(force_mma),
-        )
+        if w_zp_packed is not None:
+            ops.fractional_q4_linear(
+                x_2d.contiguous(),
+                w_packed.contiguous(),
+                w_so.contiguous(),
+                g,
+                n_resolved,
+                None,
+                None,
+                out,
+                int(act_bits),
+                int(act_g),
+                float(act_clip),
+                bool(had128),
+                int(force_mma),
+                w_zp_packed,
+            )
+        else:
+            ops.fractional_q4_linear(
+                x_2d.contiguous(),
+                w_packed.contiguous(),
+                w_so.contiguous(),
+                g,
+                n_resolved,
+                None,
+                None,
+                out,
+                int(act_bits),
+                int(act_g),
+                float(act_clip),
+                bool(had128),
+                int(force_mma),
+            )
         return out.reshape(*orig_shape[:-1], n_resolved)
 
     # Verified PyTorch reference fallback (CPU or uncompiled extension)
@@ -271,6 +337,8 @@ def fractional_q4_linear(
         raw_wp, raw_ws, raw_wo = unpack_fractional_q4(
             w_packed, w_so, n_out=n_resolved, group_size=g
         )
+        if w_zp_packed is not None:
+            raw_wo = (-w_zp_packed[:, :n_resolved]).t().contiguous()
     else:
         raw_wp, raw_ws, raw_wo = weight_packed, weight_scale, weight_offset
     w = dequant_fractional_q4(raw_wp, raw_ws, raw_wo, group_size=g, dtype=torch.float32)
