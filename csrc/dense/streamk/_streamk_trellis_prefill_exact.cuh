@@ -20,7 +20,10 @@ __global__ __launch_bounds__(256) void prep_exact_bf16_kernel(Src src, __nv_bflo
 {
     const int n_blk = K >> 7;
     const int pair = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
-    if (pair >= M * n_blk) return;
+    if (pair >= M * n_blk) {
+        arbi_pdl_release();
+        return;
+    }
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = pair / n_blk;
     const int off = ((pair - row * n_blk) << 7) + (lane << 2);
@@ -32,6 +35,7 @@ __global__ __launch_bounds__(256) void prep_exact_bf16_kernel(Src src, __nv_bflo
     const __nv_bfloat162 o0 = __floats2bfloat162_rn(v[0], v[1]), o1 = __floats2bfloat162_rn(v[2], v[3]);
     *reinterpret_cast<uint2*>(out + static_cast<int64_t>(row) * K + off) =
         make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+    arbi_pdl_release();
 }
 
 // The finer int8 forms' activations: prep_exact_bf16's rotated rows, unrounded, quantized with a scale per (row, G
@@ -44,14 +48,19 @@ __global__ __launch_bounds__(256) void prep_group_int8_kernel(Src src, int8_t* _
     static_assert(G == 32 || G == 64 || G == 128, "a group is 32, 64 or 128 values");
     const int n_blk = K >> 7;
     const int pair = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
-    if (pair >= M * n_blk) return;
+    if (pair >= M * n_blk) {
+        arbi_pdl_release();
+        return;
+    }
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = pair / n_blk;
     const int off = ((pair - row * n_blk) << 7) + (lane << 2);
     float v[4];
     src.load(row, K, off, lane, v);
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] = __bfloat162float(__float2bfloat16_rn(v[j]));
+    if constexpr (!std::is_same_v<Src, trellis_pb::SrcPlain>) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = __bfloat162float(__float2bfloat16_rn(v[j]));
+    }
     had128_warp_4(v[0], v[1], v[2], v[3], lane);
     float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
     #pragma unroll
@@ -65,6 +74,7 @@ __global__ __launch_bounds__(256) void prep_group_int8_kernel(Src src, int8_t* _
     }
     *reinterpret_cast<uint32_t*>(a_out + static_cast<int64_t>(row) * K + off) = q;
     if ((lane & (G / 4 - 1)) == 0) s_out[static_cast<int64_t>(off / G) * S + row] = amax * (1.0f / 127.0f);
+    arbi_pdl_release();
 }
 
 // The column scales only: the activations carry no scale.

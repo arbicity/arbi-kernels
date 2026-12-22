@@ -552,6 +552,10 @@ __device__ __forceinline__ void decode_lanes(bool split, int lane, int& sub, int
 template <int R_BITS>
 __host__ __device__ constexpr bool sk_split_lanes()
 {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    // On Blackwell (sm_120+), plain lane order reduces live register pressure for R=6/9 in gemm_sk_kernel.
+    if constexpr (R_BITS == 6 || R_BITS == 9) return false;
+#endif
     return R_BITS != 8 && R_BITS != 11;
 }
 
