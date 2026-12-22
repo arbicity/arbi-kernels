@@ -169,7 +169,9 @@ def test_nvfp4_w4a16_dense_decode_gpu_parity_shapes(
 
 
 @pytest.mark.parametrize("m", [1, 4, 8, 12, 16])
-@pytest.mark.parametrize("n,k", [(16, 128), (48, 256), (208, 384), (512, 1024)])
+@pytest.mark.parametrize(
+    "n,k", [(16, 128), (48, 256), (208, 384), (512, 1024), (512, 2048), (512, 4096)]
+)
 def test_nvfp4_w4a16_dense_decode_gpu_edge_shapes_and_options(m: int, n: int, k: int) -> None:
     _require_cuda_op()
     dev = torch.device("cuda")

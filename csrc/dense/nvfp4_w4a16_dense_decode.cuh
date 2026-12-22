@@ -348,11 +348,17 @@ __global__ __launch_bounds__(BlockThreads, 2) void nvfp4_w4a16_dense_m1_kernel(
             }
         }
     } else if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
-        const __nv_bfloat162* x_bf2 = reinterpret_cast<const __nv_bfloat162*>(x);
-        const int k2 = K >> 1;
-        for (int i = tid; i < k2; i += BlockThreads) {
-            const float2 f = __bfloat1622float2(x_bf2[i]);
-            s_xh2[i] = __floats2half2_rn(f.x, f.y);
+        const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
+        uint4* s_u4 = reinterpret_cast<uint4*>(smem);
+        const int k8 = K >> 3;
+        for (int i = tid; i < k8; i += BlockThreads) {
+            const uint4 xv = x_u4[i];
+            uint4 sv;
+            sv.x = dense_bf16x2_to_f16x2(xv.x);
+            sv.y = dense_bf16x2_to_f16x2(xv.y);
+            sv.z = dense_bf16x2_to_f16x2(xv.z);
+            sv.w = dense_bf16x2_to_f16x2(xv.w);
+            s_u4[i] = sv;
         }
     } else {
         const uint4* x_u4 = reinterpret_cast<const uint4*>(x);
