@@ -40,7 +40,7 @@ DenseStreamkWs& get_dense_ws(int device)
         C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
         ws.sm_count = std::max(1, prop.multiProcessorCount);
         ws.max_ctas = ws.sm_count * 2;
-        constexpr int kSlotElems = 8 * 64;
+        constexpr int kSlotElems = 16 * 64;
         const auto opt = at::TensorOptions().device(at::kCUDA, device);
         ws.partial_acc =
             at::empty({2 * ws.max_ctas, kSlotElems}, opt.dtype(at::kFloat));
@@ -61,6 +61,7 @@ void launch_typed(
     const uint8_t* w_scale_ptr,
     const float* w_gs_ptr,
     const ActT* bias_ptr,
+    const ActT* norm_weight_ptr,
     ActT* out_ptr,
     int M,
     int N,
@@ -68,10 +69,12 @@ void launch_typed(
     int ld_scale,
     int w_groups,
     float alpha,
+    float rms_eps,
     DenseStreamkWs& ws_buf,
     cudaStream_t stream)
 {
     const int sm_count = ws_buf.sm_count;
+    const bool has_norm = (norm_weight_ptr != nullptr);
 
     // Path 1: M == 1 persistent zero-sync warp-local 2-row GEMV.
     // Use when x_fp16 fits cleanly in SMEM (K <= 16384 -> <= 32 KiB) and N is
@@ -81,33 +84,56 @@ void launch_typed(
         const int max_groups = (N + 7) / 8;
         const int grid = std::min(sm_count * 2, max_groups);
         const size_t smem_bytes = static_cast<size_t>(K) * sizeof(__half);
-        auto kernel = nvfp4_w4a16_dense_m1_kernel<ActT, kBlockThreads>;
-        ARBI_PDL_LAUNCH(
-            kernel, dim3(static_cast<unsigned>(grid)), dim3(kBlockThreads), smem_bytes, stream,
-            x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, out_ptr,
-            N, K, ld_scale, w_groups, alpha);
+        if (has_norm) {
+            auto kernel = nvfp4_w4a16_dense_m1_kernel<ActT, kBlockThreads, true>;
+            ARBI_PDL_LAUNCH(
+                kernel, dim3(static_cast<unsigned>(grid)), dim3(kBlockThreads), smem_bytes, stream,
+                x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, norm_weight_ptr, out_ptr,
+                N, K, ld_scale, w_groups, alpha, rms_eps);
+        } else {
+            auto kernel = nvfp4_w4a16_dense_m1_kernel<ActT, kBlockThreads, false>;
+            ARBI_PDL_LAUNCH(
+                kernel, dim3(static_cast<unsigned>(grid)), dim3(kBlockThreads), smem_bytes, stream,
+                x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, norm_weight_ptr, out_ptr,
+                N, K, ld_scale, w_groups, alpha, rms_eps);
+        }
         return;
     }
 
-    // Path 2: M = 2..8 (and M == 1 fallback) 1-Wave Stream-K Transposed FP16 MMA.
+    // Path 2: M = 2..16 (and M == 1 fallback) 1-Wave Stream-K Transposed FP16 MMA.
     const int n_tiles = (N + 63) / 64;
     const int k_tiles = (K + 127) / 128;
     const int64_t total_work = static_cast<int64_t>(n_tiles) * static_cast<int64_t>(k_tiles);
     const int grid = static_cast<int>(
         std::min<int64_t>(static_cast<int64_t>(ws_buf.max_ctas), total_work));
-    const StreamkWorkspace ws{
-        ws_buf.partial_acc.data_ptr<float>(),
-        ws_buf.tree_counters.data_ptr<int32_t>(),
-        ws_buf.tree_slots.data_ptr<int32_t>(),
-        ws_buf.max_ctas,
-        8 * 64,
+    auto launch_m = [&]<int TileM, bool HasNorm>() {
+        const StreamkWorkspace ws{
+            ws_buf.partial_acc.data_ptr<float>(),
+            ws_buf.tree_counters.data_ptr<int32_t>(),
+            ws_buf.tree_slots.data_ptr<int32_t>(),
+            ws_buf.max_ctas,
+            TileM * 64,
+        };
+        constexpr size_t kSmemBytes = sizeof(DenseW4A16Shared<TileM>);
+        auto kernel = nvfp4_w4a16_dense_m_kernel<ActT, TileM, HasNorm>;
+        ARBI_PDL_LAUNCH(
+            kernel, dim3(static_cast<unsigned>(grid)), dim3(256u), kSmemBytes, stream,
+            x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, norm_weight_ptr, out_ptr,
+            M, N, K, ld_scale, w_groups, alpha, rms_eps, ws);
     };
-    constexpr size_t kSmemBytes = sizeof(DenseW4A16M8Shared);
-    auto kernel = nvfp4_w4a16_dense_m8_kernel<ActT>;
-    ARBI_PDL_LAUNCH(
-        kernel, dim3(static_cast<unsigned>(grid)), dim3(256u), kSmemBytes, stream,
-        x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, out_ptr,
-        M, N, K, ld_scale, w_groups, alpha, ws);
+    if (M <= 8) {
+        if (has_norm) {
+            launch_m.template operator()<8, true>();
+        } else {
+            launch_m.template operator()<8, false>();
+        }
+    } else {
+        if (has_norm) {
+            launch_m.template operator()<16, true>();
+        } else {
+            launch_m.template operator()<16, false>();
+        }
+    }
 }
 
 at::Tensor nvfp4_w4a16_dense_decode_cuda(
@@ -116,7 +142,9 @@ at::Tensor nvfp4_w4a16_dense_decode_cuda(
     const at::Tensor& w_scale,
     const std::optional<at::Tensor>& w_global_scale,
     const std::optional<at::Tensor>& bias,
-    double alpha)
+    double alpha,
+    const std::optional<at::Tensor>& norm_weight,
+    double rms_eps)
 {
     TORCH_CHECK(
         x.is_cuda() && x.dim() == 2 && x.is_contiguous() &&
@@ -134,7 +162,7 @@ at::Tensor nvfp4_w4a16_dense_decode_cuda(
     const int M = static_cast<int>(x.size(0));
     const int K = static_cast<int>(x.size(1));
     const int N = static_cast<int>(w_packed.size(0));
-    TORCH_CHECK(M >= 1 && M <= 8, "nvfp4_w4a16_dense_decode: M must be in 1..8, got ", M);
+    TORCH_CHECK(M >= 1 && M <= 16, "nvfp4_w4a16_dense_decode: M must be in 1..16, got ", M);
     TORCH_CHECK(K > 0 && (K % 128) == 0,
                 "nvfp4_w4a16_dense_decode: K must be positive and divisible by 128, got ", K);
     TORCH_CHECK(N > 0 && (N % 16) == 0,
@@ -168,6 +196,7 @@ at::Tensor nvfp4_w4a16_dense_decode_cuda(
     DenseStreamkWs& ws_buf = get_dense_ws(x.get_device());
     const auto* w_scale_ptr = reinterpret_cast<const uint8_t*>(w_scale.data_ptr());
     const float alpha_f = static_cast<float>(alpha);
+    const float rms_eps_f = static_cast<float>(rms_eps);
 
     if (x.dtype() == at::kBFloat16) {
         const __nv_bfloat16* bias_ptr = nullptr;
@@ -177,11 +206,18 @@ at::Tensor nvfp4_w4a16_dense_decode_cuda(
                         "nvfp4_w4a16_dense_decode: bias must be contiguous CUDA bf16 [N]");
             bias_ptr = reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr<at::BFloat16>());
         }
+        const __nv_bfloat16* nw_ptr = nullptr;
+        if (norm_weight.has_value()) {
+            TORCH_CHECK(norm_weight->is_cuda() && norm_weight->is_contiguous() &&
+                            norm_weight->dtype() == at::kBFloat16 && norm_weight->numel() == K,
+                        "nvfp4_w4a16_dense_decode: norm_weight must be contiguous CUDA bf16 [K]");
+            nw_ptr = reinterpret_cast<const __nv_bfloat16*>(norm_weight->data_ptr<at::BFloat16>());
+        }
         launch_typed<__nv_bfloat16>(
             reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
-            w_packed.data_ptr<uint8_t>(), w_scale_ptr, w_gs_ptr, bias_ptr,
+            w_packed.data_ptr<uint8_t>(), w_scale_ptr, w_gs_ptr, bias_ptr, nw_ptr,
             reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()),
-            M, N, K, ld_scale, w_groups, alpha_f, ws_buf, stream);
+            M, N, K, ld_scale, w_groups, alpha_f, rms_eps_f, ws_buf, stream);
     } else {
         const __half* bias_ptr = nullptr;
         if (bias.has_value()) {
@@ -190,11 +226,18 @@ at::Tensor nvfp4_w4a16_dense_decode_cuda(
                         "nvfp4_w4a16_dense_decode: bias must be contiguous CUDA fp16 [N]");
             bias_ptr = reinterpret_cast<const __half*>(bias->data_ptr<at::Half>());
         }
+        const __half* nw_ptr = nullptr;
+        if (norm_weight.has_value()) {
+            TORCH_CHECK(norm_weight->is_cuda() && norm_weight->is_contiguous() &&
+                            norm_weight->dtype() == at::kHalf && norm_weight->numel() == K,
+                        "nvfp4_w4a16_dense_decode: norm_weight must be contiguous CUDA fp16 [K]");
+            nw_ptr = reinterpret_cast<const __half*>(norm_weight->data_ptr<at::Half>());
+        }
         launch_typed<__half>(
             reinterpret_cast<const __half*>(x.data_ptr<at::Half>()),
-            w_packed.data_ptr<uint8_t>(), w_scale_ptr, w_gs_ptr, bias_ptr,
+            w_packed.data_ptr<uint8_t>(), w_scale_ptr, w_gs_ptr, bias_ptr, nw_ptr,
             reinterpret_cast<__half*>(out.data_ptr<at::Half>()),
-            M, N, K, ld_scale, w_groups, alpha_f, ws_buf, stream);
+            M, N, K, ld_scale, w_groups, alpha_f, rms_eps_f, ws_buf, stream);
     }
     return out;
 }
@@ -205,7 +248,9 @@ at::Tensor nvfp4_w4a16_dense_decode_meta(
     const at::Tensor& /*w_scale*/,
     const std::optional<at::Tensor>& /*w_global_scale*/,
     const std::optional<at::Tensor>& /*bias*/,
-    double /*alpha*/)
+    double /*alpha*/,
+    const std::optional<at::Tensor>& /*norm_weight*/,
+    double /*rms_eps*/)
 {
     return x.new_empty({x.size(0), w_packed.size(0)});
 }
@@ -217,7 +262,8 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m)
 {
     m.def(
         "nvfp4_w4a16_dense_decode(Tensor x, Tensor w_packed, Tensor w_scale, "
-        "Tensor? w_global_scale=None, Tensor? bias=None, float alpha=1.0) -> Tensor");
+        "Tensor? w_global_scale=None, Tensor? bias=None, float alpha=1.0, "
+        "Tensor? norm_weight=None, float rms_eps=1e-6) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m)

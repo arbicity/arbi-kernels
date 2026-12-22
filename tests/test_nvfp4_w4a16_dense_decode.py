@@ -70,6 +70,19 @@ def test_cpu_reference_nvfp4_w4a16_dense_decode() -> None:
     assert out.dtype == torch.bfloat16
     assert torch.equal(out, ref)
 
+    # Fused RMSNorm CPU reference
+    gen = torch.Generator(device="cpu").manual_seed(43)
+    norm_w = (torch.randn((128,), generator=gen, dtype=torch.float32) * 0.5 + 1.0).to(
+        torch.bfloat16
+    )
+    out_norm = nvfp4_w4a16_dense_decode(
+        x, w_packed, w_scale, w_gs, bias=bias, alpha=0.5, norm_weight=norm_w, rms_eps=1e-5
+    )
+    x_f = x.float()
+    x_norm = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + 1e-5) * norm_w.float()
+    ref_norm = (F.linear(x_norm, w_ref) * 0.5 + bias.float()).to(torch.bfloat16)
+    assert torch.equal(out_norm, ref_norm)
+
 
 def test_exported_top_level() -> None:
     assert hasattr(arbi_kernels, "nvfp4_w4a16_dense_decode")
@@ -77,9 +90,9 @@ def test_exported_top_level() -> None:
 
 def test_validation_errors() -> None:
     x, w_packed, w_scale, w_gs, _ = _make_nvfp4_problem(1, 32, 128, device="cpu")
-    with pytest.raises(ValueError, match="M must be in 1..8"):
+    with pytest.raises(ValueError, match="M must be in 1..16"):
         nvfp4_w4a16_dense_decode(
-            torch.zeros((9, 128), dtype=torch.bfloat16), w_packed, w_scale, w_gs
+            torch.zeros((17, 128), dtype=torch.bfloat16), w_packed, w_scale, w_gs
         )
     with pytest.raises(ValueError, match="K must be divisible by 128"):
         nvfp4_w4a16_dense_decode(
@@ -116,7 +129,7 @@ def _require_cuda_op():
         (202048, 4096),
     ],
 )
-@pytest.mark.parametrize("m", [1, 2, 4, 8])
+@pytest.mark.parametrize("m", [1, 2, 4, 8, 12, 16])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_nvfp4_w4a16_dense_decode_gpu_parity_shapes(
     n: int, k: int, m: int, dtype: torch.dtype
@@ -155,7 +168,7 @@ def test_nvfp4_w4a16_dense_decode_gpu_parity_shapes(
     assert cos > 0.9999, f"shape=({m}, {n}, {k}) dtype={dtype}: cos={cos:.6f} <= 0.9999"
 
 
-@pytest.mark.parametrize("m", [1, 4, 8])
+@pytest.mark.parametrize("m", [1, 4, 8, 12, 16])
 @pytest.mark.parametrize("n,k", [(16, 128), (48, 256), (208, 384), (512, 1024)])
 def test_nvfp4_w4a16_dense_decode_gpu_edge_shapes_and_options(m: int, n: int, k: int) -> None:
     _require_cuda_op()
@@ -180,32 +193,77 @@ def test_nvfp4_w4a16_dense_decode_gpu_edge_shapes_and_options(m: int, n: int, k:
     assert cos > 0.9999, f"edge shape=({m}, {n}, {k}): cos={cos:.6f}"
 
 
+@pytest.mark.parametrize("m", [1, 2, 4, 8, 12, 16])
+@pytest.mark.parametrize("n,k", [(4096, 2048), (6144, 4096), (4096, 6144)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_nvfp4_w4a16_dense_decode_fused_rmsnorm_gpu_parity(
+    m: int, n: int, k: int, dtype: torch.dtype
+) -> None:
+    _require_cuda_op()
+    dev = torch.device("cuda")
+    x, w_packed, w_scale, w_gs, bias = _make_nvfp4_problem(
+        m,
+        n,
+        k,
+        dtype=dtype,
+        scale_dtype=torch.float8_e4m3fn,
+        device=dev,
+        with_bias=True,
+        seed=700 + m + (k & 0xFF),
+    )
+    gen = torch.Generator(device="cpu").manual_seed(777 + m + k)
+    norm_w = (torch.randn((k,), generator=gen, dtype=torch.float32) * 0.3 + 1.0).to(dtype).to(dev)
+    rms_eps = 1e-6
+
+    out = nvfp4_w4a16_dense_decode(
+        x, w_packed, w_scale, w_gs, bias=bias, norm_weight=norm_w, rms_eps=rms_eps
+    )
+    w_ref = _nvfp4_dequant_ref(w_packed, w_scale, w_gs)
+    x_f = x.float()
+    x_norm = x_f * torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + rms_eps) * norm_w.float()
+    ref = F.linear(x_norm, w_ref) + bias.float()
+
+    rel_l2, cos = _rel_l2_and_cos(out, ref)
+    assert rel_l2 < 0.005, f"fused RMSNorm shape=({m}, {n}, {k}) dtype={dtype}: rel_l2={rel_l2:.6f}"
+    assert cos > 0.9999, f"fused RMSNorm shape=({m}, {n}, {k}) dtype={dtype}: cos={cos:.6f}"
+
+
 def test_nvfp4_w4a16_dense_decode_cudagraph_and_meta() -> None:
     ops = _require_cuda_op()
     dev = torch.device("cuda")
 
-    # Meta tensor check
-    x_meta = torch.empty((4, 256), dtype=torch.bfloat16, device="meta")
+    # Meta tensor check (with and without norm_weight)
+    x_meta = torch.empty((12, 256), dtype=torch.bfloat16, device="meta")
     w_meta = torch.empty((512, 128), dtype=torch.uint8, device="meta")
     s_meta = torch.empty((512, 16), dtype=torch.float8_e4m3fn, device="meta")
     gs_meta = torch.empty((), dtype=torch.float32, device="meta")
-    y_meta = ops.nvfp4_w4a16_dense_decode(x_meta, w_meta, s_meta, gs_meta)
-    assert y_meta.shape == (4, 512)
+    nw_meta = torch.empty((256,), dtype=torch.bfloat16, device="meta")
+    y_meta = ops.nvfp4_w4a16_dense_decode(x_meta, w_meta, s_meta, gs_meta, None, 1.0, nw_meta, 1e-6)
+    assert y_meta.shape == (12, 512)
     assert y_meta.dtype == torch.bfloat16
     assert y_meta.device.type == "meta"
 
-    # CUDAGraph capture & replay determinism for M=1 (Path 1) and M=4 (Path 2)
-    for m in (1, 4):
+    # CUDAGraph capture & replay determinism for M=1 (Path 1), M=4/8 (Path 2 TileM=8), M=16 (TileM=16)
+    for m in (1, 4, 8, 16):
         x, w_packed, w_scale, w_gs, _ = _make_nvfp4_problem(
             m, 4096, 2048, dtype=torch.bfloat16, device=dev, seed=900 + m
         )
-        # Eager warmup (initializes Stream-K workspace outside capture)
-        eager = nvfp4_w4a16_dense_decode(x, w_packed, w_scale, w_gs)
-        torch.cuda.synchronize()
+        gen = torch.Generator(device="cpu").manual_seed(950 + m)
+        norm_w = (
+            (torch.randn((2048,), generator=gen, dtype=torch.float32) * 0.3 + 1.0)
+            .to(torch.bfloat16)
+            .to(dev)
+        )
+        for nw in (None, norm_w):
+            # Eager warmup (initializes Stream-K workspace outside capture)
+            eager = nvfp4_w4a16_dense_decode(x, w_packed, w_scale, w_gs, norm_weight=nw)
+            torch.cuda.synchronize()
 
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            captured = nvfp4_w4a16_dense_decode(x, w_packed, w_scale, w_gs)
-        g.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(captured, eager), f"CUDAGraph replay mismatch at M={m}"
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                captured = nvfp4_w4a16_dense_decode(x, w_packed, w_scale, w_gs, norm_weight=nw)
+            g.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(captured, eager), (
+                f"CUDAGraph replay mismatch at M={m}, fused_norm={nw is not None}"
+            )

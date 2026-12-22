@@ -137,13 +137,13 @@ def test_nvfp4_w4a16_moe_decode_gpu_parity(m_tokens: int) -> None:
     assert cos > 0.9998, f"NVFP4 W4A16 MoE M={m_tokens}: cos={cos:.6f}"
 
 
-@pytest.mark.parametrize("m_tokens", [1, 2])
-@pytest.mark.parametrize("scale_mode", ["row", "block128", "tensor", "f16"])
+@pytest.mark.parametrize("m_tokens", [1, 2, 4, 8, 12, 16])
+@pytest.mark.parametrize("scale_mode", ["row", "block128", "tensor", "f16", "nvfp4"])
 @pytest.mark.parametrize("with_gate", [False, True])
 def test_nvfp4_w4a16_moe_decode_fused_shared_fp8_and_balanced_down(
     m_tokens: int, scale_mode: str, with_gate: bool
 ) -> None:
-    """Verify balanced sm_count down_combine (H=2048) + FP8/FP16 fused shared_expert parity."""
+    """Verify balanced sm_count down_combine (H=2048) + FP8/FP16/NVFP4 fused shared_expert parity (T=1..16)."""
     ops = _require_ops()
     dev = torch.device("cuda")
     rng = np.random.default_rng(4000 + m_tokens * 17 + (1 if with_gate else 0))
@@ -214,6 +214,25 @@ def test_nvfp4_w4a16_moe_decode_fused_shared_fp8_and_balanced_down(
         sh_w2_ref = (
             sh_w2_code.float().reshape(hidden, sh_inter // 128, 128) * sh_w2_scale[:, :, None]
         ).reshape(hidden, sh_inter)
+    elif scale_mode == "nvfp4":
+        sh_w13_c_np = rng.integers(0, 256, size=(1, 2 * sh_inter, hidden // 2), dtype=np.uint8)
+        sh_w13_s_np = rng.integers(0x18, 0x48, size=(1, 2 * sh_inter, hidden // 16), dtype=np.uint8)
+        sh_w13_g_np = rng.uniform(0.05, 0.25, size=(1, 1)).astype(np.float32)
+        sh_w2_c_np = rng.integers(0, 256, size=(1, hidden, sh_inter // 2), dtype=np.uint8)
+        sh_w2_s_np = rng.integers(0x18, 0x48, size=(1, hidden, sh_inter // 16), dtype=np.uint8)
+        sh_w2_g_np = rng.uniform(0.05, 0.25, size=(1, 1)).astype(np.float32)
+        sh_w13_code = torch.from_numpy(sh_w13_c_np[0]).to(dev).contiguous()
+        sh_w13_scale = torch.from_numpy(sh_w13_s_np[0]).to(dev).contiguous()
+        sh_w13_gs = torch.from_numpy(sh_w13_g_np[0]).to(dev).contiguous()
+        sh_w2_code = torch.from_numpy(sh_w2_c_np[0]).to(dev).contiguous()
+        sh_w2_scale = torch.from_numpy(sh_w2_s_np[0]).to(dev).contiguous()
+        sh_w2_gs = torch.from_numpy(sh_w2_g_np[0]).to(dev).contiguous()
+        sh_w13_ref = torch.from_numpy(
+            _dequant_nvfp4_3d(sh_w13_c_np, sh_w13_s_np, sh_w13_g_np)[0]
+        ).to(dev)
+        sh_w2_ref = torch.from_numpy(_dequant_nvfp4_3d(sh_w2_c_np, sh_w2_s_np, sh_w2_g_np)[0]).to(
+            dev
+        )
     else:  # tensor
         gs13 = torch.tensor(
             [
@@ -253,16 +272,23 @@ def test_nvfp4_w4a16_moe_decode_fused_shared_fp8_and_balanced_down(
     tickets = torch.zeros((max(16, hidden // 64),), dtype=torch.int32, device=dev)
     out = torch.empty((m_tokens, hidden), dtype=torch.bfloat16, device=dev)
 
+    w13_code_t = torch.from_numpy(w13_code).to(dev)
+    w13_scale_t = torch.from_numpy(w13_scale).to(dev)
+    w13_gs_t = torch.from_numpy(w13_gs).to(dev)
+    w2_code_t = torch.from_numpy(w2_code).to(dev)
+    w2_scale_t = torch.from_numpy(w2_scale).to(dev)
+    w2_gs_t = torch.from_numpy(w2_gs).to(dev)
+
     ops.nvfp4_w4a16_moe_decode(
         x,
         weights,
         topk_ids,
-        torch.from_numpy(w13_code).to(dev),
-        torch.from_numpy(w13_scale).to(dev),
-        torch.from_numpy(w13_gs).to(dev),
-        torch.from_numpy(w2_code).to(dev),
-        torch.from_numpy(w2_scale).to(dev),
-        torch.from_numpy(w2_gs).to(dev),
+        w13_code_t,
+        w13_scale_t,
+        w13_gs_t,
+        w2_code_t,
+        w2_scale_t,
+        w2_gs_t,
         None,
         i32_scratch,
         x_f16_buf,
@@ -309,6 +335,44 @@ def test_nvfp4_w4a16_moe_decode_fused_shared_fp8_and_balanced_down(
     assert cos >= 0.9999, (
         f"NVFP4+shared({scale_mode}, gate={with_gate}, M={m_tokens}): cos={cos:.6f}"
     )
+
+    # CUDAGraph capture & replay determinism for T=4, 8 (Path B fused shared)
+    if m_tokens in (4, 8) and scale_mode == "row" and with_gate:
+        out_cg = torch.empty_like(out)
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            ops.nvfp4_w4a16_moe_decode(
+                x,
+                weights,
+                topk_ids,
+                w13_code_t,
+                w13_scale_t,
+                w13_gs_t,
+                w2_code_t,
+                w2_scale_t,
+                w2_gs_t,
+                None,
+                i32_scratch,
+                x_f16_buf,
+                h_mid_buf,
+                slot_out_buf,
+                tickets,
+                out_cg,
+                0,
+                0.0,
+                0.0,
+                0,
+                sh_w13_code,
+                sh_w13_scale,
+                sh_w13_gs,
+                sh_w2_code,
+                sh_w2_scale,
+                sh_w2_gs,
+                sh_gate_w,
+            )
+        cg.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_cg, out), f"CUDAGraph replay mismatch at T={m_tokens}"
 
 
 @pytest.mark.parametrize("m_tokens", [1, 4])

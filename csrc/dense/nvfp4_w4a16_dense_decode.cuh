@@ -8,22 +8,24 @@
 //
 // 1. M == 1 (`nvfp4_w4a16_dense_m1_kernel`):
 //    - Zero-sync, zero-atomic, zero-workspace persistent warp-local GEMV.
-//    - Stages x [1, K] (converted to FP16 once per CTA if BF16) in SMEM once,
-//      then each warp walks its contiguous row slice 2 rows at a time with
-//      double-buffered 16B coalesced L2::128B weight loads (`uint4`) + 2B
-//      UE4M3/E4M3FN scale loads (`uint16_t`), reusing x from registers across
-//      both rows.
+//    - Stages x [1, K] (converted to FP16 once per CTA if BF16, with optional
+//      fused RMSNorm in-place during SMEM staging) in SMEM once, then each warp
+//      walks its contiguous row slice 2 rows at a time with double-buffered 16B
+//      coalesced L2::128B weight loads (`uint4`) + 2B UE4M3/E4M3FN scale loads
+//      (`uint16_t`), reusing x from registers across both rows.
 //    - In-register unpack via PTX `cvt.rn.f16x2.e2m1x2` (sm_120+) or 3-op
 //      `__byte_perm` LUT (sm_80..sm_90), `cvt.rn.f16x2.e4m3x2` (sm_89+) or
 //      exact software E4M3FN unpack (sm_80..sm_86), dual-accumulator `__hfma2`
 //      dot32 contraction, warp-shuffle reduction, and direct epilogue store.
 //
-// 2. M = 2..8 (`nvfp4_w4a16_dense_m8_kernel`, also M == 1 fallback for tiny N / huge K):
+// 2. M = 2..16 (`nvfp4_w4a16_dense_m_kernel<ActT, TileM>`, also M == 1 fallback):
 //    - 1-Wave Stream-K Transposed Tensor Core (`mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`)
-//      decode kernel with 2 KiB SMEM (`acc_smem` only), zero K-loop `__syncthreads()`,
-//      double-buffered L2::128B `uint4` weight loads, pre-PDL-wait cold-start
-//      weight prefetch, and FP16-operand MMA (casting only 2 activation pairs
-//      when x is BF16 instead of 4 weight pairs -> 2x less unpack ALU).
+//      decode kernel with 2 KiB (`TileM=8`, M=1..8) or 4 KiB (`TileM=16`, M=9..16,
+//      2 MMA-N=8 tiles sharing 100% of weight loads and E2M1/E4M3 unpack ALU) SMEM,
+//      zero K-loop `__syncthreads()`, double-buffered L2::128B `uint4` weight loads,
+//      pre-PDL-wait cold-start weight prefetch, optional fused RMSNorm (per-row inv_rms
+//      computed once per CTA in SMEM + on-the-fly norm_weight multiply), and FP16-operand
+//      MMA (casting only 2 activation pairs when x is BF16 instead of 4 weight pairs).
 //    - Deterministic arrival-ordered fan-in-8 reduction into a preallocated
 //      self-resetting StreamkWorkspace (zero memset, zero spin-wait).
 //
@@ -237,24 +239,27 @@ __device__ __forceinline__ void dense_store_epilogue_row(
     }
 }
 
-template <typename ActT, int BlockThreads = 256>
+template <typename ActT, int BlockThreads = 256, bool HasNorm = false>
 __global__ __launch_bounds__(BlockThreads, 2) void nvfp4_w4a16_dense_m1_kernel(
     const ActT* __restrict__ x,
     const uint8_t* __restrict__ w_code,
     const uint8_t* __restrict__ w_scale,
     const float* __restrict__ w_gs,
     const ActT* __restrict__ bias,
+    const ActT* __restrict__ norm_weight,
     ActT* __restrict__ out,
     int N,
     int K,
     int ld_scale,
     int w_groups,
-    float alpha)
+    float alpha,
+    float rms_eps)
 {
     constexpr int kWarps = BlockThreads / 32;
     extern __shared__ __align__(16) uint8_t smem[];
     __half2* s_xh2 = reinterpret_cast<__half2*>(smem);
     const uint4* s_xu4 = reinterpret_cast<const uint4*>(smem);
+    __shared__ float s_warp_sq[kWarps];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -294,8 +299,55 @@ __global__ __launch_bounds__(BlockThreads, 2) void nvfp4_w4a16_dense_m1_kernel(
     arbi_pdl_wait();
     arbi_pdl_release();
 
-    // Stage x [1, K] into SMEM as FP16 once per CTA.
-    if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+    // Stage x [1, K] into SMEM as FP16 once per CTA (with optional fused RMSNorm).
+    if constexpr (HasNorm) {
+        const int k2 = K >> 1;
+        float sq = 0.0f;
+        if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+            const __nv_bfloat162* x_bf2 = reinterpret_cast<const __nv_bfloat162*>(x);
+            for (int i = tid; i < k2; i += BlockThreads) {
+                const float2 f = __bfloat1622float2(x_bf2[i]);
+                sq = fmaf(f.x, f.x, fmaf(f.y, f.y, sq));
+            }
+        } else {
+            const __half2* x_h2 = reinterpret_cast<const __half2*>(x);
+            for (int i = tid; i < k2; i += BlockThreads) {
+                const float2 f = __half22float2(x_h2[i]);
+                sq = fmaf(f.x, f.x, fmaf(f.y, f.y, sq));
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+        }
+        if (lane == 0) {
+            s_warp_sq[warp] = sq;
+        }
+        __syncthreads();
+        float total_sq = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            total_sq += s_warp_sq[w];
+        }
+        const float inv_rms = rsqrtf(total_sq / static_cast<float>(K) + rms_eps);
+        if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+            const __nv_bfloat162* x_bf2 = reinterpret_cast<const __nv_bfloat162*>(x);
+            const __nv_bfloat162* nw_bf2 = reinterpret_cast<const __nv_bfloat162*>(norm_weight);
+            for (int i = tid; i < k2; i += BlockThreads) {
+                const float2 xf = __bfloat1622float2(x_bf2[i]);
+                const float2 wf = __bfloat1622float2(__ldg(nw_bf2 + i));
+                s_xh2[i] = __floats2half2_rn(xf.x * inv_rms * wf.x, xf.y * inv_rms * wf.y);
+            }
+        } else {
+            const __half2* x_h2 = reinterpret_cast<const __half2*>(x);
+            const __half2* nw_h2 = reinterpret_cast<const __half2*>(norm_weight);
+            for (int i = tid; i < k2; i += BlockThreads) {
+                const float2 xf = __half22float2(x_h2[i]);
+                const float2 wf = __half22float2(__ldg(nw_h2 + i));
+                s_xh2[i] = __floats2half2_rn(xf.x * inv_rms * wf.x, xf.y * inv_rms * wf.y);
+            }
+        }
+    } else if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
         const __nv_bfloat162* x_bf2 = reinterpret_cast<const __nv_bfloat162*>(x);
         const int k2 = K >> 1;
         for (int i = tid; i < k2; i += BlockThreads) {
@@ -482,8 +534,10 @@ struct DenseW4A16StoreEpilogue {
     }
 };
 
-struct alignas(16) DenseW4A16M8Shared {
-    alignas(16) float acc_smem[8 * 64];  // 2,048 B -> max SM occupancy
+template <int TileM>
+struct alignas(16) DenseW4A16Shared {
+    alignas(16) float acc_smem[TileM * 64];  // 2 KiB (TileM=8) or 4 KiB (TileM=16)
+    alignas(16) float inv_rms[TileM];        // 32 B / 64 B (only used when HasNorm=true)
 };
 
 __device__ __forceinline__ void dense_load_k128(
@@ -530,16 +584,66 @@ __device__ __forceinline__ void dense_load_k128(
 }
 
 template <typename ActT>
+__device__ __forceinline__ float2 dense_act2_to_float2(uint32_t bits)
+{
+    if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+        return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bits));
+    } else {
+        return __half22float2(*reinterpret_cast<const __half2*>(&bits));
+    }
+}
+
+template <typename ActT, bool HasNorm>
+__device__ __forceinline__ void dense_load_b_pair(
+    const ActT* __restrict__ xg,
+    bool g_ok,
+    int x_col,
+    int K,
+    float inv_rms_g,
+    float2 nw0_f,
+    float2 nw1_f,
+    uint32_t& b0,
+    uint32_t& b1)
+{
+    const bool x_ok = g_ok && (x_col < K);
+    b0 = x_ok ? __ldg(reinterpret_cast<const uint32_t*>(xg + x_col)) : 0u;
+    b1 = x_ok ? __ldg(reinterpret_cast<const uint32_t*>(xg + x_col + 8)) : 0u;
+    if constexpr (HasNorm) {
+        if (x_ok) {
+            const float2 f0 = dense_act2_to_float2<ActT>(b0);
+            const float2 f1 = dense_act2_to_float2<ActT>(b1);
+            const __half2 h0 = __floats2half2_rn(
+                f0.x * inv_rms_g * nw0_f.x, f0.y * inv_rms_g * nw0_f.y);
+            const __half2 h1 = __floats2half2_rn(
+                f1.x * inv_rms_g * nw1_f.x, f1.y * inv_rms_g * nw1_f.y);
+            b0 = *reinterpret_cast<const uint32_t*>(&h0);
+            b1 = *reinterpret_cast<const uint32_t*>(&h1);
+        }
+    } else if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+        if (x_ok) {
+            b0 = dense_bf16x2_to_f16x2(b0);
+            b1 = dense_bf16x2_to_f16x2(b1);
+        }
+    }
+}
+
+template <typename ActT, int TileM, bool HasNorm>
 __device__ __forceinline__ void dense_mma_step_f16(
-    float (&c)[4],
+    float (&c0)[4],
+    float (&c1)[4],
     uint32_t w00_word,
     uint32_t w01_word,
     uint32_t w10_word,
     uint32_t w11_word,
     uint8_t sc0,
     uint8_t sc1,
-    const ActT* __restrict__ xg,
-    bool g_ok,
+    const ActT* __restrict__ xg0,
+    bool g0_ok,
+    float inv_rms0,
+    const ActT* __restrict__ xg1,
+    bool g1_ok,
+    float inv_rms1,
+    const ActT* __restrict__ norm_weight,
     int k_off,
     int K,
     int t4)
@@ -557,26 +661,37 @@ __device__ __forceinline__ void dense_mma_step_f16(
     a_frag[3] = dense_hmul2_u32(dense_e2m1x2_f16x2(static_cast<uint8_t>(w11_word >> shft)), sc1_h2);
 
     const int x_col = k_off + 2 * t4;
-    const bool x_ok = g_ok && (x_col < K);
-    uint32_t b0 = x_ok ? __ldg(reinterpret_cast<const uint32_t*>(xg + x_col)) : 0u;
-    uint32_t b1 = x_ok ? __ldg(reinterpret_cast<const uint32_t*>(xg + x_col + 8)) : 0u;
-    if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
-        if (x_ok) {
-            b0 = dense_bf16x2_to_f16x2(b0);
-            b1 = dense_bf16x2_to_f16x2(b1);
+    float2 nw0_f = make_float2(1.0f, 1.0f);
+    float2 nw1_f = make_float2(1.0f, 1.0f);
+    if constexpr (HasNorm) {
+        if (x_col < K) {
+            nw0_f = dense_act2_to_float2<ActT>(
+                __ldg(reinterpret_cast<const uint32_t*>(norm_weight + x_col)));
+            nw1_f = dense_act2_to_float2<ActT>(
+                __ldg(reinterpret_cast<const uint32_t*>(norm_weight + x_col + 8)));
         }
     }
 
-    dense_mma_m16n8k16_f16(c, a_frag, b0, b1);
+    uint32_t b0, b1;
+    dense_load_b_pair<ActT, HasNorm>(xg0, g0_ok, x_col, K, inv_rms0, nw0_f, nw1_f, b0, b1);
+    dense_mma_m16n8k16_f16(c0, a_frag, b0, b1);
+
+    if constexpr (TileM == 16) {
+        uint32_t b0_hi, b1_hi;
+        dense_load_b_pair<ActT, HasNorm>(
+            xg1, g1_ok, x_col, K, inv_rms1, nw0_f, nw1_f, b0_hi, b1_hi);
+        dense_mma_m16n8k16_f16(c1, a_frag, b0_hi, b1_hi);
+    }
 }
 
-template <typename ActT>
-__global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m8_kernel(
+template <typename ActT, int TileM = 8, bool HasNorm = false>
+__global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m_kernel(
     const ActT* __restrict__ x,
     const uint8_t* __restrict__ w_code,
     const uint8_t* __restrict__ w_scale,
     const float* __restrict__ w_gs,
     const ActT* __restrict__ bias,
+    const ActT* __restrict__ norm_weight,
     ActT* __restrict__ out,
     int M,
     int N,
@@ -584,14 +699,16 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m8_kernel(
     int ld_scale,
     int w_groups,
     float alpha,
+    float rms_eps,
     StreamkWorkspace ws)
 {
-    constexpr int kTileM = 8;
+    static_assert(TileM == 8 || TileM == 16, "TileM must be 8 or 16");
+    constexpr int kTileM = TileM;
     constexpr int kTileN = 64;
     constexpr int kTileK = 128;
 
     extern __shared__ __align__(16) uint8_t shared_bytes[];
-    auto& sh = *reinterpret_cast<DenseW4A16M8Shared*>(shared_bytes);
+    auto& sh = *reinterpret_cast<DenseW4A16Shared<TileM>*>(shared_bytes);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -604,8 +721,10 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m8_kernel(
     const int row1_local = row0_local + 8;
     const int ld_code = K >> 1;
     const int ld_scale_valid = K >> 4;
-    const bool g_ok = (g < M);
-    const ActT* xg = g_ok ? (x + static_cast<int64_t>(g) * K) : nullptr;
+    const bool g0_ok = (g < M);
+    const ActT* xg0 = g0_ok ? (x + static_cast<int64_t>(g) * K) : nullptr;
+    const bool g1_ok = (TileM == 16) && ((g + 8) < M);
+    const ActT* xg1 = g1_ok ? (x + static_cast<int64_t>(g + 8) * K) : nullptr;
 
     // Pre-PDL-wait cold-start weight prefetch for this CTA's first Stream-K unit.
     uint4 r0_pre = make_uint4(0u, 0u, 0u, 0u);
@@ -658,12 +777,48 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m8_kernel(
     arbi_pdl_wait();
     arbi_pdl_release();
 
+    // Optional fused RMSNorm: compute inv_rms[0..M-1] once per CTA in SMEM (8 warps, 16B loads).
+    float inv_rms0 = 1.0f;
+    float inv_rms1 = 1.0f;
+    if constexpr (HasNorm) {
+        const int k8 = K >> 3;
+        for (int m = warp; m < M; m += 8) {
+            const uint4* xm_u4 =
+                reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K);
+            float sq = 0.0f;
+            for (int i = lane; i < k8; i += 32) {
+                const uint4 v = __ldg(xm_u4 + i);
+                const float2 f0 = dense_act2_to_float2<ActT>(v.x);
+                const float2 f1 = dense_act2_to_float2<ActT>(v.y);
+                const float2 f2 = dense_act2_to_float2<ActT>(v.z);
+                const float2 f3 = dense_act2_to_float2<ActT>(v.w);
+                sq = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, sq));
+                sq = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq));
+                sq = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, sq));
+                sq = fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, sq));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+            }
+            if (lane == 0) {
+                sh.inv_rms[m] = rsqrtf(sq / static_cast<float>(K) + rms_eps);
+            }
+        }
+        __syncthreads();
+        inv_rms0 = g0_ok ? sh.inv_rms[g] : 0.0f;
+        if constexpr (TileM == 16) {
+            inv_rms1 = g1_ok ? sh.inv_rms[g + 8] : 0.0f;
+        }
+    }
+
     DenseW4A16StoreEpilogue<ActT, kTileM, kTileN> epilogue{out, w_gs, bias, N, w_groups, alpha};
 
     streamk_dense_drive<kTileM, kTileN, kTileK, kDefaultFanIn>(
         M, N, K, ws, sh.acc_smem,
         [&](const DenseUnit& unit, int k0, int k1, float* acc_smem) {
-            float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float c0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float c1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             const int gn0 = unit.n_start + row0_local;
             const int gn1 = unit.n_start + row1_local;
             const bool r0_ok = (gn0 < N);
@@ -713,11 +868,12 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m8_kernel(
                             const uint32_t w10 = __shfl_sync(0xFFFFFFFFu, r1_cur.x, src_lane);
                             const uint32_t w11 = __shfl_sync(0xFFFFFFFFu, r1_cur.y, src_lane);
                             const int step = 2 * s;
-                            dense_mma_step_f16<ActT>(
-                                c, w00, w01, w10, w11,
+                            dense_mma_step_f16<ActT, TileM, HasNorm>(
+                                c0, c1, w00, w01, w10, w11,
                                 static_cast<uint8_t>(sc0_cur >> (step * 8)),
                                 static_cast<uint8_t>(sc1_cur >> (step * 8)),
-                                xg, g_ok, k_base + step * 16, K, t4);
+                                xg0, g0_ok, inv_rms0, xg1, g1_ok, inv_rms1, norm_weight,
+                                k_base + step * 16, K, t4);
                         }
                         {
                             const uint32_t w00 = __shfl_sync(0xFFFFFFFFu, r0_cur.z, src_lane);
@@ -725,11 +881,12 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m8_kernel(
                             const uint32_t w10 = __shfl_sync(0xFFFFFFFFu, r1_cur.z, src_lane);
                             const uint32_t w11 = __shfl_sync(0xFFFFFFFFu, r1_cur.w, src_lane);
                             const int step = 2 * s + 1;
-                            dense_mma_step_f16<ActT>(
-                                c, w00, w01, w10, w11,
+                            dense_mma_step_f16<ActT, TileM, HasNorm>(
+                                c0, c1, w00, w01, w10, w11,
                                 static_cast<uint8_t>(sc0_cur >> (step * 8)),
                                 static_cast<uint8_t>(sc1_cur >> (step * 8)),
-                                xg, g_ok, k_base + step * 16, K, t4);
+                                xg0, g0_ok, inv_rms0, xg1, g1_ok, inv_rms1, norm_weight,
+                                k_base + step * 16, K, t4);
                         }
                     }
 
@@ -745,17 +902,29 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m8_kernel(
             const int m0 = 2 * t4;
             const int m1 = m0 + 1;
             if (k_warp == 0) {
-                acc_smem[m0 * kTileN + row0_local] = c[0];
-                acc_smem[m1 * kTileN + row0_local] = c[1];
-                acc_smem[m0 * kTileN + row1_local] = c[2];
-                acc_smem[m1 * kTileN + row1_local] = c[3];
+                acc_smem[m0 * kTileN + row0_local] = c0[0];
+                acc_smem[m1 * kTileN + row0_local] = c0[1];
+                acc_smem[m0 * kTileN + row1_local] = c0[2];
+                acc_smem[m1 * kTileN + row1_local] = c0[3];
+                if constexpr (TileM == 16) {
+                    acc_smem[(m0 + 8) * kTileN + row0_local] = c1[0];
+                    acc_smem[(m1 + 8) * kTileN + row0_local] = c1[1];
+                    acc_smem[(m0 + 8) * kTileN + row1_local] = c1[2];
+                    acc_smem[(m1 + 8) * kTileN + row1_local] = c1[3];
+                }
             }
             __syncthreads();
             if (k_warp == 1) {
-                acc_smem[m0 * kTileN + row0_local] += c[0];
-                acc_smem[m1 * kTileN + row0_local] += c[1];
-                acc_smem[m0 * kTileN + row1_local] += c[2];
-                acc_smem[m1 * kTileN + row1_local] += c[3];
+                acc_smem[m0 * kTileN + row0_local] += c0[0];
+                acc_smem[m1 * kTileN + row0_local] += c0[1];
+                acc_smem[m0 * kTileN + row1_local] += c0[2];
+                acc_smem[m1 * kTileN + row1_local] += c0[3];
+                if constexpr (TileM == 16) {
+                    acc_smem[(m0 + 8) * kTileN + row0_local] += c1[0];
+                    acc_smem[(m1 + 8) * kTileN + row0_local] += c1[1];
+                    acc_smem[(m0 + 8) * kTileN + row1_local] += c1[2];
+                    acc_smem[(m1 + 8) * kTileN + row1_local] += c1[3];
+                }
             }
         },
         epilogue);
