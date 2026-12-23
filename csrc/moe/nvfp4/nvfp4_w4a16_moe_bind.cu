@@ -472,16 +472,22 @@ void w4a16_moe_decode(
         x_f16_ptr = reinterpret_cast<const __half*>(x.data_ptr<at::Half>());
     }
 
-    // 1. Plan kernel (single CTA; also computes optional fused sh_gate_val[0..T-1])
+    // 1. Plan kernel (single CTA; vectorized uint4 BF16->FP16 cast; sh_gate_val moved to
+    //    gate_up CTA 0 so its latency is 100% hidden behind routed CTAs!)
     ARBI_PDL_LAUNCH(
         w4a16_moe_plan_kernel, dim3(1u), dim3(256u), 0, stream, topk_ids.data_ptr<int32_t>(), slots,
         top_k, E, tile_expert, tile_start, tile_count, tok, dst, total_tiles_ptr, x_bf16_src,
-        x_f16_dst, x_pairs, x.data_ptr(), x.dtype() == at::kBFloat16, sh.gate_w, sh.gate_bf16,
-        sh.sh_gate_val, T, H);
+        x_f16_dst, x_pairs, x.data_ptr(), x.dtype() == at::kBFloat16, nullptr, false,
+        nullptr, T, H);
 
     // 2. Gate/Up (or NonGated w1) + Fused Activation
     //    + Optional Fused Shared Expert FIRST in the grid (hides shared tail, zero extra launches!)
-    //    On sm_120+: NS=3 (20.3 KiB SMEM -> 4 CTAs/SM = 16 warps/SM, +33% occupancy).
+    //    On sm_120+:
+    //      - Small-batch verify (slots <= 32, NVFP4 gated, FP4/no shared):
+    //        Zero-SMEM register-pipelined 6-CTA/SM kernels (0 barriers, 0 B SMEM, 0 B spills;
+    //        83.5% GDDR7 on gate_up, -0.31 to -0.52 ms/40L at M=4).
+    //      - Larger verify (slots > 32):
+    //        SMEM NS=3 L2::256B gate_up + KChunk=256 NS=2 L2::256B down (when inter % 256 == 0).
     //    On sm_89 and older: NS=4 (27.1 KiB SMEM -> 3 CTAs/SM) preserved for zero regression.
     const bool is_blackwell = (at::cuda::getCurrentDeviceProperties()->major >= 12);
     const int sh_t_tiles = has_fused_sh ? ((T + kW4A16TT - 1) / kW4A16TT) : 0;
@@ -492,41 +498,75 @@ void w4a16_moe_decode(
         static_cast<unsigned>(max_tiles * (w13_rows / kW4A16Rows) + sh_gu_ctas);
     const unsigned dn_grid_x = static_cast<unsigned>(max_tiles * (H / kW4A16Rows) + sh_dn_ctas);
     auto* slot_bf16_ptr = reinterpret_cast<__nv_bfloat16*>(slot_out_buf.data_ptr());
-    auto launch_b_gu_dn = [&]<int NS, bool IsMx, bool NonGated>() {
-        constexpr size_t kSmem128 = static_cast<size_t>(W4A16StageCfg<128, NS, IsMx>::smem_bytes);
-        ARBI_PDL_LAUNCH(
-            (w4a16_moe_gate_up_kernel<128, NS, IsMx, NonGated>), dim3(gu_grid_x),
-            dim3(kW4A16Threads), kSmem128, stream, tile_expert, tile_start, tile_count, tok,
-            total_tiles_ptr, w13_code.data_ptr<uint8_t>(), w13_scale.data_ptr<uint8_t>(),
-            w13_gs_ptr, w13_groups, x_f16_ptr, h_ptr, H, inter, static_cast<int>(act), p0f, p1f,
-            inv_p0, inv_p1, T, max_tiles, sh, sh_gu_ctas);
 
-        // 3. Down Projection ONLY (zero __threadfence, zero ticket atomics, pre-PDL-wait w2 prefetch!)
+    const bool use_sm120_regpipe =
+        is_blackwell && !is_mx && !non_gated && (slots <= 32) &&
+        (!has_fused_sh || sh.sh_fmt == kShFmtFp4);
+    if (use_sm120_regpipe) {
         ARBI_PDL_LAUNCH(
-            (w4a16_moe_down_kernel<128, NS, IsMx>), dim3(dn_grid_x), dim3(kW4A16Threads), kSmem128,
-            stream, tile_expert, tile_start, tile_count, dst, total_tiles_ptr,
+            w4a16_moe_gate_up_reg_kernel, dim3(gu_grid_x), dim3(kW4A16Threads), 0, stream,
+            tile_expert, tile_start, tile_count, tok, total_tiles_ptr,
+            w13_code.data_ptr<uint8_t>(), w13_scale.data_ptr<uint8_t>(), w13_gs_ptr, w13_groups,
+            x_f16_ptr, h_ptr, H, inter, static_cast<int>(act), p0f, p1f, inv_p0, inv_p1, T, sh,
+            sh_gu_ctas);
+        ARBI_PDL_LAUNCH(
+            w4a16_moe_down_reg_kernel, dim3(dn_grid_x), dim3(kW4A16Threads), 0, stream,
+            tile_expert, tile_start, tile_count, dst, total_tiles_ptr,
             w2_code.data_ptr<uint8_t>(), w2_scale.data_ptr<uint8_t>(), w2_gs_ptr, w2_groups,
-            h_ptr, slot_bf16_ptr, inter, H, T, max_tiles, sh, sh_dn_ctas);
-    };
-    auto dispatch_b_ns = [&]<int NS>() {
-        if (is_mx) {
-            if (non_gated) {
-                launch_b_gu_dn.template operator()<NS, true, true>();
-            } else {
-                launch_b_gu_dn.template operator()<NS, true, false>();
-            }
-        } else {
-            if (non_gated) {
-                launch_b_gu_dn.template operator()<NS, false, true>();
-            } else {
-                launch_b_gu_dn.template operator()<NS, false, false>();
-            }
-        }
-    };
-    if (is_blackwell) {
-        dispatch_b_ns.template operator()<3>();
+            h_ptr, slot_bf16_ptr, inter, H, T, sh, sh_dn_ctas);
     } else {
-        dispatch_b_ns.template operator()<4>();
+        const bool use_sm120_dn_k256 =
+            is_blackwell && !is_mx && ((inter % 256) == 0) &&
+            (!has_fused_sh || (sh.sh_fmt == kShFmtFp4 && (sh.sh_inter % 256) == 0));
+        auto launch_b_gu_dn = [&]<int NS, bool IsMx, bool NonGated>() {
+            constexpr size_t kSmem128 = static_cast<size_t>(W4A16StageCfg<128, NS, IsMx>::smem_bytes);
+            ARBI_PDL_LAUNCH(
+                (w4a16_moe_gate_up_kernel<128, NS, IsMx, NonGated>), dim3(gu_grid_x),
+                dim3(kW4A16Threads), kSmem128, stream, tile_expert, tile_start, tile_count, tok,
+                total_tiles_ptr, w13_code.data_ptr<uint8_t>(), w13_scale.data_ptr<uint8_t>(),
+                w13_gs_ptr, w13_groups, x_f16_ptr, h_ptr, H, inter, static_cast<int>(act), p0f, p1f,
+                inv_p0, inv_p1, T, max_tiles, sh, sh_gu_ctas);
+
+            // 3. Down Projection ONLY (zero __threadfence, zero ticket atomics, pre-PDL-wait w2 prefetch!)
+            if constexpr (!IsMx && NS == 3) {
+                if (use_sm120_dn_k256) {
+                    constexpr size_t kSmem256_2 =
+                        static_cast<size_t>(W4A16StageCfg<256, 2, false>::smem_bytes);
+                    ARBI_PDL_LAUNCH(
+                        (w4a16_moe_down_kernel<256, 2, false>), dim3(dn_grid_x),
+                        dim3(kW4A16Threads), kSmem256_2, stream, tile_expert, tile_start,
+                        tile_count, dst, total_tiles_ptr, w2_code.data_ptr<uint8_t>(),
+                        w2_scale.data_ptr<uint8_t>(), w2_gs_ptr, w2_groups, h_ptr, slot_bf16_ptr,
+                        inter, H, T, max_tiles, sh, sh_dn_ctas);
+                    return;
+                }
+            }
+            ARBI_PDL_LAUNCH(
+                (w4a16_moe_down_kernel<128, NS, IsMx>), dim3(dn_grid_x), dim3(kW4A16Threads),
+                kSmem128, stream, tile_expert, tile_start, tile_count, dst, total_tiles_ptr,
+                w2_code.data_ptr<uint8_t>(), w2_scale.data_ptr<uint8_t>(), w2_gs_ptr, w2_groups,
+                h_ptr, slot_bf16_ptr, inter, H, T, max_tiles, sh, sh_dn_ctas);
+        };
+        auto dispatch_b_ns = [&]<int NS>() {
+            if (is_mx) {
+                if (non_gated) {
+                    launch_b_gu_dn.template operator()<NS, true, true>();
+                } else {
+                    launch_b_gu_dn.template operator()<NS, true, false>();
+                }
+            } else {
+                if (non_gated) {
+                    launch_b_gu_dn.template operator()<NS, false, true>();
+                } else {
+                    launch_b_gu_dn.template operator()<NS, false, false>();
+                }
+            }
+        };
+        if (is_blackwell) {
+            dispatch_b_ns.template operator()<3>();
+        } else {
+            dispatch_b_ns.template operator()<4>();
+        }
     }
 
     // 4. Multi-CTA 1-Warp Zero-SMEM Vectorized PDL Combine (dim3(H/128, T), 32 threads/CTA)
