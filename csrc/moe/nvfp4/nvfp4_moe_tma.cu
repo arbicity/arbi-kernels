@@ -31,7 +31,8 @@ bool launch_moe_tma_nvfp4(
     float act_p0,
     float act_p1,
     StreamkWorkspace ws,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    uint8_t* out_scale)
 {
     using Policy = MmaPolicyNvFp4;
     if ((K & 127) != 0) {
@@ -121,108 +122,55 @@ bool launch_moe_tma_nvfp4(
                         kernel, dim3(g_ctas), dim3(384), kFastSmem, stream, ac_desc, ac_desc_32,
                         ac_desc_64, as_desc, as_desc_32, as_desc_64, wc_desc, ws_desc, a_gs, w_gs,
                         expert_offsets, token_ids, routing_weights, out, num_experts, M_total, N,
-                        K, w_groups, act_p0, act_p1);
+                        K, w_groups, act_p0, act_p1, out_scale);
                 };
                 if (epilogue_mode == 0) run_fast.template operator()<0>();
                 else if (epilogue_mode == 1) run_fast.template operator()<1>();
                 else if (epilogue_mode == 2) run_fast.template operator()<2>();
                 else if (epilogue_mode == 3) run_fast.template operator()<3>();
                 else if (epilogue_mode == 4) run_fast.template operator()<4>();
+                else if (epilogue_mode == 7) run_fast.template operator()<7>();
                 else TORCH_CHECK(false, "Invalid epilogue_mode: ", epilogue_mode);
                 return true;
             }
         }
 
         auto dispatch_mode = [&]<bool UseWs>() {
+            auto run_dp = [&]<int Mode>() {
+                auto kernel = streamk_nvfp4_tma_moe_dp_kernel<TM, UseWs, Mode, Policy>;
+                ensure_smem(kernel, kSmem);
+                ARBI_PDL_LAUNCH(
+                    kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
+                    ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
+                    token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups, act_p0,
+                    act_p1, out_scale);
+            };
+            auto run_sk = [&]<int Mode>() {
+                auto kernel = streamk_nvfp4_tma_moe_kernel<TM, UseWs, Mode, Policy>;
+                ensure_smem(kernel, kSmem);
+                ARBI_PDL_LAUNCH(
+                    kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
+                    ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
+                    token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups, ws,
+                    act_p0, act_p1, out_scale);
+            };
             if (guaranteed_dp) {
-                if (epilogue_mode == 0) {
-                    auto kernel = streamk_nvfp4_tma_moe_dp_kernel<TM, UseWs, 0, Policy>;
-                    ensure_smem(kernel, kSmem);
-                    ARBI_PDL_LAUNCH(
-                        kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
-                        ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
-                        token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups,
-                        act_p0, act_p1);
-                } else if (epilogue_mode == 1) {
-                    auto kernel = streamk_nvfp4_tma_moe_dp_kernel<TM, UseWs, 1, Policy>;
-                    ensure_smem(kernel, kSmem);
-                    ARBI_PDL_LAUNCH(
-                        kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
-                        ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
-                        token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups,
-                        act_p0, act_p1);
-                } else if (epilogue_mode == 2) {
-                    auto kernel = streamk_nvfp4_tma_moe_dp_kernel<TM, UseWs, 2, Policy>;
-                    ensure_smem(kernel, kSmem);
-                    ARBI_PDL_LAUNCH(
-                        kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
-                        ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
-                        token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups,
-                        act_p0, act_p1);
-                } else if (epilogue_mode == 3) {
-                    auto kernel = streamk_nvfp4_tma_moe_dp_kernel<TM, UseWs, 3, Policy>;
-                    ensure_smem(kernel, kSmem);
-                    ARBI_PDL_LAUNCH(
-                        kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
-                        ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
-                        token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups,
-                        act_p0, act_p1);
-                } else if (epilogue_mode == 4) {
-                    auto kernel = streamk_nvfp4_tma_moe_dp_kernel<TM, UseWs, 4, Policy>;
-                    ensure_smem(kernel, kSmem);
-                    ARBI_PDL_LAUNCH(
-                        kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
-                        ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
-                        token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups,
-                        act_p0, act_p1);
-                } else {
-                    TORCH_CHECK(false, "Invalid epilogue_mode: ", epilogue_mode);
-                }
+                if (epilogue_mode == 0) run_dp.template operator()<0>();
+                else if (epilogue_mode == 1) run_dp.template operator()<1>();
+                else if (epilogue_mode == 2) run_dp.template operator()<2>();
+                else if (epilogue_mode == 3) run_dp.template operator()<3>();
+                else if (epilogue_mode == 4) run_dp.template operator()<4>();
+                else if (epilogue_mode == 7) run_dp.template operator()<7>();
+                else TORCH_CHECK(false, "Invalid epilogue_mode: ", epilogue_mode);
                 return;
             }
-            if (epilogue_mode == 0) {
-                auto kernel = streamk_nvfp4_tma_moe_kernel<TM, UseWs, 0, Policy>;
-                ensure_smem(kernel, kSmem);
-                ARBI_PDL_LAUNCH(
-                    kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
-                    ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
-                    token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups, ws,
-                    act_p0, act_p1);
-            } else if (epilogue_mode == 1) {
-                auto kernel = streamk_nvfp4_tma_moe_kernel<TM, UseWs, 1, Policy>;
-                ensure_smem(kernel, kSmem);
-                ARBI_PDL_LAUNCH(
-                    kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
-                    ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
-                    token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups, ws,
-                    act_p0, act_p1);
-            } else if (epilogue_mode == 2) {
-                auto kernel = streamk_nvfp4_tma_moe_kernel<TM, UseWs, 2, Policy>;
-                ensure_smem(kernel, kSmem);
-                ARBI_PDL_LAUNCH(
-                    kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
-                    ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
-                    token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups, ws,
-                    act_p0, act_p1);
-            } else if (epilogue_mode == 3) {
-                auto kernel = streamk_nvfp4_tma_moe_kernel<TM, UseWs, 3, Policy>;
-                ensure_smem(kernel, kSmem);
-                ARBI_PDL_LAUNCH(
-                    kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
-                    ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
-                    token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups, ws,
-                    act_p0, act_p1);
-            } else if (epilogue_mode == 4) {
-                auto kernel = streamk_nvfp4_tma_moe_kernel<TM, UseWs, 4, Policy>;
-                ensure_smem(kernel, kSmem);
-                ARBI_PDL_LAUNCH(
-                    kernel, dim3(g_ctas), dim3(384), kSmem, stream, ac_desc, ac_desc_32,
-                    ac_desc_64, wc_desc, ws_desc, a_scale, a_gs, w_scale, w_gs, expert_offsets,
-                    token_ids, routing_weights, out, num_experts, M_total, N, K, w_groups, ws,
-                    act_p0, act_p1);
-            } else {
-                TORCH_CHECK(false, "Invalid epilogue_mode: ", epilogue_mode);
-            }
+            if (epilogue_mode == 0) run_sk.template operator()<0>();
+            else if (epilogue_mode == 1) run_sk.template operator()<1>();
+            else if (epilogue_mode == 2) run_sk.template operator()<2>();
+            else if (epilogue_mode == 3) run_sk.template operator()<3>();
+            else if (epilogue_mode == 4) run_sk.template operator()<4>();
+            else if (epilogue_mode == 7) run_sk.template operator()<7>();
+            else TORCH_CHECK(false, "Invalid epilogue_mode: ", epilogue_mode);
         };
         if (use_ws_tma) {
             dispatch_mode.template operator()<true>();
