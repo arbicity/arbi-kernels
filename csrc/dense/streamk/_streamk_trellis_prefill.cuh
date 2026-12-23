@@ -34,6 +34,7 @@
 
 #include <type_traits>
 
+#include "common/arbi_alu_pipe.cuh"
 #include "common/pdl.cuh"
 #include "_streamk_out_store.cuh"
 #include "_streamk_trellis_zerodrain.cuh"
@@ -353,11 +354,20 @@ __device__ __forceinline__ void mbar_arrive_cp_async(uint64_t* b)
 {
     asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" :: "r"(smem_u32(b)) : "memory");
 }
+__device__ __forceinline__ void mbar_arrive_cp_async_u32(uint32_t b_u)
+{
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" :: "r"(b_u) : "memory");
+}
 // Predicated in the asm, so the arrival does not split the caller's basic block.
 __device__ __forceinline__ void mbar_arrive_if(uint64_t* b, bool pred)
 {
     asm volatile("{\n .reg .pred p;\n .reg .b64 st;\n setp.ne.b32 p, %1, 0;\n @p mbarrier.arrive.shared.b64 st, [%0];\n}\n"
                  :: "r"(smem_u32(b)), "r"(static_cast<int>(pred)) : "memory");
+}
+__device__ __forceinline__ void mbar_arrive_if_u32(uint32_t b_u, bool pred)
+{
+    asm volatile("{\n .reg .pred p;\n .reg .b64 st;\n setp.ne.b32 p, %1, 0;\n @p mbarrier.arrive.shared.b64 st, [%0];\n}\n"
+                 :: "r"(b_u), "r"(static_cast<int>(pred)) : "memory");
 }
 __device__ __forceinline__ uint32_t mbar_test(uint64_t* b, uint32_t parity)
 {
@@ -365,6 +375,28 @@ __device__ __forceinline__ uint32_t mbar_test(uint64_t* b, uint32_t parity)
     asm volatile("{\n .reg .pred p;\n mbarrier.test_wait.parity.shared.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n"
                  : "=r"(r) : "r"(smem_u32(b)), "r"(parity) : "memory");
     return r;
+}
+__device__ __forceinline__ uint32_t mbar_test_u32(uint32_t b_u, uint32_t parity)
+{
+    uint32_t r;
+    asm volatile("{\n .reg .pred p;\n mbarrier.test_wait.parity.shared.b64 p, [%1], %2;\n selp.u32 %0, 1, 0, p;\n}\n"
+                 : "=r"(r) : "r"(b_u), "r"(parity) : "memory");
+    return r;
+}
+__device__ __forceinline__ void cp_async_16_pred_u32(uint32_t smem_addr, const void* gmem_ptr, bool pred)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int src_size = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_size));
+#else
+    (void)smem_addr; (void)gmem_ptr; (void)pred;
+#endif
+}
+__device__ __forceinline__ void st_shared_u4(uint32_t smem_addr, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3)
+{
+    asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};\n"
+                 :: "r"(smem_addr), "r"(v0), "r"(v1), "r"(v2), "r"(v3) : "memory");
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity)
 {
@@ -629,7 +661,10 @@ __host__ __device__ constexpr int dp_smem_bytes()
 template <int R_BITS, int ACT>
 __host__ __device__ constexpr int dp_total_smem_bytes()
 {
-    constexpr int bars = (2 * 4 * kDpStagesA + 2 * 2 * kDpStagesB) * 8;
+    // Total dynamic + static shared memory required by the whole-tile kernel for (R_BITS, ACT).
+    // R=8 kActRow pads the per-stage mbarrier stride from 3 to 4 (32B aligned) for LOP3 OR addressing.
+    constexpr int bar_stride = (ACT == kActRow && R_BITS == 8) ? 4 : kDpStagesA;
+    constexpr int bars = (2 * 4 * bar_stride + 2 * 2 * bar_stride) * 8;
     return dp_smem_bytes<R_BITS>() + 256 + static_cast<int>(sizeof(ScalesFor<ACT>)) + bars;
 }
 // Whether the whole-tile kernel's dynamic and static shared memory fit the device's opt-in SMEM
@@ -669,7 +704,12 @@ void gemm_dp_kernel(
     __shared__ __align__(16) int8_t sLut[256];
     __shared__ __align__(16) ScalesFor<ACT> sScale;
     // Per warp pair (A band) or quad (B half) and buffer: full = data in, empty = every reader is done with it.
-    __shared__ __align__(8) uint64_t bar_a_full[4][kSA], bar_a_empty[4][kSA], bar_b_full[2][kSB], bar_b_empty[2][kSB];
+    // Pad stride to 4 (32B aligned) for R=8 kActRow so bar_base | bar_off stays on the ALU pipe (LOP3).
+    constexpr int kBarStride = (ACT == kActRow && R_BITS == 8) ? 4 : kSA;
+    __shared__ alignas(32) uint64_t bar_a_full[4][kBarStride];
+    __shared__ alignas(32) uint64_t bar_a_empty[4][kBarStride];
+    __shared__ alignas(32) uint64_t bar_b_full[2][kBarStride];
+    __shared__ alignas(32) uint64_t bar_b_empty[2][kBarStride];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
@@ -821,6 +861,104 @@ void gemm_dp_kernel(
 
     if constexpr (ACT == kActRow) {
     load_frags(0, 0, 0);
+    if constexpr (R_BITS == 8) {
+        // Off-FMA-pipe K-loop for R=8 kActRow: cyclic mod-3 bar_off (0/8/16) + parity induction variables,
+        // 32B-aligned mbarrier LOP3 OR addressing, power-of-2 W ring, and running A pointer via arbi_alu_pipe.cuh.
+        using namespace arbi::alu;
+        const uint32_t bar_ae_u = smem_u32(&bar_a_empty[wm][0]);
+        const uint32_t bar_be_u = smem_u32(&bar_b_empty[wn][0]);
+        const uint32_t bar_af_u = smem_u32(&bar_a_full[wm][0]);
+        const uint32_t bar_bf_u = smem_u32(&bar_b_full[wn][0]);
+        const uint32_t a_dst_base = sA_u + a_dst0;
+        const uint32_t a_stride16 = alu_shl<4>(static_cast<uint32_t>(K));
+        const int8_t* a_cur = a_src0 + 2 * kTileK;
+        const uint8_t* sW_tile_ptr = sW_base + dec_tile * kTileBytes;
+        const uint32_t sB_o0_u = sB_u + static_cast<uint32_t>(dec_o0);
+        const uint32_t sB_o1_u = sB_u + static_cast<uint32_t>(dec_o1);
+        uint32_t bar_off0 = 0u, bar_off1 = 8u, bar_off2 = 16u;
+        uint32_t par1 = 0u, par2 = 1u;
+        uint32_t w_ring = 0u;
+        #pragma unroll 1
+        for (int j = 0; j < n_k; ++j) {
+            fr.load(1, alu_add(sA_u, alu_shl<11>(bar_off0)), alu_add(sB_u, alu_shl<10>(bar_off0)), off, 1);
+            uint32_t q1[4];
+            {
+                const RowDecoder<8, CODEBOOK> r1(reinterpret_cast<const uint32_t*>(sW_tile_ptr + alu_xor(w_ring, 0x2000u)), dec_sub + 8);
+                #pragma unroll
+                for (int mi = 0; mi < kMIters; ++mi) {
+                    fr.mma_row(acc, 0, mi);
+                    if (mi == 2) issue_w(j + kAW);
+                    if (mi == 0) q1[0] = r1.template quarter<0>(lut);
+                    if (mi == 1) q1[1] = r1.template quarter<1>(lut);
+                    if (mi == 2) {
+                        q1[2] = r1.template quarter<2>(lut);
+                        q1[3] = r1.template quarter<3>(lut);
+                    }
+                }
+            }
+            {
+                uint32_t dep = fr.b[1][1][1] ^ fr.b[1][3][1] ^ fr.b[1][5][1] ^ fr.b[1][7][1];
+                dep ^= fr.a[1][0][3] ^ fr.a[1][1][3] ^ fr.a[1][2][3] ^ fr.a[1][3][3];
+                asm volatile("" :: "r"(dep));
+            }
+            __syncwarp();
+            mbar_arrive_if_u32(alu_or(bar_ae_u, bar_off0), lane == 0);
+            mbar_arrive_if_u32(alu_or(bar_be_u, bar_off0), lane == 0);
+            {
+                const bool need = j + 1 < n_k;
+                const uint32_t b_ae2 = alu_or(bar_ae_u, bar_off2), b_be2 = alu_or(bar_be_u, bar_off2);
+                const uint32_t b_af1 = alu_or(bar_af_u, bar_off1), b_bf1 = alu_or(bar_bf_u, bar_off1);
+                uint32_t ok;
+                do {
+                    ok = mbar_test_u32(b_ae2, par2) & mbar_test_u32(b_be2, par2);
+                    if (need) ok &= mbar_test_u32(b_af1, par1) & mbar_test_u32(b_bf1, par1);
+                } while (!ok);
+            }
+            const uint32_t sB_off2 = alu_shl<10>(bar_off2);
+            st_shared_u4(alu_add(sB_o0_u, sB_off2), q0[0], q0[1], q0[2], q0[3]);
+            st_shared_u4(alu_add(sB_o1_u, sB_off2), q1[0], q1[1], q1[2], q1[3]);
+            __syncwarp();
+            mbar_arrive_if_u32(alu_or(bar_bf_u, bar_off2), lane == 0 && j + 2 < n_k);
+            if (j + 2 < n_k) {
+                const uint32_t sA_dst = alu_add(a_dst_base, alu_shl<11>(bar_off2));
+                const int8_t* p = a_cur;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const bool in = 16 * i < a_rows_in;
+                    cp_async_16_pred_u32(sA_dst + i * 16 * kTileK, in ? p : A, in);
+                    p += a_stride16;
+                }
+                mbar_arrive_cp_async_u32(alu_or(bar_af_u, bar_off2));
+            }
+            a_cur += kTileK;
+            cp_async_commit_g();
+            if (j + 1 < n_k)
+                fr.load(0, alu_add(sA_u, alu_shl<11>(bar_off1)), alu_add(sB_u, alu_shl<10>(bar_off1)), off, 0);
+            cp_async_wait_g<3>();
+            __syncwarp();
+            const uint32_t w_ring_next = alu_ring_inc(w_ring, 0x1000u, 0x3000u);
+            {
+                const RowDecoder<8, CODEBOOK> r0(reinterpret_cast<const uint32_t*>(sW_tile_ptr + alu_xor(w_ring_next, 0x2000u)), dec_sub, LeadOr{});
+                #pragma unroll
+                for (int mi = 0; mi < kMIters; ++mi) {
+                    fr.mma_row(acc, 1, mi);
+                    if (mi == 0) q0[0] = r0.template quarter<0>(lut);
+                    if (mi == 1) q0[1] = r0.template quarter<1>(lut);
+                    if (mi == 2) {
+                        q0[2] = r0.template quarter<2>(lut);
+                        q0[3] = r0.template quarter<3>(lut);
+                    }
+                }
+            }
+            w_ring = w_ring_next;
+            const uint32_t tmp_b = bar_off0;
+            bar_off0 = bar_off1;
+            bar_off1 = bar_off2;
+            bar_off2 = tmp_b;
+            if (bar_off1 == 0u) par1 ^= 1u;
+            if (bar_off2 == 0u) par2 ^= 1u;
+        }
+    } else {
     #pragma unroll 1
     for (int j = 0; j < n_k; ++j) {
         constexpr int kW0 = dp_w_issue_at<R_BITS>(0), kW1 = dp_w_issue_at<R_BITS>(1), kWC = kW0 > kW1 ? kW0 : kW1;
@@ -895,6 +1033,7 @@ void gemm_dp_kernel(
                 }
             }
         }
+    }
     }
     } else {
     // Block form: MMA rows 0-1 of a tile's pairs run before the iteration's wait, rows 2-3 after it; A comes a
@@ -1011,7 +1150,11 @@ void gemm_dp_persist_kernel(
     uint8_t* sW_base = reinterpret_cast<uint8_t*>(smem_raw + kSA * A_ST + kSB * B_ST);
     __shared__ __align__(16) int8_t sLut[256];
     __shared__ __align__(16) ScalesFor<kActRow> sScale;
-    __shared__ __align__(8) uint64_t bar_a_full[4][kSA], bar_a_empty[4][kSA], bar_b_full[2][kSB], bar_b_empty[2][kSB];
+    constexpr int kBarStride = (R_BITS == 8) ? 4 : kSA;
+    __shared__ alignas(32) uint64_t bar_a_full[4][kBarStride];
+    __shared__ alignas(32) uint64_t bar_a_empty[4][kBarStride];
+    __shared__ alignas(32) uint64_t bar_b_full[2][kBarStride];
+    __shared__ alignas(32) uint64_t bar_b_empty[2][kBarStride];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31;
@@ -1139,6 +1282,110 @@ void gemm_dp_persist_kernel(
         mbar_wait(&bar_b_full[wn][0], 0);
 
         load_frags(0, 0, 0);
+        if constexpr (R_BITS == 8) {
+            using namespace arbi::alu;
+            const uint32_t bar_ae_u = smem_u32(&bar_a_empty[wm][0]);
+            const uint32_t bar_be_u = smem_u32(&bar_b_empty[wn][0]);
+            const uint32_t bar_af_u = smem_u32(&bar_a_full[wm][0]);
+            const uint32_t bar_bf_u = smem_u32(&bar_b_full[wn][0]);
+            const uint32_t a_dst_base = sA_u + a_dst0;
+            const uint32_t a_stride16 = alu_shl<4>(static_cast<uint32_t>(K));
+            const int8_t* a_cur = A + static_cast<int64_t>(row0 + a_r0) * K + (a_c << 4) + 2 * kTileK;
+            const int gn_t = nt_base + dec_ns;
+            const bool w_in = gn_t < nt_total;
+            const uint8_t* w_src = w_main + (static_cast<int64_t>(w_in ? gn_t : 0) * kt16_total + (kAW << 2) + dec_kq) * kTileBytes + dec_sub * 16;
+            const uint8_t* sW_tile_ptr = sW_base + dec_tile * kTileBytes;
+            const uint32_t sW_dst_u = smem_u32(sW_tile_ptr) + static_cast<uint32_t>(dec_sub << 4);
+            const uint32_t sB_o0_u = sB_u + static_cast<uint32_t>(dec_o0);
+            const uint32_t sB_o1_u = sB_u + static_cast<uint32_t>(dec_o1);
+            uint32_t bar_off0 = 0u, bar_off1 = 8u, bar_off2 = 16u;
+            uint32_t par1 = 0u, par2 = 1u;
+            uint32_t w_ring = 0u;
+            #pragma unroll 1
+            for (int j = 0; j < n_k; ++j) {
+                fr.load(1, alu_add(sA_u, alu_shl<11>(bar_off0)), alu_add(sB_u, alu_shl<10>(bar_off0)), off, 1);
+                uint32_t q1[4];
+                {
+                    const RowDecoder<8, CODEBOOK> r1(reinterpret_cast<const uint32_t*>(sW_tile_ptr + alu_xor(w_ring, 0x2000u)), dec_sub + 8);
+                    #pragma unroll
+                    for (int mi = 0; mi < kMIters; ++mi) {
+                        fr.mma_row(acc, 0, mi);
+                        if (mi == 2) {
+                            if (j + kAW < n_k) cp_async_16_pred_u32(alu_add(sW_dst_u, w_ring), w_src, w_in);
+                            cp_async_commit_g();
+                            w_src += 4 * kTileBytes;
+                        }
+                        if (mi == 0) q1[0] = r1.template quarter<0>(lut);
+                        if (mi == 1) q1[1] = r1.template quarter<1>(lut);
+                        if (mi == 2) {
+                            q1[2] = r1.template quarter<2>(lut);
+                            q1[3] = r1.template quarter<3>(lut);
+                        }
+                    }
+                }
+                {
+                    uint32_t dep = fr.b[1][1][1] ^ fr.b[1][3][1] ^ fr.b[1][5][1] ^ fr.b[1][7][1];
+                    dep ^= fr.a[1][0][3] ^ fr.a[1][1][3] ^ fr.a[1][2][3] ^ fr.a[1][3][3];
+                    asm volatile("" :: "r"(dep));
+                }
+                __syncwarp();
+                mbar_arrive_if_u32(alu_or(bar_ae_u, bar_off0), lane == 0);
+                mbar_arrive_if_u32(alu_or(bar_be_u, bar_off0), lane == 0);
+                {
+                    const bool need = j + 1 < n_k;
+                    const uint32_t b_ae2 = alu_or(bar_ae_u, bar_off2), b_be2 = alu_or(bar_be_u, bar_off2);
+                    const uint32_t b_af1 = alu_or(bar_af_u, bar_off1), b_bf1 = alu_or(bar_bf_u, bar_off1);
+                    uint32_t ok;
+                    do {
+                        ok = mbar_test_u32(b_ae2, par2) & mbar_test_u32(b_be2, par2);
+                        if (need) ok &= mbar_test_u32(b_af1, par1) & mbar_test_u32(b_bf1, par1);
+                    } while (!ok);
+                }
+                const uint32_t sB_off2 = alu_shl<10>(bar_off2);
+                st_shared_u4(alu_add(sB_o0_u, sB_off2), q0[0], q0[1], q0[2], q0[3]);
+                st_shared_u4(alu_add(sB_o1_u, sB_off2), q1[0], q1[1], q1[2], q1[3]);
+                __syncwarp();
+                mbar_arrive_if_u32(alu_or(bar_bf_u, bar_off2), lane == 0 && j + 2 < n_k);
+                if (j + 2 < n_k) {
+                    const uint32_t sA_dst = alu_add(a_dst_base, alu_shl<11>(bar_off2));
+                    const int8_t* p = a_cur;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const bool in = 16 * i < a_rows_in;
+                        cp_async_16_pred_u32(sA_dst + i * 16 * kTileK, in ? p : A, in);
+                        p += a_stride16;
+                    }
+                    mbar_arrive_cp_async_u32(alu_or(bar_af_u, bar_off2));
+                }
+                a_cur += kTileK;
+                cp_async_commit_g();
+                if (j + 1 < n_k)
+                    fr.load(0, alu_add(sA_u, alu_shl<11>(bar_off1)), alu_add(sB_u, alu_shl<10>(bar_off1)), off, 0);
+                cp_async_wait_g<3>();
+                __syncwarp();
+                const uint32_t w_ring_next = alu_ring_inc(w_ring, 0x1000u, 0x3000u);
+                {
+                    const RowDecoder<8, CODEBOOK> r0(reinterpret_cast<const uint32_t*>(sW_tile_ptr + alu_xor(w_ring_next, 0x2000u)), dec_sub, LeadOr{});
+                    #pragma unroll
+                    for (int mi = 0; mi < kMIters; ++mi) {
+                        fr.mma_row(acc, 1, mi);
+                        if (mi == 0) q0[0] = r0.template quarter<0>(lut);
+                        if (mi == 1) q0[1] = r0.template quarter<1>(lut);
+                        if (mi == 2) {
+                            q0[2] = r0.template quarter<2>(lut);
+                            q0[3] = r0.template quarter<3>(lut);
+                        }
+                    }
+                }
+                w_ring = w_ring_next;
+                const uint32_t tmp_b = bar_off0;
+                bar_off0 = bar_off1;
+                bar_off1 = bar_off2;
+                bar_off2 = tmp_b;
+                if (bar_off1 == 0u) par1 ^= 1u;
+                if (bar_off2 == 0u) par2 ^= 1u;
+            }
+        } else {
         #pragma unroll 1
         for (int j = 0; j < n_k; ++j) {
             constexpr int kW0 = dp_w_issue_at<R_BITS>(0), kW1 = dp_w_issue_at<R_BITS>(1), kWC = kW0 > kW1 ? kW0 : kW1;
@@ -1207,6 +1454,7 @@ void gemm_dp_persist_kernel(
                     }
                 }
             }
+        }
         }
         cp_async_wait_g<0>();
         __syncthreads();
