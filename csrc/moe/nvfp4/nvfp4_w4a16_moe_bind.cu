@@ -326,11 +326,14 @@ void w4a16_moe_decode(
 
         const bool use_half_warp = (inter < 1024);
         const bool use_ks8 = use_half_warp && (top_k >= 4);
+        const bool use_ks8_2ch = use_ks8 && (T == 1) && ((H & 1) == 0);
         const bool fast_f16_acc = (act == kActSoftcap || act == kActSilu);
         const int total_ch = T * H;
         const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
         int dn_ctas;
-        if (use_ks8) {
+        if (use_ks8_2ch) {
+            dn_ctas = H >> 1;
+        } else if (use_ks8) {
             const int min_ctas = (total_ch + 3) / 4;  // kMaxCh = 4 per CTA
             if (T == 1 && 4 * sm_count >= min_ctas) {
                 dn_ctas = std::min(total_ch, 4 * sm_count);
@@ -354,6 +357,16 @@ void w4a16_moe_decode(
         auto launch_t1_down = [&]<typename OutT, bool HalfWarp, bool HasShared, bool FastF16,
                                   bool IsMx>() {
             if constexpr (HalfWarp) {
+                if (use_ks8_2ch) {
+                    ARBI_PDL_LAUNCH(
+                        (w4a16_moe_t1_down_combine_ks8_2ch_kernel<OutT, HasShared, FastF16, IsMx>),
+                        dn_grid, dim3(128u), 0, stream, topk_ids.data_ptr<int32_t>(),
+                        weights.data_ptr<float>(), w2_code.data_ptr<uint8_t>(),
+                        w2_scale.data_ptr<uint8_t>(), w2_gs_ptr, w2_groups, h_ptr,
+                        reinterpret_cast<const OutT*>(shared_ptr),
+                        reinterpret_cast<OutT*>(out.data_ptr()), top_k, E, inter, H, sh);
+                    return;
+                }
                 if (use_ks8) {
                     ARBI_PDL_LAUNCH(
                         (w4a16_moe_t1_down_combine_ks8_kernel<OutT, HasShared, FastF16, IsMx>),
