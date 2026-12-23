@@ -53,6 +53,9 @@ dev = ["pytest>=8.0", "ruff>=0.8"]
 [project.entry-points."vllm.general_plugins"]
 arbi_kernels = "arbi_kernels.vllm_plugin:register"
 
+[project.entry-points."sglang.srt.plugins"]
+arbi_kernels = "arbi_kernels.sglang_plugin:register"
+
 [tool.setuptools.packages.find]
 include = ["arbi_kernels*"]
 
