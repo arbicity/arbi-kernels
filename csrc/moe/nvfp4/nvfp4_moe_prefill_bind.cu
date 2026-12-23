@@ -100,9 +100,10 @@ void moe_gemm(
                 "expert_offsets must be contiguous CUDA int32 [E + 1]");
     TORCH_CHECK(out.is_cuda() && out.is_contiguous() &&
                     ((epilogue_mode == 4 && out.dtype() == at::kFloat) ||
-                     (epilogue_mode == 6 && out.dtype() == at::kByte) ||
-                     (epilogue_mode != 4 && epilogue_mode != 6 && out.dtype() == at::kBFloat16)),
-                "out must be contiguous CUDA float32 (epilogue_mode=4), uint8 (epilogue_mode=6), "
+                     ((epilogue_mode == 6 || epilogue_mode == 7) && out.dtype() == at::kByte) ||
+                     (epilogue_mode != 4 && epilogue_mode != 6 && epilogue_mode != 7 &&
+                      out.dtype() == at::kBFloat16)),
+                "out must be contiguous CUDA float32 (epilogue_mode=4), uint8 (epilogue_mode=6/7), "
                 "or bfloat16");
 
     const int num_experts = static_cast<int>(w_code.size(0));
@@ -166,6 +167,16 @@ void moe_gemm(
                         out_scale->size(0) == M_total && out_scale->size(1) == (N / 32),
                     "epilogue_mode=6 requires contiguous CUDA uint8 out_scale [M_total, N/32]");
         out_scale_ptr = out_scale->data_ptr<uint8_t>();
+    } else if (epilogue_mode == 7) {
+        TORCH_CHECK(N % 32 == 0, "epilogue_mode=7 (NVFP4 SwiGLU+Quant) requires N % 32 == 0, got N=", N);
+        const int64_t inter = N / 2;
+        TORCH_CHECK(out.numel() == terms * static_cast<int64_t>(M_total) * (inter / 2),
+                    "epilogue_mode=7 out (a2_code) numel mismatch");
+        TORCH_CHECK(out_scale.has_value() && out_scale->is_cuda() && out_scale->is_contiguous() &&
+                        out_scale->dtype() == at::kByte &&
+                        out_scale->numel() == terms * static_cast<int64_t>(M_total) * (inter / 16),
+                    "epilogue_mode=7 requires contiguous CUDA uint8 out_scale [terms, M_total, I/16]");
+        out_scale_ptr = out_scale->data_ptr<uint8_t>();
     }
     const float act_p0_f = static_cast<float>(act_p0);
     const float act_p1_f = static_cast<float>(act_p1);
@@ -203,7 +214,7 @@ void moe_gemm(
             a_scale.data_ptr<uint8_t>(), a_gs_ptr, w_code.data_ptr<uint8_t>(),
             w_scale.data_ptr<uint8_t>(), w_gs_ptr, expert_offsets.data_ptr<int32_t>(),
             tok_ids_ptr, route_w_ptr, out_ptr, num_experts, M_total, N, K, w_groups, ws, act_p0_f,
-            act_p1_f);
+            act_p1_f, out_scale_ptr);
     };
 
     auto launch_reg = [&]<int TM, int TN, int ST, int WM, int WN, int MB>() {
@@ -218,6 +229,8 @@ void moe_gemm(
                 launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 3, TR>();
             } else if (epilogue_mode == 4) {
                 launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 4, TR>();
+            } else if (epilogue_mode == 7) {
+                launch_reg_mode.template operator()<TM, TN, ST, WM, WN, MB, 7, TR>();
             } else {
                 TORCH_CHECK(false, "Invalid epilogue_mode: ", epilogue_mode);
             }
@@ -236,7 +249,7 @@ void moe_gemm(
             w_code.data_ptr<uint8_t>(), w_scale.data_ptr<uint8_t>(), w_gs_ptr,
             expert_offsets.data_ptr<int32_t>(), tok_ids_ptr, route_w_ptr, out_ptr, num_experts,
             M_total, N, K, w_groups, tm, g_ctas, static_cast<int>(epilogue_mode), act_p0_f,
-            act_p1_f, ws, stream);
+            act_p1_f, ws, stream, out_scale_ptr);
     };
 
     if (tile_m == 16 && tile_n == 64 && tile_k == 128) {
