@@ -74,12 +74,16 @@ inline int block_scale_stride(const at::Tensor& s_out, int M, int K)
 #else
 #define DISPATCH_TRELLIS_R(R_VAL, ...)                                      \
     switch (R_VAL) {                                                        \
+        case 4:  { constexpr int R_BITS = 4;  __VA_ARGS__; break; }         \
+        case 5:  { constexpr int R_BITS = 5;  __VA_ARGS__; break; }         \
         case 6:  { constexpr int R_BITS = 6;  __VA_ARGS__; break; }         \
         case 7:  { constexpr int R_BITS = 7;  __VA_ARGS__; break; }         \
         case 8:  { constexpr int R_BITS = 8;  __VA_ARGS__; break; }         \
         case 9:  { constexpr int R_BITS = 9;  __VA_ARGS__; break; }         \
         case 10: { constexpr int R_BITS = 10; __VA_ARGS__; break; }         \
-        default: TORCH_CHECK(false, "trellis r_bits must be in {6..10}, got ", R_VAL); \
+        case 11: { constexpr int R_BITS = 11; __VA_ARGS__; break; }         \
+        case 12: { constexpr int R_BITS = 12; __VA_ARGS__; break; }         \
+        default: TORCH_CHECK(false, "trellis r_bits must be in {4..12}, got ", R_VAL); \
     }
 
 #define DISPATCH_TRELLIS_CB(CB_VAL, ...)                                      \

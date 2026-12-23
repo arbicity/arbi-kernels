@@ -20,7 +20,7 @@ W20_WINDOW_BITS = 20
 W20_RING = True
 W20_MUL = 0x3C51F050
 W20_ADD = 0x85EBCA77
-W20_RATES = range(6, 11)
+W20_RATES = range(4, 13)
 
 #: 256-entry ascending int8 Lloyd-trained table (RMS 38.28, range [-120, 121]).
 W20_TABLE: tuple[int, ...] = (
@@ -106,7 +106,7 @@ def dequant_w20lloyd_tb(
         raise ValueError(f"tile_bytes must be 16*R, got {tile_bytes}")
     r_bits = tile_bytes // 16
     if r_bits not in W20_RATES:
-        raise ValueError(f"w20lloyd-tb requires R in 6..10, got R={r_bits}")
+        raise ValueError(f"w20lloyd-tb requires R in 4..12, got R={r_bits}")
     dev = w_main.device
 
     u8 = w_main.reshape(-1, tile_bytes).to(torch.int64)
