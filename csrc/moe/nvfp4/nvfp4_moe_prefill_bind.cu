@@ -109,21 +109,24 @@ void moe_gemm(
     const int num_experts = static_cast<int>(w_code.size(0));
     const int N = static_cast<int>(w_code.size(1));
     const int K = static_cast<int>(w_code.size(2) * w_vpb);
-    int M_total = 0;
+    int A_rows = 0;
     if (terms == 2) {
         TORCH_CHECK(a_code.dim() == 3 && a_code.size(0) == 2 && a_code.size(2) * a_vpb == K,
-                    "terms=2 requires a_code shape [2, M_total, K/a_vpb]");
-        M_total = static_cast<int>(a_code.size(1));
-        TORCH_CHECK(a_scale.dim() == 3 && a_scale.size(0) == 2 && a_scale.size(1) == M_total &&
+                    "terms=2 requires a_code shape [2, A_rows, K/a_vpb]");
+        A_rows = static_cast<int>(a_code.size(1));
+        TORCH_CHECK(a_scale.dim() == 3 && a_scale.size(0) == 2 && a_scale.size(1) == A_rows &&
                         a_scale.size(2) * scale_block_k == K,
-                    "terms=2 requires a_scale shape [2, M_total, K/block_k]");
+                    "terms=2 requires a_scale shape [2, A_rows, K/block_k]");
     } else {
         TORCH_CHECK(a_code.dim() == 2 && a_code.size(1) * a_vpb == K, "a_code K mismatch");
-        M_total = static_cast<int>(a_code.size(0));
-        TORCH_CHECK(a_scale.dim() == 2 && a_scale.size(0) == M_total &&
+        A_rows = static_cast<int>(a_code.size(0));
+        TORCH_CHECK(a_scale.dim() == 2 && a_scale.size(0) == A_rows &&
                         a_scale.size(1) * scale_block_k == K,
                     "a_scale K mismatch");
     }
+    const bool gather_a =
+        (token_ids.has_value() && epilogue_mode != 2 && token_ids->numel() > A_rows);
+    const int M_total = gather_a ? static_cast<int>(token_ids->numel()) : A_rows;
     TORCH_CHECK(expert_offsets.numel() == num_experts + 1, "expert_offsets size mismatch");
     TORCH_CHECK(w_scale.size(2) * scale_block_k == K, "w_scale K mismatch");
     TORCH_CHECK(K % 64 == 0, "K must be a multiple of 64");
@@ -242,7 +245,20 @@ void moe_gemm(
         }
     };
 
+    const bool is_sm120 = (at::cuda::getCurrentDeviceProperties()->major >= 12);
     auto launch_tma = [&](int tm) -> bool {
+        if (!is_sm120) {
+            return false;
+        }
+        if (gather_a) {
+            auto fn = (terms == 2) ? &launch_moe_tma_nvfp4_gather_t2 : &launch_moe_tma_nvfp4_gather;
+            return fn(
+                a_code.data_ptr<uint8_t>(), a_scale.data_ptr<uint8_t>(), a_gs_ptr,
+                w_code.data_ptr<uint8_t>(), w_scale.data_ptr<uint8_t>(), w_gs_ptr,
+                expert_offsets.data_ptr<int32_t>(), tok_ids_ptr, route_w_ptr, out_ptr, num_experts,
+                A_rows, M_total, N, K, w_groups, tm, g_ctas, static_cast<int>(epilogue_mode),
+                act_p0_f, act_p1_f, stream, out_scale_ptr);
+        }
         auto fn = (terms == 2) ? &launch_moe_tma_nvfp4_t2 : &launch_moe_tma_nvfp4;
         return fn(
             a_code.data_ptr<uint8_t>(), a_scale.data_ptr<uint8_t>(), a_gs_ptr,
@@ -251,6 +267,13 @@ void moe_gemm(
             M_total, N, K, w_groups, tm, g_ctas, static_cast<int>(epilogue_mode), act_p0_f,
             act_p1_f, ws, stream, out_scale_ptr);
     };
+
+    if (gather_a) {
+        TORCH_CHECK(
+            tile_n == 256 && tile_k == 128 && launch_tma(static_cast<int>(tile_m)),
+            "nvfp4_moe_gemm: token-indexed gather_a requires sm_120+ TMA DP fast path");
+        return;
+    }
 
     if (tile_m == 16 && tile_n == 64 && tile_k == 128) {
         launch_reg.template operator()<16, 64, 3, 1, 4, 2>();

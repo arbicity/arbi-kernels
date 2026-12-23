@@ -416,7 +416,7 @@ def moe_forward(
 
 
 _NVFP4_MOE_WS_POOL: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-_NVFP4_MOE_BUF_POOL: dict[tuple[str, int, int, int, int, int], dict[str, torch.Tensor]] = {}
+_NVFP4_MOE_BUF_POOL: dict[tuple[str, int, int, int, int, int, int], dict[str, torch.Tensor]] = {}
 
 
 def _nvfp4_moe_workspace(
@@ -436,13 +436,14 @@ def _nvfp4_moe_workspace(
 
 def _nvfp4_moe_buffers(
     device: torch.device,
+    m_tokens: int,
     slots: int,
     hidden: int,
     inter: int,
     n_exp: int,
     terms: int,
 ) -> dict[str, torch.Tensor]:
-    key = (str(device), slots, hidden, inter, n_exp, terms)
+    key = (str(device), m_tokens, slots, hidden, inter, n_exp, terms)
     buf = _NVFP4_MOE_BUF_POOL.get(key)
     if buf is not None:
         return buf
@@ -450,6 +451,8 @@ def _nvfp4_moe_buffers(
         _NVFP4_MOE_BUF_POOL.clear()
     a1_c_sh = (2, slots, hidden // 2) if terms == 2 else (slots, hidden // 2)
     a1_s_sh = (2, slots, hidden // 16) if terms == 2 else (slots, hidden // 16)
+    a1_tc_sh = (2, m_tokens, hidden // 2) if terms == 2 else (m_tokens, hidden // 2)
+    a1_ts_sh = (2, m_tokens, hidden // 16) if terms == 2 else (m_tokens, hidden // 16)
     a2_c_sh = (2, slots, inter // 2) if terms == 2 else (slots, inter // 2)
     a2_s_sh = (2, slots, inter // 16) if terms == 2 else (slots, inter // 16)
     buf = {
@@ -460,6 +463,9 @@ def _nvfp4_moe_buffers(
         "a1_code": torch.empty(a1_c_sh, dtype=torch.uint8, device=device),
         "a1_scale": torch.empty(a1_s_sh, dtype=torch.uint8, device=device),
         "a1_gs": torch.empty((slots,), dtype=torch.float32, device=device),
+        "a1_tok_code": torch.empty(a1_tc_sh, dtype=torch.uint8, device=device),
+        "a1_tok_scale": torch.empty(a1_ts_sh, dtype=torch.uint8, device=device),
+        "a1_tok_gs": torch.empty((m_tokens,), dtype=torch.float32, device=device),
         "mid": torch.empty((slots, inter), dtype=torch.bfloat16, device=device),
         "a2_code": torch.empty(a2_c_sh, dtype=torch.uint8, device=device),
         "a2_scale": torch.empty(a2_s_sh, dtype=torch.uint8, device=device),
@@ -518,7 +524,7 @@ def nvfp4_moe_prefill(
         out = torch.zeros((m_tokens, hidden), dtype=x.dtype, device=dev)
         return out if shared is None else out.copy_(shared)
 
-    buf = _nvfp4_moe_buffers(dev, slots, hidden, inter, n_exp, int(terms))
+    buf = _nvfp4_moe_buffers(dev, m_tokens, slots, hidden, inter, n_exp, int(terms))
     expert_offsets = buf["expert_offsets"]
     slot_pos = buf["slot_pos"]
     sorted_tok = buf["sorted_tok"]
@@ -533,15 +539,33 @@ def nvfp4_moe_prefill(
         sorted_w,
     )
 
-    a1_code = buf["a1_code"]
-    a1_scale = buf["a1_scale"]
-    a1_gs = buf["a1_gs"]
-    ops.nvfp4_quant_scatter(
-        x.contiguous(), slot_pos, top_k, a1_code, a1_scale, a1_gs, bool(search), int(terms)
+    props = torch.cuda.get_device_properties(dev)
+    sm_count = int(props.multi_processor_count)
+    is_sm120 = int(props.major) >= 12
+    tm = _nvfp4_select_tile_m(slots, n_exp, int(terms)) if tile_m is None else int(tile_m)
+    use_gather_a = (
+        is_sm120
+        and top_k > 1
+        and (hidden % 256 == 0)
+        and tm in (32, 64, 128)
+        and ((slots + tm - 1) // tm) * ((2 * inter + 255) // 256) >= sm_count
     )
 
-    sm_count = int(torch.cuda.get_device_properties(dev).multi_processor_count)
-    tm = _nvfp4_select_tile_m(slots, n_exp, int(terms)) if tile_m is None else int(tile_m)
+    if use_gather_a:
+        a1_code = buf["a1_tok_code"]
+        a1_scale = buf["a1_tok_scale"]
+        a1_gs = buf["a1_tok_gs"]
+        ops.nvfp4_quant_rows(
+            x.contiguous(), None, a1_code, a1_scale, a1_gs, bool(search), int(terms)
+        )
+    else:
+        a1_code = buf["a1_code"]
+        a1_scale = buf["a1_scale"]
+        a1_gs = buf["a1_gs"]
+        ops.nvfp4_quant_scatter(
+            x.contiguous(), slot_pos, top_k, a1_code, a1_scale, a1_gs, bool(search), int(terms)
+        )
+
     partial_acc, tree_counters, tree_slots = _nvfp4_moe_workspace(dev, sm_count)
 
     mid = buf["mid"]
