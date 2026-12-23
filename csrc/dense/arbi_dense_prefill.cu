@@ -114,10 +114,25 @@ static void launch_trellis_prefill_256(
         const int max_smem_optin = _cached_trellis_max_smem_optin(dev);
         if (tp::dp_fits<R_BITS, ACT>(max_smem_optin)) {
             constexpr int smem = tp::dp_smem_bytes<R_BITS>();
-            auto kernel = tp::gemm_dp_kernel<R_BITS, DUAL_HAD, CODEBOOK, ACT, OutT>;
-            _ensure_trellis_smem(kernel, dev, smem);
-            ARBI_PDL_LAUNCH(kernel, dim3(static_cast<unsigned>(plan.dp_tiles)), dim3(tp::kThreads), smem, stream,
-                A, a_scale, w_main, w_scale, C, M, N, K, grid_m, grid_n, a_scale_stride);
+            bool launched_persist = false;
+            if constexpr (ACT == tp::kActRow && R_BITS == 8) {
+                const int sm_count = _cached_trellis_sm_count(dev);
+                const int k_tiles = K >> 6;
+                if (_cached_trellis_cc(dev) == 89 && k_tiles >= 16 && k_tiles <= 32 &&
+                    plan.dp_tiles >= 8 * sm_count) {
+                    auto pkernel = tp::gemm_dp_persist_kernel<R_BITS, DUAL_HAD, CODEBOOK, OutT>;
+                    _ensure_trellis_smem(pkernel, dev, smem);
+                    ARBI_PDL_LAUNCH(pkernel, dim3(static_cast<unsigned>(sm_count)), dim3(tp::kThreads), smem, stream,
+                        A, a_scale, w_main, w_scale, C, M, N, K, grid_m, grid_n, plan.dp_tiles);
+                    launched_persist = true;
+                }
+            }
+            if (!launched_persist) {
+                auto kernel = tp::gemm_dp_kernel<R_BITS, DUAL_HAD, CODEBOOK, ACT, OutT>;
+                _ensure_trellis_smem(kernel, dev, smem);
+                ARBI_PDL_LAUNCH(kernel, dim3(static_cast<unsigned>(plan.dp_tiles)), dim3(tp::kThreads), smem, stream,
+                    A, a_scale, w_main, w_scale, C, M, N, K, grid_m, grid_n, a_scale_stride);
+            }
         } else {
             TORCH_CHECK(false, "trellis prefill: no whole-tile kernel fits this width's group form");
         }
