@@ -204,10 +204,10 @@ __global__ __launch_bounds__(256, MINBLK) void arbi_i8_moe_tma_sm120_kernel(
             for (int kk = 0; kk < KT32; ++kk)
             {
                 uint32_t v0[2], v1[2];
-                arbi::wf::arbi_trellis_w20_decode_gather<R>(
-                    lane, [&](int j) { return sb_warp[(2 * kk) * TILE_WORDS + j]; }, sGrid, v0);
-                arbi::wf::arbi_trellis_w20_decode_gather<R>(
-                    lane, [&](int j) { return sb_warp[(2 * kk + 1) * TILE_WORDS + j]; }, sGrid, v1);
+                arbi::wf::arbi_trellis_w20_decode_tile<R>(
+                    sb_warp + (2 * kk) * TILE_WORDS, lane, sGrid, v0);
+                arbi::wf::arbi_trellis_w20_decode_tile<R>(
+                    sb_warp + (2 * kk + 1) * TILE_WORDS, lane, sGrid, v1);
                 bfk[kk][0][0] = v0[0];
                 bfk[kk][0][1] = v1[0];
                 bfk[kk][1][0] = v0[1];

@@ -266,11 +266,10 @@ __device__ __forceinline__ void dq8_i8(const uint32_t* __restrict__ tile, int la
 {
     if constexpr (is_arbi_trellis_cb(CB))
     {
-        // ARBI 2D L=16 trellis: delegates directly to `arbi_trellis_codec.cuh` (one shared
-        // decode body for every mainloop), reading the 256-byte Lloyd LUT staged in `grid` (`sGrid`).
+        // ARBI 2D L=16 trellis: constant-offset SMEM tile decoder (`trellis_codec.cuh`),
+        // reading the 256-byte Lloyd LUT staged in `grid` (`sGrid`).
         uint32_t v[2];
-        arbi::wf::arbi_trellis_w20_decode_gather<i8_rate_code(BITS)>(
-            lane, [&](int j) { return tile[j]; }, grid, v);
+        arbi::wf::arbi_trellis_w20_decode_tile<i8_rate_code(BITS)>(tile, lane, grid, v);
         p_lo = v[0];
         p_hi = v[1];
     }

@@ -65,14 +65,17 @@ __host__ __device__ __forceinline__ uint32_t arbi_w20_pairs(uint32_t s0, uint32_
     const uint32_t h0 = arbi_w20_hash(s0);
     const uint32_t h1 = arbi_w20_hash(s1);
     const uint32_t b0 = (uint32_t)(uint8_t)lut[h0 >> 24];
-    const uint32_t b1 = (uint32_t)(uint8_t)lut[(h0 >> 16) & 0xFFu];
-    const uint32_t b2 = (uint32_t)(uint8_t)lut[h1 >> 24];
-    const uint32_t b3 = (uint32_t)(uint8_t)lut[(h1 >> 16) & 0xFFu];
 #if defined(__CUDA_ARCH__)
+    const uint32_t b1 = (uint32_t)(uint8_t)lut[__byte_perm(h0, 0u, 0x4442u)];
+    const uint32_t b2 = (uint32_t)(uint8_t)lut[h1 >> 24];
+    const uint32_t b3 = (uint32_t)(uint8_t)lut[__byte_perm(h1, 0u, 0x4442u)];
     const uint32_t lo = __byte_perm(b0, b1, 0x0040u);
     const uint32_t hi = __byte_perm(b2, b3, 0x0040u);
     return __byte_perm(lo, hi, 0x5410u);
 #else
+    const uint32_t b1 = (uint32_t)(uint8_t)lut[(h0 >> 16) & 0xFFu];
+    const uint32_t b2 = (uint32_t)(uint8_t)lut[h1 >> 24];
+    const uint32_t b3 = (uint32_t)(uint8_t)lut[(h1 >> 16) & 0xFFu];
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 #endif
 }
@@ -154,6 +157,85 @@ __host__ __device__ __forceinline__ void arbi_trellis_w20_decode_gather(
             s1 = arbi_w20_extract(u0, u1, bit1 & 31);
         }
         v[h] = arbi_w20_pairs(s0, s1, lut);
+    }
+}
+
+//: Constant-offset SMEM tile decoder for ARBI 2D L=16 `w20lloyd-tb` (R in 6..10):
+//: half 1 sits exactly 64*R bits = 2*R uint32 words past half 0, sharing the same shift(s)
+//: and base pointer `base = tile + j0`. Only `w0` can wrap (j0 == -1 -> base[4*R]), and only
+//: the final word(s) of half 1 can reach 4*R (where all 20 window bits already lie in the
+//: preceding word, so clamping to 0u is bit-exact). Plain constant-offset loads let ptxas
+//: fold tile/word offsets into `LDS [R_base + imm]` and vectorize `LDS.64`.
+template <int R_>
+__host__ __device__ __forceinline__ void arbi_trellis_w20_decode_tile(
+    const uint32_t* __restrict__ tile, int lane, const void* table, uint32_t (&v)[2])
+{
+    static_assert(R_ >= 6 && R_ <= 10, "arbi_trellis_w20_decode_tile supports R in 6..10");
+    constexpr int kTileWords = 4 * R_;
+    constexpr int kHalfWords = 2 * R_;
+    constexpr int kWindow = 20;
+    const int8_t* lut = static_cast<const int8_t*>(table);
+
+    const int base_step = ((lane & ~3) << 1) | (lane & 3);
+    const int bit0 = (base_step + 1) * R_ - kWindow;
+    const int j0 = bit0 >> 5;
+    const uint32_t sh0 = static_cast<uint32_t>(bit0) & 31u;
+    const uint32_t* base = tile + j0;
+    const bool is_wrap0 = (j0 < 0);
+    const bool h1_in2 = (j0 + 2 < kHalfWords);
+
+    if constexpr (R_ == 8) {
+        // 4*R == 32 bits: step0+4 sits at (j0+1, j0+2) with identical shift sh0.
+        const uint32_t w0 = is_wrap0 ? base[kTileWords] : base[0];
+        const uint32_t w1 = base[1];
+        const uint32_t w2 = base[2];
+        v[0] = arbi_w20_pairs(arbi_w20_extract(w0, w1, sh0),
+                              arbi_w20_extract(w1, w2, sh0), lut);
+
+        const uint32_t u0 = base[kHalfWords];
+        const uint32_t u1 = base[kHalfWords + 1];
+        const uint32_t u2 = h1_in2 ? base[kHalfWords + 2] : 0u;
+        v[1] = arbi_w20_pairs(arbi_w20_extract(u0, u1, sh0),
+                              arbi_w20_extract(u1, u2, sh0), lut);
+    } else if constexpr (R_ < 8) {
+        // 4*R < 32 bits: step0+4 starts in j0 (sh0 < 32 - 4*R) or j0+1.
+        const uint32_t sh1 = (sh0 + 4u * R_) & 31u;
+        const bool same_word = (sh0 < 32u - 4u * R_);
+
+        const uint32_t w0 = is_wrap0 ? base[kTileWords] : base[0];
+        const uint32_t w1 = base[1];
+        const uint32_t w2 = base[2];
+        const uint32_t s0_0 = arbi_w20_extract(w0, w1, sh0);
+        const uint32_t s1_0 = arbi_w20_extract(same_word ? w0 : w1, same_word ? w1 : w2, sh1);
+        v[0] = arbi_w20_pairs(s0_0, s1_0, lut);
+
+        const uint32_t u0 = base[kHalfWords];
+        const uint32_t u1 = base[kHalfWords + 1];
+        const uint32_t u2 = h1_in2 ? base[kHalfWords + 2] : 0u;
+        const uint32_t s0_1 = arbi_w20_extract(u0, u1, sh0);
+        const uint32_t s1_1 = arbi_w20_extract(same_word ? u0 : u1, same_word ? u1 : u2, sh1);
+        v[1] = arbi_w20_pairs(s0_1, s1_1, lut);
+    } else {
+        // 4*R > 32 bits (R=9,10): step0+4 starts in j0+1 or j0+2 (sh0 >= 64 - 4*R).
+        const uint32_t sh1 = (sh0 + 4u * R_) & 31u;
+        const bool step2 = (sh0 >= 64u - 4u * R_);
+        const bool h1_in3 = (j0 + 3 < kHalfWords);
+
+        const uint32_t w0 = is_wrap0 ? base[kTileWords] : base[0];
+        const uint32_t w1 = base[1];
+        const uint32_t w2 = base[2];
+        const uint32_t w3 = base[3];
+        const uint32_t s0_0 = arbi_w20_extract(w0, w1, sh0);
+        const uint32_t s1_0 = arbi_w20_extract(step2 ? w2 : w1, step2 ? w3 : w2, sh1);
+        v[0] = arbi_w20_pairs(s0_0, s1_0, lut);
+
+        const uint32_t u0 = base[kHalfWords];
+        const uint32_t u1 = base[kHalfWords + 1];
+        const uint32_t u2 = h1_in2 ? base[kHalfWords + 2] : 0u;
+        const uint32_t u3 = h1_in3 ? base[kHalfWords + 3] : 0u;
+        const uint32_t s0_1 = arbi_w20_extract(u0, u1, sh0);
+        const uint32_t s1_1 = arbi_w20_extract(step2 ? u2 : u1, step2 ? u3 : u2, sh1);
+        v[1] = arbi_w20_pairs(s0_1, s1_1, lut);
     }
 }
 
