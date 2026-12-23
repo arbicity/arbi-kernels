@@ -1482,6 +1482,350 @@ __global__ __launch_bounds__(128, 6) void w4a16_moe_t1_down_combine_ks8_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// Path A2-KS8-2CH: Zero-Spill High-Occupancy T == 1 KSplit=8 Down + Combine
+//   - Exact 2 contiguous channels per CTA (grid = H_dim / 2, e.g. 1024 CTAs
+//     = 6.02 CTAs/SM on 170-SM sm_120 and exact 8.00 CTAs/SM on 128-SM sm_89)
+//   - Half the register footprint of kMaxCh=4 -> zero local-memory spills,
+//     8+ CTAs/SM occupancy (all 1024 CTAs resident in 1 wave on sm_120)
+//   - Pre-PDL-wait prefetch of BOTH routed experts (hw < top_k) AND fused
+//     shared expert (hw < 2) so shared expert HBM latency is 100% hidden!
+//   - Zero runtime ch_cnt / same_tok / T==2 branches; hoisted w_gs scales
+// ---------------------------------------------------------------------------
+template <typename OutT, bool HasShared, bool FastF16Acc, bool IsMxFp4 = false>
+__global__ __launch_bounds__(128, 8) void w4a16_moe_t1_down_combine_ks8_2ch_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ weights,
+    const uint8_t* __restrict__ w_code,
+    const uint8_t* __restrict__ w_scale,
+    const float* __restrict__ w_gs,
+    int w_groups,
+    const __half* __restrict__ H,
+    const OutT* __restrict__ shared,
+    OutT* __restrict__ out,
+    int top_k,
+    int n_experts,
+    int inter,
+    int H_dim,
+    W4A16SharedParams sh)
+{
+    __shared__ float s_part[2][8];
+    __shared__ float s_sh[2];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int hw = tid >> 4;    // 0..7 (expert split)
+    const int lane = tid & 15;  // 0..15 (K-block lane)
+
+    const int ch0 = static_cast<int>(blockIdx.x) << 1;
+    const int ch1 = ch0 + 1;
+
+    const size_t code_row_b = static_cast<size_t>(inter >> 1);
+    const size_t scale_row_b = static_cast<size_t>(inter >> (IsMxFp4 ? 5 : 4));
+    const size_t exp_code_stride = static_cast<size_t>(H_dim) * code_row_b;
+    const size_t exp_scale_stride = static_cast<size_t>(H_dim) * scale_row_b;
+    const int n_blk32 = inter >> 5;
+    const int h_u4_stride = inter >> 3;
+    const int per_group = H_dim / w_groups;
+    const int g_off0 = w_groups > 1 ? (ch0 / per_group) : 0;
+    const int g_off1 = w_groups > 1 ? (ch1 / per_group) : 0;
+
+    using ScElemT = std::conditional_t<IsMxFp4, uint8_t, uint16_t>;
+
+    // Pre-PDL-wait prefetch of routed expert q=hw (both channels) AND shared expert (hw < 2).
+    int e_pref = -1;
+    uint4 w_pref0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 w_pref1 = make_uint4(0u, 0u, 0u, 0u);
+    ScElemT s_pref0 = 0;
+    ScElemT s_pref1 = 0;
+    if (hw < top_k && lane < n_blk32) {
+        e_pref = topk_ids[hw];
+        if (e_pref >= 0 && e_pref < n_experts) {
+            const uint8_t* wc_e = w_code + static_cast<size_t>(e_pref) * exp_code_stride;
+            const uint8_t* ws_e = w_scale + static_cast<size_t>(e_pref) * exp_scale_stride;
+            w_pref0 = w4a16_ldg_u4_evict_l2_128b(
+                reinterpret_cast<const uint4*>(wc_e + static_cast<size_t>(ch0) * code_row_b) +
+                lane);
+            w_pref1 = w4a16_ldg_u4_evict_l2_128b(
+                reinterpret_cast<const uint4*>(wc_e + static_cast<size_t>(ch1) * code_row_b) +
+                lane);
+            s_pref0 = __ldg(
+                reinterpret_cast<const ScElemT*>(ws_e + static_cast<size_t>(ch0) * scale_row_b) +
+                lane);
+            s_pref1 = __ldg(
+                reinterpret_cast<const ScElemT*>(ws_e + static_cast<size_t>(ch1) * scale_row_b) +
+                lane);
+        }
+    }
+
+    // Overlap shared expert first-block weight prefetch with routed expert prefetch!
+    uint4 sh_w_pref = make_uint4(0u, 0u, 0u, 0u);
+    ScElemT sh_s_pref = 0;
+    if (sh.w2_code != nullptr && hw < 2) {
+        const int ch = ch0 + hw;
+        if (sh.sh_fmt == kShFmtFp4) {
+            const int sh_blk32 = sh.sh_inter >> 5;
+            if (lane < sh_blk32) {
+                const size_t sh_code_b = static_cast<size_t>(sh.sh_inter >> 1);
+                const size_t sh_scale_b = static_cast<size_t>(sh.sh_inter >> (IsMxFp4 ? 5 : 4));
+                sh_w_pref = w4a16_ldg_u4_evict_l2_128b(
+                    reinterpret_cast<const uint4*>(
+                        sh.w2_code + static_cast<size_t>(ch) * sh_code_b) +
+                    lane);
+                sh_s_pref = __ldg(
+                    reinterpret_cast<const ScElemT*>(
+                        sh.w2_scale + static_cast<size_t>(ch) * sh_scale_b) +
+                    lane);
+            }
+        } else if (sh.sh_fmt == kShFmtFp8) {
+            const int sh_u4 = sh.sh_inter >> 4;
+            if (lane < sh_u4) {
+                sh_w_pref = w4a16_ldg_u4_evict_l2_128b(
+                    reinterpret_cast<const uint4*>(sh.w2_code) +
+                    static_cast<size_t>(ch) * sh_u4 + lane);
+            }
+        } else {
+            const int sh_u4 = sh.sh_inter >> 3;
+            if (lane < sh_u4) {
+                sh_w_pref = w4a16_ldg_u4_evict_l2_128b(
+                    reinterpret_cast<const uint4*>(sh.w2_code) +
+                    static_cast<size_t>(ch) * sh_u4 + lane);
+            }
+        }
+    }
+
+    arbi_pdl_wait();
+
+    auto dot32_regs = [](const uint4& w16, ScElemT sc, const uint4& x0, const uint4& x1,
+                         const uint4& x2, const uint4& x3) -> float {
+        if constexpr (IsMxFp4) {
+            if constexpr (FastF16Acc) {
+                return dot32_mxfp4_f16_fast_regs(w16, sc, x0, x1, x2, x3);
+            } else {
+                return dot32_mxfp4_f16_f32acc_regs(w16, sc, x0, x1, x2, x3);
+            }
+        } else {
+            if constexpr (FastF16Acc) {
+                return dot32_nvfp4_f16_fast_regs(w16, sc, x0, x1, x2, x3);
+            } else {
+                return dot32_nvfp4_f16_f32acc_regs(w16, sc, x0, x1, x2, x3);
+            }
+        }
+    };
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    const uint4* h_u4_base = reinterpret_cast<const uint4*>(H);
+
+    // First expert q = hw (uses pre-PDL-wait prefetched w_pref0/1 & s_pref0/1 for blk = lane)
+    if (hw < top_k && e_pref >= 0 && e_pref < n_experts && lane < n_blk32) {
+        const float wq = weights[hw];
+        const float sd0 =
+            w_gs != nullptr ? w_gs[static_cast<size_t>(e_pref) * w_groups + g_off0] : 1.0f;
+        const float sd1 =
+            (w_gs != nullptr && g_off1 != g_off0)
+                ? w_gs[static_cast<size_t>(e_pref) * w_groups + g_off1]
+                : sd0;
+        const float coeff0 = wq * sd0;
+        const float coeff1 = wq * sd1;
+        const uint4* h_q = h_u4_base + static_cast<size_t>(hw) * h_u4_stride;
+        const uint4 x0 = __ldg(h_q + lane * 4 + 0);
+        const uint4 x1 = __ldg(h_q + lane * 4 + 1);
+        const uint4 x2 = __ldg(h_q + lane * 4 + 2);
+        const uint4 x3 = __ldg(h_q + lane * 4 + 3);
+        sum0 = fmaf(coeff0, dot32_regs(w_pref0, s_pref0, x0, x1, x2, x3), sum0);
+        sum1 = fmaf(coeff1, dot32_regs(w_pref1, s_pref1, x0, x1, x2, x3), sum1);
+
+        if (lane + 16 < n_blk32) {
+            const uint8_t* wc_e = w_code + static_cast<size_t>(e_pref) * exp_code_stride;
+            const uint8_t* ws_e = w_scale + static_cast<size_t>(e_pref) * exp_scale_stride;
+            const uint4* wc0 =
+                reinterpret_cast<const uint4*>(wc_e + static_cast<size_t>(ch0) * code_row_b);
+            const uint4* wc1 =
+                reinterpret_cast<const uint4*>(wc_e + static_cast<size_t>(ch1) * code_row_b);
+            const ScElemT* ws0 =
+                reinterpret_cast<const ScElemT*>(ws_e + static_cast<size_t>(ch0) * scale_row_b);
+            const ScElemT* ws1 =
+                reinterpret_cast<const ScElemT*>(ws_e + static_cast<size_t>(ch1) * scale_row_b);
+            for (int blk = lane + 16; blk < n_blk32; blk += 16) {
+                const uint4 bx0 = __ldg(h_q + blk * 4 + 0);
+                const uint4 bx1 = __ldg(h_q + blk * 4 + 1);
+                const uint4 bx2 = __ldg(h_q + blk * 4 + 2);
+                const uint4 bx3 = __ldg(h_q + blk * 4 + 3);
+                const uint4 wv0 = w4a16_ldg_u4_evict_l2_128b(wc0 + blk);
+                const ScElemT sv0 = __ldg(ws0 + blk);
+                const uint4 wv1 = w4a16_ldg_u4_evict_l2_128b(wc1 + blk);
+                const ScElemT sv1 = __ldg(ws1 + blk);
+                sum0 = fmaf(coeff0, dot32_regs(wv0, sv0, bx0, bx1, bx2, bx3), sum0);
+                sum1 = fmaf(coeff1, dot32_regs(wv1, sv1, bx0, bx1, bx2, bx3), sum1);
+            }
+        }
+    }
+
+    // Remaining experts when top_k > 8
+    for (int q = hw + 8; q < top_k; q += 8) {
+        const int e = topk_ids[q];
+        if (e < 0 || e >= n_experts) continue;
+        const float wq = weights[q];
+        const float sd0 =
+            w_gs != nullptr ? w_gs[static_cast<size_t>(e) * w_groups + g_off0] : 1.0f;
+        const float sd1 =
+            (w_gs != nullptr && g_off1 != g_off0)
+                ? w_gs[static_cast<size_t>(e) * w_groups + g_off1]
+                : sd0;
+        const float coeff0 = wq * sd0;
+        const float coeff1 = wq * sd1;
+        const uint4* h_q = h_u4_base + static_cast<size_t>(q) * h_u4_stride;
+        const uint8_t* wc_e = w_code + static_cast<size_t>(e) * exp_code_stride;
+        const uint8_t* ws_e = w_scale + static_cast<size_t>(e) * exp_scale_stride;
+        const uint4* wc0 =
+            reinterpret_cast<const uint4*>(wc_e + static_cast<size_t>(ch0) * code_row_b);
+        const uint4* wc1 =
+            reinterpret_cast<const uint4*>(wc_e + static_cast<size_t>(ch1) * code_row_b);
+        const ScElemT* ws0 =
+            reinterpret_cast<const ScElemT*>(ws_e + static_cast<size_t>(ch0) * scale_row_b);
+        const ScElemT* ws1 =
+            reinterpret_cast<const ScElemT*>(ws_e + static_cast<size_t>(ch1) * scale_row_b);
+        for (int blk = lane; blk < n_blk32; blk += 16) {
+            const uint4 bx0 = __ldg(h_q + blk * 4 + 0);
+            const uint4 bx1 = __ldg(h_q + blk * 4 + 1);
+            const uint4 bx2 = __ldg(h_q + blk * 4 + 2);
+            const uint4 bx3 = __ldg(h_q + blk * 4 + 3);
+            const uint4 wv0 = w4a16_ldg_u4_evict_l2_128b(wc0 + blk);
+            const ScElemT sv0 = __ldg(ws0 + blk);
+            const uint4 wv1 = w4a16_ldg_u4_evict_l2_128b(wc1 + blk);
+            const ScElemT sv1 = __ldg(ws1 + blk);
+            sum0 = fmaf(coeff0, dot32_regs(wv0, sv0, bx0, bx1, bx2, bx3), sum0);
+            sum1 = fmaf(coeff1, dot32_regs(wv1, sv1, bx0, bx1, bx2, bx3), sum1);
+        }
+    }
+
+    // Optional fused shared expert down projection (first block already prefetched!)
+    if (sh.w2_code != nullptr && hw < 2) {
+        const int ch = ch0 + hw;
+        const uint4* h_sh = reinterpret_cast<const uint4*>(sh.sh_h);
+        float sh_acc = 0.0f;
+        if (sh.sh_fmt == kShFmtF16) {
+            const int sh_u4 = sh.sh_inter >> 3;
+            const uint4* wc_sh =
+                reinterpret_cast<const uint4*>(sh.w2_code) + static_cast<size_t>(ch) * sh_u4;
+            const float sh_coeff = (sh.gate_w != nullptr ? sh.sh_gate_val[0] : 1.0f);
+            __half2 a0 = __float2half2_rn(0.0f);
+            __half2 a1 = __float2half2_rn(0.0f);
+            if (lane < sh_u4) {
+                const uint4 xv = __ldg(h_sh + lane);
+                const __half2* hx = reinterpret_cast<const __half2*>(&xv);
+                const __half2* hwv = reinterpret_cast<const __half2*>(&sh_w_pref);
+                a0 = __hfma2(hwv[0], hx[0], a0);
+                a1 = __hfma2(hwv[1], hx[1], a1);
+                a0 = __hfma2(hwv[2], hx[2], a0);
+                a1 = __hfma2(hwv[3], hx[3], a1);
+                for (int i = lane + 16; i < sh_u4; i += 16) {
+                    const uint4 xv_i = __ldg(h_sh + i);
+                    const uint4 wv_i = w4a16_ldg_u4_evict_l2_128b(wc_sh + i);
+                    const __half2* hx_i = reinterpret_cast<const __half2*>(&xv_i);
+                    const __half2* hwv_i = reinterpret_cast<const __half2*>(&wv_i);
+                    a0 = __hfma2(hwv_i[0], hx_i[0], a0);
+                    a1 = __hfma2(hwv_i[1], hx_i[1], a1);
+                    a0 = __hfma2(hwv_i[2], hx_i[2], a0);
+                    a1 = __hfma2(hwv_i[3], hx_i[3], a1);
+                }
+            }
+            const float2 f = __half22float2(__hadd2(a0, a1));
+            sh_acc = sh_coeff * (f.x + f.y);
+        } else if (sh.sh_fmt == kShFmtFp8) {
+            const int sh_u4 = sh.sh_inter >> 4;
+            const uint4* wc_sh =
+                reinterpret_cast<const uint4*>(sh.w2_code) + static_cast<size_t>(ch) * sh_u4;
+            const bool has_blk_sc = (sh.w2_fp8_scale != nullptr && sh.w2_fp8_k_blocks > 1);
+            const bool has_row_sc = (sh.w2_fp8_scale != nullptr && sh.w2_fp8_k_blocks == 1);
+            const float* sc_row =
+                has_blk_sc ? (sh.w2_fp8_scale + static_cast<size_t>(ch) * sh.w2_fp8_k_blocks)
+                           : nullptr;
+            const int sh_per_g = H_dim / sh.w2_groups;
+            const int sh_goff = sh.w2_groups > 1 ? (ch / sh_per_g) : 0;
+            const float sh_sd = sh.w2_gs != nullptr ? sh.w2_gs[sh_goff] : 1.0f;
+            const float sh_rs = has_row_sc ? __ldg(sh.w2_fp8_scale + ch) : 1.0f;
+            const float sh_coeff =
+                (sh.gate_w != nullptr ? sh.sh_gate_val[0] : 1.0f) * sh_sd * sh_rs;
+            float dot_sh = 0.0f;
+            if (lane < sh_u4) {
+                const float d0 =
+                    dot16_fp8_f16(sh_w_pref, __ldg(h_sh + 2 * lane), __ldg(h_sh + 2 * lane + 1));
+                dot_sh += has_blk_sc ? (d0 * __ldg(sc_row + (lane >> 3))) : d0;
+                for (int i = lane + 16; i < sh_u4; i += 16) {
+                    const uint4 wv = w4a16_ldg_u4_evict_l2_128b(wc_sh + i);
+                    const float d =
+                        dot16_fp8_f16(wv, __ldg(h_sh + 2 * i), __ldg(h_sh + 2 * i + 1));
+                    dot_sh += has_blk_sc ? (d * __ldg(sc_row + (i >> 3))) : d;
+                }
+            }
+            sh_acc = sh_coeff * dot_sh;
+        } else {
+            const int sh_blk32 = sh.sh_inter >> 5;
+            const size_t sh_code_b = static_cast<size_t>(sh.sh_inter >> 1);
+            const size_t sh_scale_b = static_cast<size_t>(sh.sh_inter >> (IsMxFp4 ? 5 : 4));
+            const uint4* wc_sh = reinterpret_cast<const uint4*>(
+                sh.w2_code + static_cast<size_t>(ch) * sh_code_b);
+            const ScElemT* ws_sh = reinterpret_cast<const ScElemT*>(
+                sh.w2_scale + static_cast<size_t>(ch) * sh_scale_b);
+            const int sh_per_g = H_dim / sh.w2_groups;
+            const int sh_goff = sh.w2_groups > 1 ? (ch / sh_per_g) : 0;
+            const float sh_sd = sh.w2_gs != nullptr ? sh.w2_gs[sh_goff] : 1.0f;
+            const float sh_coeff =
+                (sh.gate_w != nullptr ? sh.sh_gate_val[0] : 1.0f) * sh_sd;
+            float dot_sh = 0.0f;
+            if (lane < sh_blk32) {
+                dot_sh += dot32_regs(
+                    sh_w_pref, sh_s_pref, __ldg(h_sh + lane * 4 + 0), __ldg(h_sh + lane * 4 + 1),
+                    __ldg(h_sh + lane * 4 + 2), __ldg(h_sh + lane * 4 + 3));
+                for (int blk = lane + 16; blk < sh_blk32; blk += 16) {
+                    const uint4 wb = w4a16_ldg_u4_evict_l2_128b(wc_sh + blk);
+                    const ScElemT sb = __ldg(ws_sh + blk);
+                    dot_sh += dot32_regs(
+                        wb, sb, __ldg(h_sh + blk * 4 + 0), __ldg(h_sh + blk * 4 + 1),
+                        __ldg(h_sh + blk * 4 + 2), __ldg(h_sh + blk * 4 + 3));
+                }
+            }
+            sh_acc = sh_coeff * dot_sh;
+        }
+        const uint32_t hw_mask = (hw & 1) ? 0xffff0000u : 0x0000ffffu;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            sh_acc += __shfl_xor_sync(hw_mask, sh_acc, off);
+        }
+        if (lane == 0) {
+            s_sh[hw] = sh_acc;
+        }
+    }
+
+    const uint32_t hw_mask = (hw & 1) ? 0xffff0000u : 0x0000ffffu;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        sum0 += __shfl_xor_sync(hw_mask, sum0, off);
+        sum1 += __shfl_xor_sync(hw_mask, sum1, off);
+    }
+    if (lane == 0) {
+        s_part[0][hw] = sum0;
+        s_part[1][hw] = sum1;
+    }
+    __syncthreads();
+
+    if (tid < 2) {
+        float tot = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            tot += s_part[tid][k];
+        }
+        if (sh.w2_code != nullptr) {
+            tot += s_sh[tid];
+        } else if constexpr (HasShared) {
+            tot += w4a16_load_scalar_f32<OutT>(shared + static_cast<size_t>(ch0 + tid));
+        }
+        w4a16_store_scalar_f32<OutT>(out + static_cast<size_t>(ch0 + tid), tot);
+    }
+    arbi_pdl_release();
+}
+
+// ---------------------------------------------------------------------------
 // Path B1: Single-CTA Routing Plan + optional BF16->FP16 cast (T = 2..64)
 // ---------------------------------------------------------------------------
 static __global__ __launch_bounds__(256) void w4a16_moe_plan_kernel(
