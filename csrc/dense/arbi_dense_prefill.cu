@@ -118,7 +118,8 @@ static void launch_trellis_prefill_256(
             if constexpr (ACT == tp::kActRow) {
                 const int sm_count = _cached_trellis_sm_count(dev);
                 const int k_tiles = K >> 6;
-                if (_cached_trellis_cc(dev) == 89 && k_tiles >= 16 && k_tiles <= 32 &&
+                const int cc = _cached_trellis_cc(dev);
+                if ((cc == 86 || cc == 89) && k_tiles >= 16 && k_tiles <= 32 &&
                     plan.dp_tiles >= 8 * sm_count) {
                     auto pkernel = tp::gemm_dp_persist_kernel<R_BITS, DUAL_HAD, CODEBOOK, OutT>;
                     _ensure_trellis_smem(pkernel, dev, smem);

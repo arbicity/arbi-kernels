@@ -132,10 +132,9 @@ __device__ __forceinline__ const int8_t* codebook_lut()
     else return kGauss256Lut;
 }
 
-// Codebook 3 is built at the rates its encoder serves (_trellis_w20.W20_RATES, which a test holds equal): another
-// rate is one constant here and a rebuild, where building it ahead would cost every build its compile.
-constexpr int kW20RateLo = 6;
-constexpr int kW20RateHi = 10;
+// Codebook 3 is built across the full arbi-quant trellis rate range R=4..12 (2.0..6.0 bpw).
+constexpr int kW20RateLo = 4;
+constexpr int kW20RateHi = 12;
 
 // The codebooks a kernel is built for at a rate: every one at every rate but codebook 3.
 __host__ __device__ constexpr bool codebook_built(int r_bits, int codebook)
