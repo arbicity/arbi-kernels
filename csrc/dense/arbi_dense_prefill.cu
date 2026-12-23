@@ -24,6 +24,7 @@
 #include "dense/streamk/_streamk_arbi_trellis_ops.h"
 #include "dense/streamk/_streamk_trellis_prefill.cuh"
 #include "dense/streamk/_streamk_trellis_prefill_exact.cuh"
+#include "dense/streamk/_streamk_trellis_prefill_sm90.cuh"
 #include "dense/streamk/_streamk_trellis_short_prefill.cuh"
 #include "dense/streamk/_streamk_trellis_split.h"
 #include "common/had128.cuh"
@@ -110,6 +111,31 @@ static void launch_trellis_prefill_256(
     namespace tp = trellis_prefill;
     const int grid_m = (M + tp::kTileM - 1) / tp::kTileM;
     const int grid_n = (N + tp::kTileN - 1) / tp::kTileN;
+    if constexpr (ACT == tp::kActRow && R_BITS >= 6 && R_BITS <= 10) {
+        namespace sm90 = trellis_sm90;
+        const int max_smem_optin = _cached_trellis_max_smem_optin(dev);
+        if (sm90::sm90_wgmma_eligible(_cached_trellis_cc(dev), R_BITS, ACT, K, max_smem_optin) &&
+            sm90::sm90_smem_fits<R_BITS>(max_smem_optin)) {
+            auto dp_k = sm90::gemm_dp_sm90_kernel<R_BITS, DUAL_HAD, CODEBOOK, OutT>;
+            auto sk_k = sm90::gemm_sk_sm90_kernel<R_BITS, DUAL_HAD, CODEBOOK, OutT>;
+            sm90::TrellisTmaDesc a_desc{};
+            if (sm90::sm90a_kernel_is_built(dp_k, dev) &&
+                sm90::get_trellis_a_tma_desc_2d(&a_desc, A, M, K)) {
+                constexpr int smem = sm90::sm90_dynamic_smem_bytes<R_BITS>();
+                if (plan.dp_tiles > 0) {
+                    _ensure_trellis_smem(dp_k, dev, smem);
+                    ARBI_PDL_LAUNCH(dp_k, dim3(static_cast<unsigned>(plan.dp_tiles)), dim3(sm90::kThreads), smem, stream,
+                        a_desc, a_scale, w_main, w_scale, C, M, N, K, grid_m, grid_n);
+                }
+                if (plan.sk_ctas > 0) {
+                    _ensure_trellis_smem(sk_k, dev, smem);
+                    ARBI_PDL_LAUNCH(sk_k, dim3(static_cast<unsigned>(plan.sk_ctas)), dim3(sm90::kThreads), smem, stream,
+                        a_desc, a_scale, w_main, w_scale, partials_i32, tile_done, C, M, N, K, grid_m, grid_n, plan.dp_tiles);
+                }
+                return;
+            }
+        }
+    }
     if (plan.dp_tiles > 0) {
         const int max_smem_optin = _cached_trellis_max_smem_optin(dev);
         if (tp::dp_fits<R_BITS, ACT>(max_smem_optin)) {
