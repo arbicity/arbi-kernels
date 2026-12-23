@@ -172,7 +172,10 @@ __device__ __forceinline__ const float* step_scales(const ScalesBlock<ACT>& s, i
 constexpr int kEpiSmem = 4 * 2 * 2 * 2 * 4 * 32 * 16;
 
 // An int accumulator still owes its row scale; a float one (kActBlock, the exact form) carries it.
-template <bool DUAL_HAD, class OutT, class AccT, class SC>
+// When COMPACT_SMEM is true (used by gemm_dp_persist_kernel), rd = 0 and rd = 1 reuse a single 32 KB
+// buffer (separated by a pair barrier) so sA[0] and sW_base remain free for next-tile prefetch, and
+// C writes use cache-streaming __stcs stores.
+template <bool DUAL_HAD, class OutT, bool COMPACT_SMEM = false, class AccT, class SC>
 __device__ __forceinline__ void epilogue(
     AccT (&acc)[kMIters][kNIters][4], char* smem, const SC& sc,
     OutT* __restrict__ C, int M, int N, int row0, int bn, int warp, int lane)
@@ -212,8 +215,13 @@ __device__ __forceinline__ void epilogue(
                     }
                 }
                 uint4* dst = reinterpret_cast<uint4*>(C + static_cast<int64_t>(gr) * N + col);
-                dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
-                dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
+                if constexpr (COMPACT_SMEM) {
+                    __stcs(&dst[0], make_uint4(o[0], o[1], o[2], o[3]));
+                    __stcs(&dst[1], make_uint4(o[4], o[5], o[6], o[7]));
+                } else {
+                    dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
+                    dst[1] = make_uint4(o[4], o[5], o[6], o[7]);
+                }
             }
     } else {
         // Column stages 0-3 run in registers, 4-5 across lanes ^1 and ^2, and 6 across the warp pair, which
@@ -229,6 +237,9 @@ __device__ __forceinline__ void epilogue(
         // Two 16-row MMA rows at a time: both go through one exchange, so one pair barrier serves two.
         #pragma unroll
         for (int rd = 0; rd < kMIters / 2; ++rd) {
+            if constexpr (COMPACT_SMEM) {
+                if (rd > 0) asm volatile("bar.sync %0, 64;\n" :: "r"(1 + wm) : "memory");
+            }
             float x[2][2][16];
             #pragma unroll
             for (int u = 0; u < 2; ++u) {
@@ -263,7 +274,8 @@ __device__ __forceinline__ void epilogue(
                     shfl_stage(x[u][h], 2, (lane & 2) == 0);
                 }
                 // Slot s now holds column 8t + s (s < 8) or 32 + 8t + (s - 8), plus 64 * wn.
-                float4* mine = xbuf + (((wm * 2 + rd) * 2 + u) * 2 + wn) * 128 + lane;
+                float4* mine = COMPACT_SMEM ? (xbuf + ((wm * 2 + u) * 2 + wn) * 128 + lane)
+                                            : (xbuf + (((wm * 2 + rd) * 2 + u) * 2 + wn) * 128 + lane);
                 #pragma unroll
                 for (int q = 0; q < 4; ++q)
                     mine[q * 32] = lo ? make_float4(x[u][1][4 * q], x[u][1][4 * q + 1], x[u][1][4 * q + 2], x[u][1][4 * q + 3])
@@ -273,7 +285,8 @@ __device__ __forceinline__ void epilogue(
             #pragma unroll
             for (int u = 0; u < 2; ++u) {
                 const int mi = 2 * rd + u;
-                const float4* theirs = xbuf + (((wm * 2 + rd) * 2 + u) * 2 + (wn ^ 1)) * 128 + lane;
+                const float4* theirs = COMPACT_SMEM ? (xbuf + ((wm * 2 + u) * 2 + (wn ^ 1)) * 128 + lane)
+                                                    : (xbuf + (((wm * 2 + rd) * 2 + u) * 2 + (wn ^ 1)) * 128 + lane);
                 float p[16];
                 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
@@ -317,8 +330,13 @@ __device__ __forceinline__ void epilogue(
                                            : make_uint4(rcv[0], rcv[1], rcv[2], rcv[3]);
                     const uint4 dB = upper ? make_uint4(rcv[0], rcv[1], rcv[2], rcv[3])
                                            : make_uint4(run[2 * pq + 1][0], run[2 * pq + 1][1], run[2 * pq + 1][2], run[2 * pq + 1][3]);
-                    if (cols_ok && rA < M) *reinterpret_cast<uint4*>(C + static_cast<int64_t>(rA) * N + col) = dA;
-                    if (cols_ok && rB < M) *reinterpret_cast<uint4*>(C + static_cast<int64_t>(rB) * N + col) = dB;
+                    if constexpr (COMPACT_SMEM) {
+                        if (cols_ok && rA < M) __stcs(reinterpret_cast<uint4*>(C + static_cast<int64_t>(rA) * N + col), dA);
+                        if (cols_ok && rB < M) __stcs(reinterpret_cast<uint4*>(C + static_cast<int64_t>(rB) * N + col), dB);
+                    } else {
+                        if (cols_ok && rA < M) *reinterpret_cast<uint4*>(C + static_cast<int64_t>(rA) * N + col) = dA;
+                        if (cols_ok && rB < M) *reinterpret_cast<uint4*>(C + static_cast<int64_t>(rB) * N + col) = dB;
+                    }
                 }
             }
         }
@@ -440,7 +458,7 @@ __device__ __forceinline__ T unbits(int v)
 }
 
 // kActBlock fragments: every B fragment of both k steps, and A one MMA row (both k steps) at a time in two slots,
-// loaded a row ahead: the float accumulators leave room for no more.
+// loaded a row ahead so ldmatrix latency hides behind the previous row's MMAs.
 struct FragsB {
     uint32_t a[2][2][4], b[2][kNIters][2];
     template <class Off>
@@ -754,7 +772,9 @@ void gemm_dp_kernel(
         *reinterpret_cast<uint4*>(sB_base + (j % kSB) * B_ST + o) = make_uint4(q[0], q[1], q[2], q[3]);
     };
     Frags fr;
-    auto load_frags = [&](int buf, int j, int ks) { fr.load(buf, sA_u + (j % kSA) * A_ST, sB_u + (j % kSB) * B_ST, off, ks); };
+    auto load_frags = [&](int buf, int j, int ks) {
+        fr.load(buf, sA_u + (j % kSA) * A_ST, sB_u + (j % kSB) * B_ST, off, ks);
+    };
 
     AccFor<ACT> acc[kMIters][kNIters][4];
     #pragma unroll
@@ -878,8 +898,7 @@ void gemm_dp_kernel(
     }
     } else {
     // Block form: MMA rows 0-1 of a tile's pairs run before the iteration's wait, rows 2-3 after it; A comes a
-    // row ahead, and tile j + 1's B fragments reload as row 3's pairs free them. The B half goes back once its
-    // fragments are in; the A band at the bottom, since its block's scales ride with it and are read to the end.
+    // row ahead, and tile j + 1's B fragments reload as row 3's pairs free them.
     FragsB fb;
     {
         const uint32_t a0 = sA_u, b0 = sB_u;
@@ -957,6 +976,280 @@ void gemm_dp_kernel(
     cp_async_wait_g<0>();
     __syncthreads();
     epilogue<DUAL_HAD, OutT>(acc, smem_raw, sScale, C, M, N, row0, bn, warp, lane);
+    arbi_pdl_release();
+}
+
+// Persistent whole-tile kernel for Ada (sm_89) per-row activation scales on deep multi-wave grids
+// (e.g. K=2048, >= 8 waves): keeps one CTA per SM and prefetches the next tile's W[0..kAW-1] and A[0]
+// into sW_base [72+KB] and sA[0] [0..16KB] before running the 32 KB epilogue on smem_raw + A_ST [16..48KB],
+// hiding wave-transition latency behind the epilogue.
+template <int R_BITS, bool DUAL_HAD, int CODEBOOK, class OutT = __nv_bfloat16>
+__global__ __launch_bounds__(kThreads, 1)
+void gemm_dp_persist_kernel(
+    const int8_t* __restrict__ A,        // [M, K]
+    const float* __restrict__ a_scale,   // [M]
+    const uint8_t* __restrict__ w_main,  // [N/16, K/16, 16*R]
+    const half* __restrict__ w_scale,    // [N]
+    OutT* __restrict__ C,                // [M, N]
+    int M,
+    int N,
+    int K,
+    int grid_m,
+    int grid_n,
+    int dp_tiles)
+{
+    constexpr int kSA = kDpStagesA, kSB = kDpStagesB, kAW = kDpRingW;
+    constexpr int kTileBytes = 16 * R_BITS;
+    constexpr int A_ST = kTileM * kTileK;
+    constexpr int B_ST = kTileN * kTileK;
+    constexpr int W_ST = 32 * kTileBytes;
+    constexpr bool kLut = codebook_spec<CODEBOOK>().table != CbTable::NONE;
+
+    extern __shared__ __align__(16) char smem_raw[];
+    int8_t* sA_base = reinterpret_cast<int8_t*>(smem_raw);
+    int8_t* sB_base = reinterpret_cast<int8_t*>(smem_raw + kSA * A_ST);
+    uint8_t* sW_base = reinterpret_cast<uint8_t*>(smem_raw + kSA * A_ST + kSB * B_ST);
+    __shared__ __align__(16) int8_t sLut[256];
+    __shared__ __align__(16) ScalesFor<kActRow> sScale;
+    __shared__ __align__(8) uint64_t bar_a_full[4][kSA], bar_a_empty[4][kSA], bar_b_full[2][kSB], bar_b_empty[2][kSB];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 1, wn = warp & 1;
+    if constexpr (kLut) sLut[tid] = codebook_lut<CODEBOOK>()[tid];
+    if (tid < 4 * kSA) {
+        mbar_init(&bar_a_full[tid / kSA][tid % kSA], 64);
+        mbar_init(&bar_a_empty[tid / kSA][tid % kSA], 2);
+    } else if (tid >= 32 && tid < 32 + 2 * kSB) {
+        mbar_init(&bar_b_full[(tid - 32) / kSB][(tid - 32) % kSB], 4);
+        mbar_init(&bar_b_empty[(tid - 32) / kSB][(tid - 32) % kSB], 4);
+    }
+    __syncthreads();
+    const int8_t* lut = kLut ? sLut : nullptr;
+    const int nt_total = N >> 4, kt16_total = K >> 4, n_k = K >> 6;
+    int dec_sub, dec_kq;
+    decode_lanes(true, lane, dec_sub, dec_kq);
+    const int dec_ns = wn * 4 + wm;
+    const int dec_tile = dec_ns * 4 + dec_kq;
+    const int dec_p0 = perm_row(dec_ns * 16 + dec_sub), dec_p1 = perm_row(dec_ns * 16 + dec_sub + 8);
+    const int dec_o0 = dec_p0 * kTileK + swz(dec_p0, dec_kq);
+    const int dec_o1 = dec_p1 * kTileK + swz(dec_p1, dec_kq);
+    const int pair_tid = ((warp & 1) << 5) | lane;
+    const uint32_t sA_u = smem_u32(sA_base);
+    const uint32_t sB_u = smem_u32(sB_base);
+    const FragOffsets off(wm, wn, lane);
+
+    bool w_prefetched = false;
+    #pragma unroll 1
+    for (int tile = static_cast<int>(blockIdx.x); tile < dp_tiles; tile += static_cast<int>(gridDim.x)) {
+        int row0, bn;
+        tile_origin(tile, grid_m, grid_n, row0, bn);
+        const int nt_base = bn >> 4;
+        const int a_r0 = wm * 64 + (pair_tid >> 2), a_c = pair_tid & 3;
+        const uint32_t a_dst0 = static_cast<uint32_t>(a_r0 * kTileK + swz(a_r0, a_c));
+        const int8_t* a_tile = A + static_cast<int64_t>(row0) * K;
+        const uint32_t a_off0 = static_cast<uint32_t>(a_r0) * static_cast<uint32_t>(K) + static_cast<uint32_t>(a_c << 4);
+        const int a_rows_in = M - (row0 + a_r0);
+        auto issue_a = [&](int j, bool wait) {
+            if (j >= n_k) return;
+            const int s = j % kSA;
+            if (wait) mbar_wait(&bar_a_empty[wm][s], ((j / kSA) & 1) ^ 1);
+            int8_t* sA = sA_base + s * A_ST;
+            const int k_off = j << 6;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const bool in = 16 * i < a_rows_in;
+                const uint32_t o = a_off0 + static_cast<uint32_t>(16 * i) * static_cast<uint32_t>(K) + static_cast<uint32_t>(k_off);
+                cp_async_16_pred(sA + a_dst0 + i * 16 * kTileK, a_tile + (in ? o : 0u), in);
+            }
+            mbar_arrive_cp_async(&bar_a_full[wm][s]);
+        };
+        auto issue_w = [&](int j) {
+            if (j < n_k) {
+                uint8_t* sW = sW_base + (j % kAW) * W_ST;
+                const int gn_t = nt_base + dec_ns;
+                const uint8_t* src = w_main + (static_cast<int64_t>(gn_t < nt_total ? gn_t : 0) * kt16_total + (j << 2) + dec_kq) * kTileBytes;
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int ch = dec_sub + h * 8;
+                    if (ch < R_BITS) cp_async_16_pred(sW + dec_tile * kTileBytes + ch * 16, src + ch * 16, gn_t < nt_total);
+                }
+            }
+            cp_async_commit_g();
+        };
+        auto issue_w_chunk = [&](int j, int h) {
+            if (j < n_k) {
+                uint8_t* sW = sW_base + (j % kAW) * W_ST;
+                const int gn_t = nt_base + dec_ns;
+                const uint8_t* src = w_main + (static_cast<int64_t>(gn_t < nt_total ? gn_t : 0) * kt16_total + (j << 2) + dec_kq) * kTileBytes;
+                const int ch = dec_sub + h * 8;
+                if (ch < R_BITS) cp_async_16_pred(sW + dec_tile * kTileBytes + ch * 16, src + ch * 16, gn_t < nt_total);
+            }
+        };
+        auto w_tile = [&](int j) { return reinterpret_cast<const uint32_t*>(sW_base + (j % kAW) * W_ST + dec_tile * kTileBytes); };
+        auto store_row = [&](int j, int o, const uint32_t (&q)[4]) {
+            *reinterpret_cast<uint4*>(sB_base + (j % kSB) * B_ST + o) = make_uint4(q[0], q[1], q[2], q[3]);
+        };
+        Frags fr;
+        auto load_frags = [&](int buf, int j, int ks) {
+            fr.load(buf, sA_u + (j % kSA) * A_ST, sB_u + (j % kSB) * B_ST, off, ks);
+        };
+
+        int acc[kMIters][kNIters][4];
+        #pragma unroll
+        for (int mi = 0; mi < kMIters; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < kNIters; ++ni)
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) acc[mi][ni][r] = 0;
+
+        if (!w_prefetched) {
+            #pragma unroll
+            for (int j = 0; j < kAW; ++j) issue_w(j);
+            arbi_pdl_wait();
+            issue_scales(sScale, a_scale, w_scale, M, N, row0, bn, tid);
+            issue_a(0, true);
+            cp_async_commit_g();
+        } else {
+            issue_scales(sScale, a_scale, w_scale, M, N, row0, bn, tid);
+        }
+        issue_a(1, true);
+        cp_async_commit_g();
+        cp_async_wait_g<3>();
+        __syncwarp();
+        uint32_t q0[4];
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const RowDecoder<R_BITS, CODEBOOK> r0(w_tile(j), dec_sub), r1(w_tile(j), dec_sub + 8);
+            const uint32_t a0[4] = {r0.template quarter<0>(lut), r0.template quarter<1>(lut), r0.template quarter<2>(lut), r0.template quarter<3>(lut)};
+            const uint32_t a1[4] = {r1.template quarter<0>(lut), r1.template quarter<1>(lut), r1.template quarter<2>(lut), r1.template quarter<3>(lut)};
+            store_row(j, dec_o0, a0);
+            store_row(j, dec_o1, a1);
+            __syncwarp();
+            mbar_arrive_if(&bar_b_full[wn][j], lane == 0 && j < n_k);
+        }
+        {
+            const RowDecoder<R_BITS, CODEBOOK> r0(w_tile(2), dec_sub, LeadOr{});
+            q0[0] = r0.template quarter<0>(lut);
+            q0[1] = r0.template quarter<1>(lut);
+            q0[2] = r0.template quarter<2>(lut);
+            q0[3] = r0.template quarter<3>(lut);
+        }
+        mbar_wait(&bar_a_full[wm][0], 0);
+        mbar_wait(&bar_b_full[wn][0], 0);
+
+        load_frags(0, 0, 0);
+        #pragma unroll 1
+        for (int j = 0; j < n_k; ++j) {
+            constexpr int kW0 = dp_w_issue_at<R_BITS>(0), kW1 = dp_w_issue_at<R_BITS>(1), kWC = kW0 > kW1 ? kW0 : kW1;
+            auto issue_w_at = [&](int at) {
+                if constexpr (kW0 == kW1) {
+                    if (at == kW0) issue_w(j + kAW);
+                } else {
+                    if (at == kW0) issue_w_chunk(j + kAW, 0);
+                    if (at == kW1) issue_w_chunk(j + kAW, 1);
+                    if (at == kWC) cp_async_commit_g();
+                }
+            };
+            issue_w_at(-1);
+            load_frags(1, j, 1);
+            uint32_t q1[4];
+            {
+                const RowDecoder<R_BITS, CODEBOOK> r1(w_tile(j + 2), dec_sub + 8);
+                #pragma unroll
+                for (int mi = 0; mi < kMIters; ++mi) {
+                    fr.mma_row(acc, 0, mi);
+                    issue_w_at(mi);
+                    if (mi == 0) q1[0] = r1.template quarter<0>(lut);
+                    if (mi == 1) q1[1] = r1.template quarter<1>(lut);
+                    if (mi == 2) {
+                        q1[2] = r1.template quarter<2>(lut);
+                        q1[3] = r1.template quarter<3>(lut);
+                    }
+                }
+            }
+            {
+                uint32_t dep = fr.b[1][1][1] ^ fr.b[1][3][1] ^ fr.b[1][5][1] ^ fr.b[1][7][1];
+                dep ^= fr.a[1][0][3] ^ fr.a[1][1][3] ^ fr.a[1][2][3] ^ fr.a[1][3][3];
+                asm volatile("" :: "r"(dep));
+            }
+            __syncwarp();
+            mbar_arrive_if(&bar_a_empty[wm][j % kSA], lane == 0);
+            mbar_arrive_if(&bar_b_empty[wn][j % kSB], lane == 0);
+            {
+                const int jw = j + 2, jr = j + 1;
+                const bool need = jr < n_k;
+                uint32_t ok;
+                do {
+                    ok = mbar_test(&bar_a_empty[wm][jw % kSA], ((jw / kSA) & 1) ^ 1) & mbar_test(&bar_b_empty[wn][jw % kSB], ((jw / kSB) & 1) ^ 1);
+                    if (need) ok &= mbar_test(&bar_a_full[wm][jr % kSA], (jr / kSA) & 1) & mbar_test(&bar_b_full[wn][jr % kSB], (jr / kSB) & 1);
+                } while (!ok);
+            }
+            store_row(j + 2, dec_o0, q0);
+            store_row(j + 2, dec_o1, q1);
+            __syncwarp();
+            mbar_arrive_if(&bar_b_full[wn][(j + 2) % kSB], lane == 0 && j + 2 < n_k);
+            issue_a(j + 2, false);
+            cp_async_commit_g();
+            if (j + 1 < n_k) load_frags(0, j + 1, 0);
+            cp_async_wait_g<3>();
+            __syncwarp();
+            {
+                const RowDecoder<R_BITS, CODEBOOK> r0(w_tile(j + 3), dec_sub, LeadOr{});
+                #pragma unroll
+                for (int mi = 0; mi < kMIters; ++mi) {
+                    fr.mma_row(acc, 1, mi);
+                    if (mi == 0) q0[0] = r0.template quarter<0>(lut);
+                    if (mi == 1) q0[1] = r0.template quarter<1>(lut);
+                    if (mi == 2) {
+                        q0[2] = r0.template quarter<2>(lut);
+                        q0[3] = r0.template quarter<3>(lut);
+                    }
+                }
+            }
+        }
+        cp_async_wait_g<0>();
+        __syncthreads();
+        const int next_tile = tile + static_cast<int>(gridDim.x);
+        w_prefetched = (next_tile < dp_tiles);
+        if (w_prefetched) {
+            if (tid < 4 * kSA) {
+                mbar_init(&bar_a_full[tid / kSA][tid % kSA], 64);
+                mbar_init(&bar_a_empty[tid / kSA][tid % kSA], 2);
+            } else if (tid >= 32 && tid < 32 + 2 * kSB) {
+                mbar_init(&bar_b_full[(tid - 32) / kSB][(tid - 32) % kSB], 4);
+                mbar_init(&bar_b_empty[(tid - 32) / kSB][(tid - 32) % kSB], 4);
+            }
+            __syncthreads();
+            int next_row0, next_bn;
+            tile_origin(next_tile, grid_m, grid_n, next_row0, next_bn);
+            const int next_nt_base = next_bn >> 4;
+            #pragma unroll
+            for (int j = 0; j < kAW; ++j) {
+                if (j < n_k) {
+                    uint8_t* sW = sW_base + (j % kAW) * W_ST;
+                    const int gn_t = next_nt_base + dec_ns;
+                    const uint8_t* src = w_main + (static_cast<int64_t>(gn_t < nt_total ? gn_t : 0) * kt16_total + (j << 2) + dec_kq) * kTileBytes;
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int ch = dec_sub + h * 8;
+                        if (ch < R_BITS) cp_async_16_pred(sW + dec_tile * kTileBytes + ch * 16, src + ch * 16, gn_t < nt_total);
+                    }
+                }
+                cp_async_commit_g();
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = pair_tid + i * 64;
+                const int r = wm * 64 + (idx >> 2), c = idx & 3, gr = next_row0 + r;
+                cp_async_16_pred(sA_base + r * kTileK + swz(r, c), A + static_cast<int64_t>(gr < M ? gr : 0) * K + (c << 4), gr < M);
+            }
+            mbar_arrive_cp_async(&bar_a_full[wm][0]);
+            cp_async_commit_g();
+        }
+        epilogue<DUAL_HAD, OutT, true>(acc, smem_raw + A_ST, sScale, C, M, N, row0, bn, warp, lane);
+        if (w_prefetched) __syncthreads();
+    }
     arbi_pdl_release();
 }
 
