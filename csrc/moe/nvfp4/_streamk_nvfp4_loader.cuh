@@ -24,7 +24,7 @@
 namespace arbi::streamk {
 
 // ---------------------------------------------------------------------------
-// Architecture feature macro for Blackwell block-scaled NVFP4 MMA
+// Architecture feature macros for Blackwell NVFP4 MMA (sm_120a) & tcgen05 (sm_100a)
 // ---------------------------------------------------------------------------
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
     (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL) || \
@@ -32,6 +32,20 @@ namespace arbi::streamk {
 #define ARBI_STREAMK_HAS_NVFP4_MMA 1
 #else
 #define ARBI_STREAMK_HAS_NVFP4_MMA 0
+#endif
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000) && \
+    (defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || \
+     defined(__CUDA_ARCH_SPECIFIC__))
+#define ARBI_STREAMK_HAS_SM100_TCGEN05 1
+#else
+#define ARBI_STREAMK_HAS_SM100_TCGEN05 0
+#endif
+
+#if ARBI_STREAMK_HAS_NVFP4_MMA || ARBI_STREAMK_HAS_SM100_TCGEN05
+#define ARBI_STREAMK_HAS_NVFP4_TMA 1
+#else
+#define ARBI_STREAMK_HAS_NVFP4_TMA 0
 #endif
 
 // ---------------------------------------------------------------------------
@@ -2937,7 +2951,7 @@ __device__ __forceinline__ int ep_ue4m3_ceil(float t)
 
 __device__ __forceinline__ uint8_t ep_cvt_f32x2_to_e2m1x2(float a, float b)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if ARBI_STREAMK_HAS_NVFP4_TMA
     uint16_t out;
     asm("{\n\t"
         ".reg .b8 byte0;\n\t"
@@ -2968,7 +2982,7 @@ __device__ __forceinline__ uint8_t ep_cvt_f32x2_to_e2m1x2(float a, float b)
 
 __device__ __forceinline__ float2 ep_cvt_e2m1x2_to_f32x2(uint8_t packed)
 {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if ARBI_STREAMK_HAS_NVFP4_TMA
     uint32_t h2;
     uint16_t in = packed;
     asm("{\n\t"
@@ -3390,7 +3404,7 @@ static_assert(sizeof(NvFp4TmaDesc) == sizeof(CUtensorMap), "NvFp4TmaDesc must ma
 
 __device__ __forceinline__ void tma_mbar_init(uint64_t* b, uint32_t n)
 {
-#if ARBI_STREAMK_HAS_NVFP4_MMA
+#if ARBI_STREAMK_HAS_NVFP4_TMA
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(smem_u32addr(b)), "r"(n)
                  : "memory");
 #else
@@ -3401,7 +3415,7 @@ __device__ __forceinline__ void tma_mbar_init(uint64_t* b, uint32_t n)
 
 __device__ __forceinline__ void tma_mbar_wait(uint64_t* b, uint32_t phase)
 {
-#if ARBI_STREAMK_HAS_NVFP4_MMA
+#if ARBI_STREAMK_HAS_NVFP4_TMA
     asm volatile(
         "{\n.reg .pred done;\nwait_loop_%=:\n"
         "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
@@ -3416,7 +3430,7 @@ __device__ __forceinline__ void tma_mbar_wait(uint64_t* b, uint32_t phase)
 
 __device__ __forceinline__ void tma_mbar_arrive(uint64_t* b)
 {
-#if ARBI_STREAMK_HAS_NVFP4_MMA
+#if ARBI_STREAMK_HAS_NVFP4_TMA
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(smem_u32addr(b)) : "memory");
 #else
     (void)b;
@@ -3425,7 +3439,7 @@ __device__ __forceinline__ void tma_mbar_arrive(uint64_t* b)
 
 __device__ __forceinline__ void tma_mbar_expect_tx(uint64_t* b, uint32_t bytes)
 {
-#if ARBI_STREAMK_HAS_NVFP4_MMA
+#if ARBI_STREAMK_HAS_NVFP4_TMA
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                  :: "r"(smem_u32addr(b)), "r"(bytes)
                  : "memory");
@@ -3437,7 +3451,7 @@ __device__ __forceinline__ void tma_mbar_expect_tx(uint64_t* b, uint32_t bytes)
 
 __device__ __forceinline__ void tma_cp_mbar_arrive(uint64_t* b)
 {
-#if ARBI_STREAMK_HAS_NVFP4_MMA
+#if ARBI_STREAMK_HAS_NVFP4_TMA
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];"
                  :: "r"(smem_u32addr(b))
                  : "memory");
@@ -3448,7 +3462,7 @@ __device__ __forceinline__ void tma_cp_mbar_arrive(uint64_t* b)
 
 __device__ __forceinline__ void tma_fence_async_reads()
 {
-#if ARBI_STREAMK_HAS_NVFP4_MMA
+#if ARBI_STREAMK_HAS_NVFP4_TMA
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #endif
 }
@@ -3456,7 +3470,7 @@ __device__ __forceinline__ void tma_fence_async_reads()
 __device__ __forceinline__ void tma_load_3d(
     void* dst, const CUtensorMap* map, int c0, int c1, int c2, uint64_t* bar)
 {
-#if ARBI_STREAMK_HAS_NVFP4_MMA
+#if ARBI_STREAMK_HAS_NVFP4_TMA
     asm volatile(
         "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
         "[%0], [%1, {%2, %3, %4}], [%5];"

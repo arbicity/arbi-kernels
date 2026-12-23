@@ -2692,6 +2692,14 @@ bool launch_moe_tma_nvfp4_t2(
     int tile_m, int g_ctas, int epilogue_mode, float act_p0, float act_p1,
     StreamkWorkspace ws, cudaStream_t stream, uint8_t* out_scale = nullptr);
 
+bool launch_moe_tcgen05_sm100(
+    const uint8_t* a_code, const uint8_t* a_scale, const float* a_gs,
+    const uint8_t* w_code, const uint8_t* w_scale, const float* w_gs,
+    const int32_t* expert_offsets, const int32_t* token_ids, const float* routing_weights,
+    __nv_bfloat16* out, int num_experts, int M_total, int N, int K, int w_groups,
+    int tile_m, int g_ctas, int epilogue_mode, int terms, float act_p0, float act_p1,
+    cudaStream_t stream, uint8_t* out_scale = nullptr);
+
 void launch_dense_mxfp4(
     const uint8_t* a_code, const uint8_t* a_scale, const float* a_gs,
     const uint8_t* w_code, const uint8_t* w_scale, const float* w_gs,

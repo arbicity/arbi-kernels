@@ -243,6 +243,14 @@ void moe_gemm(
     };
 
     auto launch_tma = [&](int tm) -> bool {
+        if (launch_moe_tcgen05_sm100(
+                a_code.data_ptr<uint8_t>(), a_scale.data_ptr<uint8_t>(), a_gs_ptr,
+                w_code.data_ptr<uint8_t>(), w_scale.data_ptr<uint8_t>(), w_gs_ptr,
+                expert_offsets.data_ptr<int32_t>(), tok_ids_ptr, route_w_ptr, out_ptr, num_experts,
+                M_total, N, K, w_groups, tm, g_ctas, static_cast<int>(epilogue_mode),
+                static_cast<int>(terms), act_p0_f, act_p1_f, stream, out_scale_ptr)) {
+            return true;
+        }
         auto fn = (terms == 2) ? &launch_moe_tma_nvfp4_t2 : &launch_moe_tma_nvfp4;
         return fn(
             a_code.data_ptr<uint8_t>(), a_scale.data_ptr<uint8_t>(), a_gs_ptr,
