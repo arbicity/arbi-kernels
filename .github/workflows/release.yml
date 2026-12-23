@@ -137,6 +137,78 @@ jobs:
           path: dist/*-cp312-abi3-*.whl
           if-no-files-found: error
 
+  build-wheels-arm64:
+    name: Build CUDA abi3 wheel arm64 (Grace/DGX Spark, cu130, non-blocking)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    continue-on-error: true
+    container:
+      image: nvidia/cuda:13.0.3-devel-ubuntu24.04
+    steps:
+      - name: Ensure git, curl, and ccache are installed
+        run: |
+          if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v ccache >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends git curl ca-certificates ccache
+            rm -rf /var/lib/apt/lists/*
+          fi
+          if [ ! -x /usr/local/cuda/bin/nvcc.real ]; then
+            mv /usr/local/cuda/bin/nvcc /usr/local/cuda/bin/nvcc.real
+            printf '#!/bin/sh\nexec ccache /usr/local/cuda/bin/nvcc.real "$@"\n' > /usr/local/cuda/bin/nvcc
+            chmod +x /usr/local/cuda/bin/nvcc
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Create Python 3.12 build environment (arm64, cu130)
+        run: |
+          uv venv --python "3.12" /tmp/build-venv
+          uv pip install --python /tmp/build-venv/bin/python \
+            --index-url "https://download.pytorch.org/whl/cu130" \
+            torch
+          uv pip install --python /tmp/build-venv/bin/python \
+            ninja wheel build "setuptools>=77.0" "setuptools-scm>=8.0"
+
+      - name: Restore ccache for arm64 cu130
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ccache
+          key: ccache-v1-arm64-cu130-90ptx-120ptx-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-arm64-cu130-90ptx-120ptx-
+
+      - name: Build arm64 CUDA cp312-abi3 wheel (GH200/GB200/GB300/DGX Spark)
+        env:
+          CUDA_HOME: /usr/local/cuda
+          ARBI_CUDA_ARCH_LIST: "9.0+PTX;12.0+PTX"
+          CUDA_TAG: "cu130"
+          CCACHE_DIR: /tmp/ccache
+          CCACHE_MAXSIZE: "4G"
+          CCACHE_COMPRESS: "1"
+        run: |
+          export MAX_JOBS=$(nproc)
+          ccache -z || true
+          BASE_VER=$(/tmp/build-venv/bin/python -m setuptools_scm)
+          export SETUPTOOLS_SCM_PRETEND_VERSION="${BASE_VER%%+*}+cu130"
+          echo "Building arm64 cp312-abi3 wheel version: ${SETUPTOOLS_SCM_PRETEND_VERSION} (MAX_JOBS=${MAX_JOBS})"
+          /tmp/build-venv/bin/python -m build --wheel --no-isolation
+          ccache -s || true
+          ls -lh dist/
+          ls dist/*-cp312-abi3-*aarch64*.whl
+
+      - name: Upload arm64 wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-wheel-arm64-cp312-abi3-cu130
+          path: dist/*-cp312-abi3-*aarch64*.whl
+          if-no-files-found: warn
+
   github-release:
     name: Publish GitHub Release
     needs: [build-sdist, build-wheels]
@@ -160,6 +232,29 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  attach-arm64-release:
+    name: Attach arm64 wheel to GitHub Release (non-blocking)
+    needs: [github-release, build-wheels-arm64]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.github-release.result == 'success' && needs.build-wheels-arm64.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: write
+    steps:
+      - name: Download arm64 wheel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-wheel-arm64-cp312-abi3-cu130
+          path: dist
+
+      - name: Upload arm64 wheel to existing GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lh dist/
+          gh release upload "${GITHUB_REF_NAME}" dist/*.whl --clobber
 
   pypi-publish:
     name: Publish sdist to PyPI (Trusted Publishing)
