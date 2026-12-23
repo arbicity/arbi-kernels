@@ -698,10 +698,10 @@ __device__ __forceinline__ void dense_load_k128(
     const int code_off = ks * 64 + t4 * 16;
     const bool k_code_ok = code_off < ld_code;
     r0 = (r0_ok && k_code_ok)
-             ? dense_ldg_u4_l2_128b(reinterpret_cast<const uint4*>(wc_r0 + code_off))
+             ? dense_ldg_u4_evict_l2_128b(reinterpret_cast<const uint4*>(wc_r0 + code_off))
              : make_uint4(0u, 0u, 0u, 0u);
     r1 = (r1_ok && k_code_ok)
-             ? dense_ldg_u4_l2_128b(reinterpret_cast<const uint4*>(wc_r1 + code_off))
+             ? dense_ldg_u4_evict_l2_128b(reinterpret_cast<const uint4*>(wc_r1 + code_off))
              : make_uint4(0u, 0u, 0u, 0u);
 
     const int sc_off = ks * 8;
@@ -1067,6 +1067,520 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m_kernel(
             }
         },
         epilogue);
+}
+
+// ---------------------------------------------------------------------------
+// Path 2B: M = 2..32 Zero-Atomic N-Tiled High-Occupancy Verify Kernel
+//   - 128 threads (4 warps x 16 N-rows = 64 N-rows/CTA), 6 CTAs/SM = 24 warps/SM
+//     on sm_120+ (3x CTA occupancy vs Stream-K, zero atomics, zero partial_acc).
+//   - Loops over M in TileM (=8 or 16) chunks so M = 17..32 (--spec 32!) stays
+//     on zero-quant W4A16.
+//   - L1::evict_first.L2::128B weight streaming + pre-PDL-wait prefetch + late PDL.
+// ---------------------------------------------------------------------------
+template <typename ActT, int TileM, bool HasNorm>
+__global__ __launch_bounds__(128, (TileM == 16) ? 4 : 6) void nvfp4_w4a16_dense_m_ntiled_kernel(
+    const ActT* __restrict__ x,
+    const uint8_t* __restrict__ w_code,
+    const uint8_t* __restrict__ w_scale,
+    const float* __restrict__ w_gs,
+    const ActT* __restrict__ bias,
+    const ActT* __restrict__ norm_weight,
+    ActT* __restrict__ out,
+    int M,
+    int N,
+    int K,
+    int ld_scale,
+    int w_groups,
+    float alpha,
+    float rms_eps)
+{
+    static_assert(TileM == 8 || TileM == 16, "TileM must be 8 or 16");
+    constexpr int kTileN = 64;
+    constexpr int kTileK = 128;
+
+    __shared__ float s_inv_rms[32];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;   // 0..3: 16 N-rows each (4 x 16 = 64)
+    const int lane = tid & 31;
+    const int g = lane >> 2;     // 0..7
+    const int t4 = lane & 3;     // 0..3
+    const int row0_local = warp * 16 + g;
+    const int row1_local = row0_local + 8;
+    const int ld_code = K >> 1;
+    const int ld_scale_valid = K >> 4;
+    const int n_tiles = (N + kTileN - 1) / kTileN;
+    const int k_tiles = (K + kTileK - 1) / kTileK;
+
+    // Pre-PDL-wait cold-start prefetch for the first N-tile, ks = 0.
+    const int first_tile = static_cast<int>(blockIdx.x);
+    uint4 r0_pre = make_uint4(0u, 0u, 0u, 0u);
+    uint4 r1_pre = make_uint4(0u, 0u, 0u, 0u);
+    uint64_t sc0_pre = 0ull;
+    uint64_t sc1_pre = 0ull;
+    bool has_pre = false;
+    if (first_tile < n_tiles && k_tiles > 0) {
+        const int gn0 = first_tile * kTileN + row0_local;
+        const int gn1 = first_tile * kTileN + row1_local;
+        const bool r0_ok = (gn0 < N);
+        const bool r1_ok = (gn1 < N);
+        dense_load_k128(
+            r0_ok ? (w_code + static_cast<int64_t>(gn0) * ld_code) : nullptr,
+            r1_ok ? (w_code + static_cast<int64_t>(gn1) * ld_code) : nullptr,
+            r0_ok ? (w_scale + static_cast<int64_t>(gn0) * ld_scale) : nullptr,
+            r1_ok ? (w_scale + static_cast<int64_t>(gn1) * ld_scale) : nullptr,
+            r0_ok, r1_ok, 0, ld_code, ld_scale_valid, t4,
+            r0_pre, r1_pre, sc0_pre, sc1_pre);
+        has_pre = true;
+    }
+
+    arbi_pdl_wait();
+
+    if constexpr (HasNorm) {
+        const int k8 = K >> 3;
+        for (int m = warp; m < M; m += 4) {
+            const uint4* xm_u4 = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(m) * K);
+            float sq = 0.0f;
+            for (int i = lane; i < k8; i += 32) {
+                const uint4 v = __ldg(xm_u4 + i);
+                const float2 f0 = dense_act2_to_float2<ActT>(v.x);
+                const float2 f1 = dense_act2_to_float2<ActT>(v.y);
+                const float2 f2 = dense_act2_to_float2<ActT>(v.z);
+                const float2 f3 = dense_act2_to_float2<ActT>(v.w);
+                sq = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, sq));
+                sq = fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq));
+                sq = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, sq));
+                sq = fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, sq));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+            }
+            if (lane == 0) {
+                s_inv_rms[m] = rsqrtf(sq / static_cast<float>(K) + rms_eps);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int per_group = (w_groups > 1) ? (N / w_groups) : N;
+    const float wg_single = (w_gs != nullptr && w_groups <= 1) ? w_gs[0] : 1.0f;
+    const int m0 = 2 * t4;
+    const int m1 = m0 + 1;
+
+    for (int tile = first_tile; tile < n_tiles; tile += static_cast<int>(gridDim.x)) {
+        const int gn0 = tile * kTileN + row0_local;
+        const int gn1 = tile * kTileN + row1_local;
+        const bool r0_ok = (gn0 < N);
+        const bool r1_ok = (gn1 < N);
+        const uint8_t* wc_r0 = r0_ok ? (w_code + static_cast<int64_t>(gn0) * ld_code) : nullptr;
+        const uint8_t* wc_r1 = r1_ok ? (w_code + static_cast<int64_t>(gn1) * ld_code) : nullptr;
+        const uint8_t* ws_r0 = r0_ok ? (w_scale + static_cast<int64_t>(gn0) * ld_scale) : nullptr;
+        const uint8_t* ws_r1 = r1_ok ? (w_scale + static_cast<int64_t>(gn1) * ld_scale) : nullptr;
+
+        const float scale0 =
+            (r0_ok && w_gs != nullptr && w_groups > 1) ? (alpha * w_gs[gn0 / per_group])
+                                                       : (alpha * wg_single);
+        const float scale1 =
+            (r1_ok && w_gs != nullptr && w_groups > 1) ? (alpha * w_gs[gn1 / per_group])
+                                                       : (alpha * wg_single);
+        float b0_f = 0.0f;
+        float b1_f = 0.0f;
+        if (bias != nullptr) {
+            if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+                b0_f = r0_ok ? __bfloat162float(__ldg(bias + gn0)) : 0.0f;
+                b1_f = r1_ok ? __bfloat162float(__ldg(bias + gn1)) : 0.0f;
+            } else {
+                b0_f = r0_ok ? __half2float(__ldg(bias + gn0)) : 0.0f;
+                b1_f = r1_ok ? __half2float(__ldg(bias + gn1)) : 0.0f;
+            }
+        }
+
+        for (int m_base = 0; m_base < M; m_base += TileM) {
+            const int g0_idx = m_base + g;
+            const bool g0_ok = (g0_idx < M);
+            const ActT* xg0 = g0_ok ? (x + static_cast<int64_t>(g0_idx) * K) : nullptr;
+            const float inv_rms0 = (HasNorm && g0_ok) ? s_inv_rms[g0_idx] : 1.0f;
+
+            const int g1_idx = m_base + g + 8;
+            const bool g1_ok = (TileM == 16) && (g1_idx < M);
+            const ActT* xg1 = g1_ok ? (x + static_cast<int64_t>(g1_idx) * K) : nullptr;
+            const float inv_rms1 = (HasNorm && g1_ok) ? s_inv_rms[g1_idx] : 1.0f;
+
+            float c0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float c1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            uint4 r0_cur, r1_cur;
+            uint64_t sc0_cur, sc1_cur;
+            if (has_pre) {
+                r0_cur = r0_pre;
+                r1_cur = r1_pre;
+                sc0_cur = sc0_pre;
+                sc1_cur = sc1_pre;
+                has_pre = false;
+            } else {
+                dense_load_k128(
+                    wc_r0, wc_r1, ws_r0, ws_r1, r0_ok, r1_ok, 0, ld_code, ld_scale_valid, t4,
+                    r0_cur, r1_cur, sc0_cur, sc1_cur);
+            }
+
+            #pragma unroll 1
+            for (int ks = 0; ks < k_tiles; ++ks) {
+                uint4 r0_nxt, r1_nxt;
+                uint64_t sc0_nxt, sc1_nxt;
+                if (ks + 1 < k_tiles) {
+                    dense_load_k128(
+                        wc_r0, wc_r1, ws_r0, ws_r1, r0_ok, r1_ok, ks + 1, ld_code, ld_scale_valid,
+                        t4, r0_nxt, r1_nxt, sc0_nxt, sc1_nxt);
+                }
+
+                const int k_base = ks * kTileK;
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int src_lane = (g << 2) | s;
+                    {
+                        const uint32_t w00 = __shfl_sync(0xFFFFFFFFu, r0_cur.x, src_lane);
+                        const uint32_t w01 = __shfl_sync(0xFFFFFFFFu, r0_cur.y, src_lane);
+                        const uint32_t w10 = __shfl_sync(0xFFFFFFFFu, r1_cur.x, src_lane);
+                        const uint32_t w11 = __shfl_sync(0xFFFFFFFFu, r1_cur.y, src_lane);
+                        const int step = 2 * s;
+                        dense_mma_step_f16<ActT, TileM, HasNorm>(
+                            c0, c1, w00, w01, w10, w11,
+                            static_cast<uint8_t>(sc0_cur >> (step * 8)),
+                            static_cast<uint8_t>(sc1_cur >> (step * 8)),
+                            xg0, g0_ok, inv_rms0, xg1, g1_ok, inv_rms1, norm_weight,
+                            k_base + step * 16, K, t4);
+                    }
+                    {
+                        const uint32_t w00 = __shfl_sync(0xFFFFFFFFu, r0_cur.z, src_lane);
+                        const uint32_t w01 = __shfl_sync(0xFFFFFFFFu, r0_cur.w, src_lane);
+                        const uint32_t w10 = __shfl_sync(0xFFFFFFFFu, r1_cur.z, src_lane);
+                        const uint32_t w11 = __shfl_sync(0xFFFFFFFFu, r1_cur.w, src_lane);
+                        const int step = 2 * s + 1;
+                        dense_mma_step_f16<ActT, TileM, HasNorm>(
+                            c0, c1, w00, w01, w10, w11,
+                            static_cast<uint8_t>(sc0_cur >> (step * 8)),
+                            static_cast<uint8_t>(sc1_cur >> (step * 8)),
+                            xg0, g0_ok, inv_rms0, xg1, g1_ok, inv_rms1, norm_weight,
+                            k_base + step * 16, K, t4);
+                    }
+                }
+
+                if (ks + 1 < k_tiles) {
+                    r0_cur = r0_nxt;
+                    r1_cur = r1_nxt;
+                    sc0_cur = sc0_nxt;
+                    sc1_cur = sc1_nxt;
+                }
+            }
+
+            auto store_val = [&](int row_m, int col_n, float val) {
+                if (row_m < M && col_n < N) {
+                    const int64_t off = static_cast<int64_t>(row_m) * N + col_n;
+                    if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+                        out[off] = __float2bfloat16_rn(val);
+                    } else {
+                        out[off] = __float2half_rn(val);
+                    }
+                }
+            };
+            if (r0_ok) {
+                store_val(m_base + m0, gn0, fmaf(c0[0], scale0, b0_f));
+                store_val(m_base + m1, gn0, fmaf(c0[1], scale0, b0_f));
+                if constexpr (TileM == 16) {
+                    store_val(m_base + m0 + 8, gn0, fmaf(c1[0], scale0, b0_f));
+                    store_val(m_base + m1 + 8, gn0, fmaf(c1[1], scale0, b0_f));
+                }
+            }
+            if (r1_ok) {
+                store_val(m_base + m0, gn1, fmaf(c0[2], scale1, b1_f));
+                store_val(m_base + m1, gn1, fmaf(c0[3], scale1, b1_f));
+                if constexpr (TileM == 16) {
+                    store_val(m_base + m0 + 8, gn1, fmaf(c1[2], scale1, b1_f));
+                    store_val(m_base + m1 + 8, gn1, fmaf(c1[3], scale1, b1_f));
+                }
+            }
+        }
+    }
+    arbi_pdl_release();
+}
+
+// ---------------------------------------------------------------------------
+// Path 3: Fused NVFP4 lm_head + Argmax (M = 1..32, zero [M, V] HBM write!)
+//   - Keeps per-row (best_val, best_idx) in registers across all N-tiles of a CTA,
+//     reduces within CTA to write only [M, grid] (val, idx) pairs (~64 KiB vs 8-16 MiB),
+//     followed by a 1-CTA final reduce kernel (< 2 us).
+//   - Exact tie-breaking: strictly greater OR (equal && lower index), matching torch.argmax.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void argmax_update(float& bv, int32_t& bi, float v, int32_t idx)
+{
+    if (v > bv || (v == bv && idx < bi)) {
+        bv = v;
+        bi = idx;
+    }
+}
+
+template <typename ActT, int TileM>
+__global__ __launch_bounds__(128, 6) void nvfp4_w4a16_dense_argmax_stage1_kernel(
+    const ActT* __restrict__ x,
+    const uint8_t* __restrict__ w_code,
+    const uint8_t* __restrict__ w_scale,
+    const float* __restrict__ w_gs,
+    const ActT* __restrict__ bias,
+    float* __restrict__ block_vals,    // [M, gridDim.x]
+    int32_t* __restrict__ block_idxs,  // [M, gridDim.x]
+    int M,
+    int N,
+    int K,
+    int ld_scale,
+    int w_groups,
+    float alpha)
+{
+    static_assert(TileM == 8 || TileM == 16, "TileM must be 8 or 16");
+    constexpr int kTileN = 64;
+    constexpr int kTileK = 128;
+
+    __shared__ float s_val[4][16];
+    __shared__ int32_t s_idx[4][16];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t4 = lane & 3;
+    const int row0_local = warp * 16 + g;
+    const int row1_local = row0_local + 8;
+    const int ld_code = K >> 1;
+    const int ld_scale_valid = K >> 4;
+    const int n_tiles = (N + kTileN - 1) / kTileN;
+    const int k_tiles = (K + kTileK - 1) / kTileK;
+    const int per_group = (w_groups > 1) ? (N / w_groups) : N;
+    const float wg_single = (w_gs != nullptr && w_groups <= 1) ? w_gs[0] : 1.0f;
+
+    arbi_pdl_wait();
+
+    // Process M in TileM chunks (1 chunk for M<=16, 2 chunks for M=17..32).
+    for (int m_base = 0; m_base < M; m_base += TileM) {
+        const int g0_idx = m_base + g;
+        const bool g0_ok = (g0_idx < M);
+        const ActT* xg0 = g0_ok ? (x + static_cast<int64_t>(g0_idx) * K) : nullptr;
+        const int g1_idx = m_base + g + 8;
+        const bool g1_ok = (TileM == 16) && (g1_idx < M);
+        const ActT* xg1 = g1_ok ? (x + static_cast<int64_t>(g1_idx) * K) : nullptr;
+
+        // Each lane holds running best for m0 = 2*t4, m1 = 2*t4+1 (and +8 when TileM==16)
+        // across all N-rows (gn0, gn1) it touches in this CTA.
+        float bv0 = -INFINITY, bv1 = -INFINITY, bv2 = -INFINITY, bv3 = -INFINITY;
+        int32_t bi0 = INT32_MAX, bi1 = INT32_MAX, bi2 = INT32_MAX, bi3 = INT32_MAX;
+
+        for (int tile = static_cast<int>(blockIdx.x); tile < n_tiles;
+             tile += static_cast<int>(gridDim.x)) {
+            const int gn0 = tile * kTileN + row0_local;
+            const int gn1 = tile * kTileN + row1_local;
+            const bool r0_ok = (gn0 < N);
+            const bool r1_ok = (gn1 < N);
+            const uint8_t* wc_r0 =
+                r0_ok ? (w_code + static_cast<int64_t>(gn0) * ld_code) : nullptr;
+            const uint8_t* wc_r1 =
+                r1_ok ? (w_code + static_cast<int64_t>(gn1) * ld_code) : nullptr;
+            const uint8_t* ws_r0 =
+                r0_ok ? (w_scale + static_cast<int64_t>(gn0) * ld_scale) : nullptr;
+            const uint8_t* ws_r1 =
+                r1_ok ? (w_scale + static_cast<int64_t>(gn1) * ld_scale) : nullptr;
+
+            float c0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float c1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            uint4 r0_cur, r1_cur;
+            uint64_t sc0_cur, sc1_cur;
+            dense_load_k128(
+                wc_r0, wc_r1, ws_r0, ws_r1, r0_ok, r1_ok, 0, ld_code, ld_scale_valid, t4,
+                r0_cur, r1_cur, sc0_cur, sc1_cur);
+
+            #pragma unroll 1
+            for (int ks = 0; ks < k_tiles; ++ks) {
+                uint4 r0_nxt, r1_nxt;
+                uint64_t sc0_nxt, sc1_nxt;
+                if (ks + 1 < k_tiles) {
+                    dense_load_k128(
+                        wc_r0, wc_r1, ws_r0, ws_r1, r0_ok, r1_ok, ks + 1, ld_code, ld_scale_valid,
+                        t4, r0_nxt, r1_nxt, sc0_nxt, sc1_nxt);
+                }
+                const int k_base = ks * kTileK;
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int src_lane = (g << 2) | s;
+                    {
+                        const uint32_t w00 = __shfl_sync(0xFFFFFFFFu, r0_cur.x, src_lane);
+                        const uint32_t w01 = __shfl_sync(0xFFFFFFFFu, r0_cur.y, src_lane);
+                        const uint32_t w10 = __shfl_sync(0xFFFFFFFFu, r1_cur.x, src_lane);
+                        const uint32_t w11 = __shfl_sync(0xFFFFFFFFu, r1_cur.y, src_lane);
+                        const int step = 2 * s;
+                        dense_mma_step_f16<ActT, TileM, false>(
+                            c0, c1, w00, w01, w10, w11,
+                            static_cast<uint8_t>(sc0_cur >> (step * 8)),
+                            static_cast<uint8_t>(sc1_cur >> (step * 8)),
+                            xg0, g0_ok, 1.0f, xg1, g1_ok, 1.0f, nullptr,
+                            k_base + step * 16, K, t4);
+                    }
+                    {
+                        const uint32_t w00 = __shfl_sync(0xFFFFFFFFu, r0_cur.z, src_lane);
+                        const uint32_t w01 = __shfl_sync(0xFFFFFFFFu, r0_cur.w, src_lane);
+                        const uint32_t w10 = __shfl_sync(0xFFFFFFFFu, r1_cur.z, src_lane);
+                        const uint32_t w11 = __shfl_sync(0xFFFFFFFFu, r1_cur.w, src_lane);
+                        const int step = 2 * s + 1;
+                        dense_mma_step_f16<ActT, TileM, false>(
+                            c0, c1, w00, w01, w10, w11,
+                            static_cast<uint8_t>(sc0_cur >> (step * 8)),
+                            static_cast<uint8_t>(sc1_cur >> (step * 8)),
+                            xg0, g0_ok, 1.0f, xg1, g1_ok, 1.0f, nullptr,
+                            k_base + step * 16, K, t4);
+                    }
+                }
+                if (ks + 1 < k_tiles) {
+                    r0_cur = r0_nxt;
+                    r1_cur = r1_nxt;
+                    sc0_cur = sc0_nxt;
+                    sc1_cur = sc1_nxt;
+                }
+            }
+
+            const float scale0 =
+                (r0_ok && w_gs != nullptr && w_groups > 1) ? (alpha * w_gs[gn0 / per_group])
+                                                           : (alpha * wg_single);
+            const float scale1 =
+                (r1_ok && w_gs != nullptr && w_groups > 1) ? (alpha * w_gs[gn1 / per_group])
+                                                           : (alpha * wg_single);
+            float b0_f = 0.0f, b1_f = 0.0f;
+            if (bias != nullptr) {
+                if constexpr (std::is_same_v<ActT, __nv_bfloat16>) {
+                    b0_f = r0_ok ? __bfloat162float(__ldg(bias + gn0)) : 0.0f;
+                    b1_f = r1_ok ? __bfloat162float(__ldg(bias + gn1)) : 0.0f;
+                } else {
+                    b0_f = r0_ok ? __half2float(__ldg(bias + gn0)) : 0.0f;
+                    b1_f = r1_ok ? __half2float(__ldg(bias + gn1)) : 0.0f;
+                }
+            }
+            if (r0_ok) {
+                argmax_update(bv0, bi0, fmaf(c0[0], scale0, b0_f), gn0);
+                argmax_update(bv1, bi1, fmaf(c0[1], scale0, b0_f), gn0);
+                if constexpr (TileM == 16) {
+                    argmax_update(bv2, bi2, fmaf(c1[0], scale0, b0_f), gn0);
+                    argmax_update(bv3, bi3, fmaf(c1[1], scale0, b0_f), gn0);
+                }
+            }
+            if (r1_ok) {
+                argmax_update(bv0, bi0, fmaf(c0[2], scale1, b1_f), gn1);
+                argmax_update(bv1, bi1, fmaf(c0[3], scale1, b1_f), gn1);
+                if constexpr (TileM == 16) {
+                    argmax_update(bv2, bi2, fmaf(c1[2], scale1, b1_f), gn1);
+                    argmax_update(bv3, bi3, fmaf(c1[3], scale1, b1_f), gn1);
+                }
+            }
+        }
+
+        // Reduce across g = 0..7 (same t4) within each warp via butterfly shuffles (+4, +8, +16).
+        auto warp_reduce_g = [&](float& v, int32_t& idx) {
+            #pragma unroll
+            for (int off = 16; off >= 4; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, off);
+                argmax_update(v, idx, ov, oi);
+            }
+        };
+        warp_reduce_g(bv0, bi0);
+        warp_reduce_g(bv1, bi1);
+        if constexpr (TileM == 16) {
+            warp_reduce_g(bv2, bi2);
+            warp_reduce_g(bv3, bi3);
+        }
+
+        if (g == 0) {
+            s_val[warp][2 * t4] = bv0;
+            s_idx[warp][2 * t4] = bi0;
+            s_val[warp][2 * t4 + 1] = bv1;
+            s_idx[warp][2 * t4 + 1] = bi1;
+            if constexpr (TileM == 16) {
+                s_val[warp][2 * t4 + 8] = bv2;
+                s_idx[warp][2 * t4 + 8] = bi2;
+                s_val[warp][2 * t4 + 9] = bv3;
+                s_idx[warp][2 * t4 + 9] = bi3;
+            }
+        }
+        __syncthreads();
+
+        if (tid < TileM) {
+            const int row_m = m_base + tid;
+            if (row_m < M) {
+                float fv = s_val[0][tid];
+                int32_t fi = s_idx[0][tid];
+                #pragma unroll
+                for (int w = 1; w < 4; ++w) {
+                    argmax_update(fv, fi, s_val[w][tid], s_idx[w][tid]);
+                }
+                const int64_t out_off = static_cast<int64_t>(row_m) * gridDim.x + blockIdx.x;
+                block_vals[out_off] = fv;
+                block_idxs[out_off] = fi;
+            }
+        }
+        __syncthreads();
+    }
+    arbi_pdl_release();
+}
+
+static __global__ __launch_bounds__(256) void lmhead_argmax_stage2_kernel(
+    const float* __restrict__ block_vals,    // [M, num_blocks]
+    const int32_t* __restrict__ block_idxs,  // [M, num_blocks]
+    int64_t* __restrict__ out_ids,           // [M]
+    float* __restrict__ out_vals,            // [M]
+    int M,
+    int num_blocks)
+{
+    arbi_pdl_wait();
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) {
+        arbi_pdl_release();
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* bv_row = block_vals + static_cast<int64_t>(m) * num_blocks;
+    const int32_t* bi_row = block_idxs + static_cast<int64_t>(m) * num_blocks;
+
+    float best_v = -INFINITY;
+    int32_t best_i = INT32_MAX;
+    for (int i = tid; i < num_blocks; i += 256) {
+        argmax_update(best_v, best_i, bv_row[i], bi_row[i]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        argmax_update(best_v, best_i, ov, oi);
+    }
+    __shared__ float sw_v[8];
+    __shared__ int32_t sw_i[8];
+    if (lane == 0) {
+        sw_v[warp] = best_v;
+        sw_i[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float fv = (lane < 8) ? sw_v[lane] : -INFINITY;
+        int32_t fi = (lane < 8) ? sw_i[lane] : INT32_MAX;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, fv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, fi, off);
+            argmax_update(fv, fi, ov, oi);
+        }
+        if (lane == 0) {
+            out_ids[m] = static_cast<int64_t>(fi);
+            out_vals[m] = fv;
+        }
+    }
+    arbi_pdl_release();
 }
 
 }  // namespace arbi_kernels::nvfp4_dense
