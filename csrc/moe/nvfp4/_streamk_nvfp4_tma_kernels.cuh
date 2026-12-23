@@ -1220,6 +1220,54 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
 //   - Double-buffered af[2][4] + sfa[2] hides ldmatrix.x4 latency behind MMAs.
 //   - Caches expert_offsets[0..num_experts] in SMEM when num_experts < 512.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// In-SMEM bitonic LPT sort (descending by expert token count, tie-break by id)
+// Reuses sh.a_codes[0] as scratch during the prologue before TMA begins.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void moe_dp_sort_lpt(
+    uint32_t* s_keys,
+    const int32_t* s_eoff,
+    uint16_t* s_eorder,
+    int num_experts,
+    int tid)
+{
+    int p2 = 1;
+    while (p2 < num_experts) {
+        p2 <<= 1;
+    }
+    for (int i = tid; i < p2; i += 384) {
+        if (i < num_experts) {
+            const uint32_t cnt = static_cast<uint32_t>(s_eoff[i + 1] - s_eoff[i]);
+            s_keys[i] = (cnt << 10) | (511u - static_cast<uint32_t>(i));
+        } else {
+            s_keys[i] = 0u;
+        }
+    }
+    __syncthreads();
+    const int half = p2 >> 1;
+    for (int k = 2; k <= p2; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            if (tid < half) {
+                const int mask = j - 1;
+                const int idx = ((tid & ~mask) << 1) | (tid & mask);
+                const int ixj = idx | j;
+                const uint32_t a = s_keys[idx];
+                const uint32_t b = s_keys[ixj];
+                const bool desc = ((idx & k) == 0);
+                if (desc ? (a < b) : (a > b)) {
+                    s_keys[idx] = b;
+                    s_keys[ixj] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int i = tid; i < num_experts; i += 384) {
+        s_eorder[i] = static_cast<uint16_t>(511u - (s_keys[i] & 511u));
+    }
+    __syncthreads();
+}
+
 template <
     int TileM,
     int EpilogueMode,
@@ -1319,17 +1367,28 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_kernel(
         return;
     }
 
+    constexpr bool kLptNtile = (Terms == 2) && (GatherA || EpilogueMode == 2);
+    if constexpr (kLptNtile) {
+        if (use_smem_eoff) {
+            moe_dp_sort_lpt(
+                reinterpret_cast<uint32_t*>(sh.a_codes[0]), sh.s_eoff, sh.s_eorder, num_experts,
+                tid);
+        }
+    }
+
     const int32_t* eoff_ptr = use_smem_eoff ? sh.s_eoff : expert_offsets;
     const int pair = kFused ? (N >> 1) : kCH;
     const int half2 = kFused ? pair : kCH;
 
-    auto advance_expert = [&](int& e_cur, int& e_u0, int& e_u1, int& t_off, int& t_cnt,
+    auto advance_expert = [&](int& e_idx, int& e_u0, int& e_u1, int& t_off, int& t_cnt,
                               int target_u) {
         while (target_u >= e_u1) {
             e_u0 = e_u1;
-            ++e_cur;
-            t_off = eoff_ptr[e_cur];
-            t_cnt = eoff_ptr[e_cur + 1] - t_off;
+            ++e_idx;
+            const int e_id = (kLptNtile && use_smem_eoff) ? static_cast<int>(sh.s_eorder[e_idx])
+                                                          : e_idx;
+            t_off = eoff_ptr[e_id];
+            t_cnt = eoff_ptr[e_id + 1] - t_off;
             if (t_cnt > 0) {
                 e_u1 += ((t_cnt + TileM - 1) / TileM) * n_tiles;
             }
@@ -1360,13 +1419,16 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_kernel(
             const CUtensorMap* as_map_64 =
                 reinterpret_cast<const CUtensorMap*>(&a_src.a_scale_desc_64);
             int g_ks = 0;
-            int e_cur = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
+            int e_idx = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
 
             for (int u = cta; u < total_units_i; u += P_dp) {
-                advance_expert(e_cur, e_u0, e_u1, t_off, t_cnt, u);
+                advance_expert(e_idx, e_u0, e_u1, t_off, t_cnt, u);
+                const int e_cur =
+                    (kLptNtile && use_smem_eoff) ? static_cast<int>(sh.s_eorder[e_idx]) : e_idx;
                 const int local_u = u - e_u0;
-                const int m_tile = local_u / n_tiles;
-                const int n_tile = local_u % n_tiles;
+                const int e_mt = (t_cnt + TileM - 1) / TileM;
+                const int m_tile = kLptNtile ? (local_u % e_mt) : (local_u / n_tiles);
+                const int n_tile = kLptNtile ? (local_u / e_mt) : (local_u % n_tiles);
                 const int m_start = m_tile * TileM;
                 const int m_valid = (m_start + TileM < t_cnt) ? TileM : (t_cnt - m_start);
                 const int row_base = t_off + m_start;
@@ -1436,13 +1498,16 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_kernel(
             const int ld_chunk_bytes = ld_chunk << 4;
 
             int g_ks = 0;
-            int e_cur = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
+            int e_idx = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
 
             for (int u = cta; u < total_units_i; u += P_dp) {
-                advance_expert(e_cur, e_u0, e_u1, t_off, t_cnt, u);
+                advance_expert(e_idx, e_u0, e_u1, t_off, t_cnt, u);
+                const int e_cur =
+                    (kLptNtile && use_smem_eoff) ? static_cast<int>(sh.s_eorder[e_idx]) : e_idx;
                 const int local_u = u - e_u0;
-                const int m_tile = local_u / n_tiles;
-                const int n_tile = local_u % n_tiles;
+                const int e_mt = (t_cnt + TileM - 1) / TileM;
+                const int m_tile = kLptNtile ? (local_u % e_mt) : (local_u / n_tiles);
+                const int n_tile = kLptNtile ? (local_u / e_mt) : (local_u % n_tiles);
                 const int m_start = m_tile * TileM;
                 const int m_valid = (m_start + TileM < t_cnt) ? TileM : (t_cnt - m_start);
                 const int row_base = t_off + m_start;
@@ -1542,13 +1607,16 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_kernel(
     }
 
     int g_ks = 0;
-    int e_cur = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
+    int e_idx = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
 
     for (int u = cta; u < total_units_i; u += P_dp) {
-        advance_expert(e_cur, e_u0, e_u1, t_off, t_cnt, u);
+        advance_expert(e_idx, e_u0, e_u1, t_off, t_cnt, u);
+        const int e_cur =
+            (kLptNtile && use_smem_eoff) ? static_cast<int>(sh.s_eorder[e_idx]) : e_idx;
         const int local_u = u - e_u0;
-        const int m_tile = local_u / n_tiles;
-        const int n_tile = local_u % n_tiles;
+        const int e_mt = (t_cnt + TileM - 1) / TileM;
+        const int m_tile = kLptNtile ? (local_u % e_mt) : (local_u / n_tiles);
+        const int n_tile = kLptNtile ? (local_u / e_mt) : (local_u % n_tiles);
         const int m_start = m_tile * TileM;
         const int m_valid = (m_start + TileM < t_cnt) ? TileM : (t_cnt - m_start);
         const int n0 = kFused ? (n_tile * kCH) : (n_tile * kTileN);

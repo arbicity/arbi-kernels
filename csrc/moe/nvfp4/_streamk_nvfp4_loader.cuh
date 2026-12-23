@@ -3674,6 +3674,7 @@ struct alignas(128) NvFp4TmaMoeDpShared {
     alignas(8) uint64_t empty[NS];
     long long s_wsum[16];
     int s_eoff[kMoeSmemMaxExperts];
+    uint16_t s_eorder[Terms == 2 ? kMoeSmemMaxExperts : 1];
 };
 
 static_assert(sizeof(NvFp4TmaMoeDpShared<128, 3, 1>) <= 99 * 1024, "DpShared<128,3,1> <= 99 KiB");
