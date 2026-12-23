@@ -2266,6 +2266,21 @@ __device__ __forceinline__ void red_add_bf162(__nv_bfloat16* dst, float v0, floa
 #endif
 }
 
+__device__ __forceinline__ void red_add_bf162_u32(__nv_bfloat16* dst, uint32_t bits)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;"
+                 :: "l"(dst), "r"(bits)
+                 : "memory");
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __nv_bfloat162 val = *reinterpret_cast<const __nv_bfloat162*>(&bits);
+    atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst), val);
+#else
+    (void)dst;
+    (void)bits;
+#endif
+}
+
 template <int TileM, int TileN, int WarpsM, int WarpsN>
 struct RegStoreBf16Epilogue {
     __nv_bfloat16* out = nullptr;
@@ -2277,6 +2292,7 @@ struct RegStoreBf16Epilogue {
     int w_groups = 1;
     int bias_stride = 0;
     float alpha = 1.0f;
+    const int32_t* a_gs_idx = nullptr;
 
     template <typename UnitT>
     __device__ __forceinline__ void operator()(
@@ -2329,8 +2345,10 @@ struct RegStoreBf16Epilogue {
             }
             const int gr0 = row_base + r0;
             const int gr1 = row_base + r1;
-            const float as0 = (v0_ok && a_gs != nullptr) ? (a_gs[gr0] * alpha) : alpha;
-            const float as1 = (v1_ok && a_gs != nullptr) ? (a_gs[gr1] * alpha) : alpha;
+            const int gs_r0 = (v0_ok && a_gs_idx != nullptr) ? a_gs_idx[gr0] : gr0;
+            const int gs_r1 = (v1_ok && a_gs_idx != nullptr) ? a_gs_idx[gr1] : gr1;
+            const float as0 = (v0_ok && a_gs != nullptr && gs_r0 >= 0) ? (a_gs[gs_r0] * alpha) : alpha;
+            const float as1 = (v1_ok && a_gs != nullptr && gs_r1 >= 0) ? (a_gs[gs_r1] * alpha) : alpha;
 
             #pragma unroll
             for (int nb = 0; nb < kNBlksPerWarp; ++nb) {
@@ -2790,6 +2808,7 @@ struct RegFusedSiluMulBf16Epilogue {
     int w_groups = 1;
     float gate_cap = 0.0f;
     float up_cap = 0.0f;
+    const int32_t* a_gs_idx = nullptr;
 
     __device__ __forceinline__ void store_pair(int64_t off, int n, float y0, float y1) const
     {
@@ -2874,8 +2893,10 @@ struct RegFusedSiluMulBf16Epilogue {
             }
             const int gr0 = row_base + r0;
             const int gr1 = row_base + r1;
-            const float as0 = (v0_ok && a_gs != nullptr) ? a_gs[gr0] : 1.0f;
-            const float as1 = (v1_ok && a_gs != nullptr) ? a_gs[gr1] : 1.0f;
+            const int gs_r0 = (v0_ok && a_gs_idx != nullptr) ? a_gs_idx[gr0] : gr0;
+            const int gs_r1 = (v1_ok && a_gs_idx != nullptr) ? a_gs_idx[gr1] : gr1;
+            const float as0 = (v0_ok && a_gs != nullptr && gs_r0 >= 0) ? a_gs[gs_r0] : 1.0f;
+            const float as1 = (v1_ok && a_gs != nullptr && gs_r1 >= 0) ? a_gs[gs_r1] : 1.0f;
             const float sg0 = as0 * wg_g, su0 = as0 * wg_u;
             const float sg1 = as1 * wg_g, su1 = as1 * wg_u;
 
@@ -3003,6 +3024,7 @@ struct RegFusedSiluMulNvFp4Epilogue {
     int pair = 0;      // N / 2 (intermediate_size, multiple of 16)
     int w_groups = 1;
     float out_gs = 0.25f;
+    const int32_t* a_gs_idx = nullptr;
 
     template <typename UnitT>
     __device__ __forceinline__ void operator()(
@@ -3208,8 +3230,10 @@ struct RegFusedSiluMulNvFp4Epilogue {
             }
             const int gr0 = row_base + r0;
             const int gr1 = row_base + r1;
-            const float as0 = (v0_ok && a_gs != nullptr) ? a_gs[gr0] : 1.0f;
-            const float as1 = (v1_ok && a_gs != nullptr) ? a_gs[gr1] : 1.0f;
+            const int gs_r0 = (v0_ok && a_gs_idx != nullptr) ? a_gs_idx[gr0] : gr0;
+            const int gs_r1 = (v1_ok && a_gs_idx != nullptr) ? a_gs_idx[gr1] : gr1;
+            const float as0 = (v0_ok && a_gs != nullptr && gs_r0 >= 0) ? a_gs[gs_r0] : 1.0f;
+            const float as1 = (v1_ok && a_gs != nullptr && gs_r1 >= 0) ? a_gs[gs_r1] : 1.0f;
             const float sg0 = as0 * wg_g, su0 = as0 * wg_u;
             const float sg1 = as1 * wg_g, su1 = as1 * wg_u;
 
@@ -3281,7 +3305,8 @@ struct RegWeightedScatterAddBf16Epilogue {
         const int m_valid = unit.m_end - unit.m_start;
         const int row_base = unit.tok_offset + unit.m_start;
         const int expert = unit.expert_id;
-        const int n_base = unit.n_start + warp_n * (kNBlksPerWarp * 8) + 2 * t4;
+        const int n_warp_base = unit.n_start + warp_n * (kNBlksPerWarp * 8);
+        const int n_base = n_warp_base + 2 * t4;
         if (n_base >= N) {
             return;
         }
@@ -3290,6 +3315,92 @@ struct RegWeightedScatterAddBf16Epilogue {
             (w_gs != nullptr && w_groups <= 1) ? w_gs[static_cast<int64_t>(expert)] : 1.0f;
         const bool out_vec2_ok =
             ((reinterpret_cast<uintptr_t>(out) & 3u) == 0u) && ((N & 1) == 0);
+
+        // Warp-coalesced 128B cache-line scatter-add fast path:
+        // Transposes 8 rows x 64 cols (32 bf162s) in registers via 3-stage shfl_xor
+        // so all 32 lanes issue 1 coalesced 128B red.add.bf16x2 per destination token row
+        // (8x fewer L2 atomic cache-line transactions, 100% sector utilization, 0 SMEM).
+        if constexpr (kNBlksPerWarp == 8) {
+            if (out_vec2_ok && w_groups <= 1 && (n_warp_base + 64 <= N)) {
+                const int col_lane = n_warp_base + (lane << 1);
+                const bool b0 = (g & 1) != 0;
+                const bool b1 = (g & 2) != 0;
+                const bool b2 = (g & 4) != 0;
+
+                auto emit_coalesced_8rows = [&](int dst, float sc, int m_i, int hi) {
+                    if (!__any_sync(0xffffffffu, dst >= 0)) {
+                        return;
+                    }
+                    uint32_t v[8];
+                    #pragma unroll
+                    for (int nb = 0; nb < 8; ++nb) {
+                        const __nv_bfloat162 pair = __float22bfloat162_rn(
+                            make_float2(acc[m_i][nb][hi] * sc, acc[m_i][nb][hi + 1] * sc));
+                        v[nb] = *reinterpret_cast<const uint32_t*>(&pair);
+                    }
+                    #pragma unroll
+                    for (int k = 0; k < 8; k += 2) {
+                        const uint32_t send = b0 ? v[k] : v[k + 1];
+                        const uint32_t recv = __shfl_xor_sync(0xffffffffu, send, 4);
+                        if (b0) v[k] = recv;
+                        else v[k + 1] = recv;
+                    }
+                    #pragma unroll
+                    for (int k = 0; k < 8; k += 4) {
+                        #pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            const uint32_t send = b1 ? v[k + j] : v[k + j + 2];
+                            const uint32_t recv = __shfl_xor_sync(0xffffffffu, send, 8);
+                            if (b1) v[k + j] = recv;
+                            else v[k + j + 2] = recv;
+                        }
+                    }
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t send = b2 ? v[k] : v[k + 4];
+                        const uint32_t recv = __shfl_xor_sync(0xffffffffu, send, 16);
+                        if (b2) v[k] = recv;
+                        else v[k + 4] = recv;
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int dst_r = __shfl_sync(0xffffffffu, dst, r << 2);
+                        if (dst_r >= 0) {
+                            red_add_bf162_u32(
+                                out + static_cast<int64_t>(dst_r) * N + col_lane, v[r]);
+                        }
+                    }
+                };
+
+                #pragma unroll
+                for (int m_i = 0; m_i < kMPerWarp; ++m_i) {
+                    if (m_i >= m_per_warp_lim) {
+                        break;
+                    }
+                    const int r0 = m0 + m_i * 16 + g;
+                    const int r1 = r0 + 8;
+                    const int gr0 = row_base + r0;
+                    const int gr1 = row_base + r1;
+                    const int dst0 = (r0 < m_valid) ? token_ids[gr0] : -1;
+                    const int dst1 = (r1 < m_valid) ? token_ids[gr1] : -1;
+                    const float s0 =
+                        (dst0 >= 0)
+                            ? ((a_gs != nullptr ? a_gs[gr0] : 1.0f) *
+                               (routing_weights != nullptr ? routing_weights[gr0] : 1.0f) *
+                               wg_single)
+                            : 0.0f;
+                    const float s1 =
+                        (dst1 >= 0)
+                            ? ((a_gs != nullptr ? a_gs[gr1] : 1.0f) *
+                               (routing_weights != nullptr ? routing_weights[gr1] : 1.0f) *
+                               wg_single)
+                            : 0.0f;
+                    emit_coalesced_8rows(dst0, s0, m_i, 0);
+                    emit_coalesced_8rows(dst1, s1, m_i, 2);
+                }
+                return;
+            }
+        }
 
         auto emit_rows = [&](auto vec2_fast_tag) {
             constexpr bool kVec2Fast = decltype(vec2_fast_tag)::value;
