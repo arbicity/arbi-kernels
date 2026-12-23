@@ -55,20 +55,67 @@ struct Row {
     struct LeadZero {};
     __device__ __forceinline__ Row(const uint32_t* __restrict__ tile_u32, int row, LeadZero) { load<false>(tile_u32, row); }
 
+    // Precomputed base-pointer addressing for K-loops where row (dec_sub / dec_sub+8) is loop-invariant:
+    // base = tile_u32 + ((row * 8 * R_BITS - kLead) >> 5), shift = (row * 8 * R_BITS - kLead) & 31.
+    // Plain C++ shared loads allow ptxas to vectorize (LDS.64) and schedule freely while eliminating
+    // per-iteration row*8*R_BITS and min() IMADs.
+    struct SmemR0 {};
+    struct SmemR1 {};
+    __device__ __forceinline__ Row(const uint32_t* __restrict__ base, uint32_t shift, bool is_row0, SmemR0)
+    {
+        uint32_t lo = (kLead > 0 && is_row0) ? 0u : base[0];
+        #pragma unroll
+        for (int i = 0; i < kWords; ++i) {
+            const uint32_t hi = base[1 + i];
+            bits[i] = __funnelshift_r(lo, hi, shift);
+            lo = hi;
+        }
+    }
+    __device__ __forceinline__ Row(const uint32_t* __restrict__ base, uint32_t shift, bool last_in, SmemR1)
+    {
+        uint32_t lo = base[0];
+        load_ptr_r1_step<0>(base, shift, last_in, lo);
+    }
+
   private:
+    template <int I>
+    __device__ __forceinline__ void load_ptr_r1_step(
+        const uint32_t* __restrict__ base, uint32_t shift, bool last_in, uint32_t lo)
+    {
+        if constexpr (I < kWords) {
+            uint32_t hi;
+            if constexpr (I + 1 < kWords) {
+                hi = base[1 + I];
+            } else {
+                hi = last_in ? base[1 + I] : 0u;
+            }
+            bits[I] = __funnelshift_r(lo, hi, shift);
+            load_ptr_r1_step<I + 1>(base, shift, last_in, hi);
+        }
+    }
     template <bool WRAP>
     __device__ __forceinline__ void load(const uint32_t* __restrict__ tile_u32, int row)
     {
         const int bit = row * 8 * R_BITS - kLead;
         const int w = bit >> 5;
         const uint32_t shift = static_cast<uint32_t>(bit) & 31u;
-        uint32_t lo = (w < 0) ? (WRAP ? tile_u32[w + 4 * R_BITS] : 0u) : tile_u32[w];
-        #pragma unroll
-        for (int i = 0; i < kWords; ++i) {
+        const uint32_t* base = tile_u32 + w;
+        uint32_t lo = (w < 0) ? (WRAP ? tile_u32[w + 4 * R_BITS] : 0u) : base[0];
+        load_step<0>(base, w, shift, lo);
+    }
+    template <int I>
+    __device__ __forceinline__ void load_step(const uint32_t* __restrict__ base, int w, uint32_t shift, uint32_t lo)
+    {
+        if constexpr (I < kWords) {
             // Only the last word can lie past the tile, and then none of its bits are in a window.
-            const uint32_t hi = tile_u32[min(w + 1 + i, 4 * R_BITS - 1)];
-            bits[i] = __funnelshift_r(lo, hi, shift);
-            lo = hi;
+            uint32_t hi;
+            if constexpr (I + 1 < kWords) {
+                hi = base[1 + I];
+            } else {
+                hi = (w + kWords < 4 * R_BITS) ? base[kWords] : 0u;
+            }
+            bits[I] = __funnelshift_r(lo, hi, shift);
+            load_step<I + 1>(base, w, shift, hi);
         }
     }
 
