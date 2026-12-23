@@ -2,9 +2,7 @@
 # Copyright 2026 Arbi City (Dmitri Evseev <dmitri.evseev@arbi.city>)
 """GPU parity tests for cross-format CUDA ops in ``torch.ops.arbi_kernels``:
 
-- GGUF: ``gguf_q8_0_dense_decode``, ``gguf_q4_k_dense_decode``, ``gguf_q6_k_dense_decode``
 - AWQ / GPTQ: ``awq_int4_dense_decode``, ``gptq_int4_dense_decode``
-- FP4 / FP8: ``nvfp4_dense_decode``, ``mxfp8_dense_decode``
 - EXL3 MoE prefill: ``arbi_moe_prefill`` (whole-rate K=4 mcg/mul1, half-rate H=5 mul1)
 """
 
@@ -29,7 +27,6 @@ _K_IDX = np.array(
     [2 * (t & 3) + (p & 1) + 8 * ((p >> 1) & 1) for t in range(32) for p in range(8)],
     dtype=np.int64,
 )
-_NVFP4_POS_NIB = [1, 3, 0, 2, 5, 7, 4, 6]
 _E2M1_MAG = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32)
 
 
@@ -48,15 +45,6 @@ def _tiles_to_lane_order(w_nk: np.ndarray) -> np.ndarray:
     return t[:, :, _N_IDX, _K_IDX].reshape(k_dim // 16, n_dim // 16, 32, 8)
 
 
-def _pack_q8_0_tiles(q_i8: np.ndarray) -> np.ndarray:
-    """Pack [N, K] int8 into K-major GgufPolicy<Q8_0> uint32 tiles [K//16, N//16, 64]."""
-    biased = (q_i8.astype(np.int32) + 128).astype(np.uint32)
-    lp = _tiles_to_lane_order(biased)  # [Kt, Nt, 32, 8]
-    w0 = (lp[..., 0] << 24) | (lp[..., 1] << 16) | (lp[..., 2] << 8) | lp[..., 3]
-    w1 = (lp[..., 4] << 24) | (lp[..., 5] << 16) | (lp[..., 6] << 8) | lp[..., 7]
-    return np.stack([w0, w1], axis=-1).reshape(q_i8.shape[1] // 16, q_i8.shape[0] // 16, 64)
-
-
 def _pack_q4_k_tiles(q_u4: np.ndarray) -> np.ndarray:
     """Pack [N, K] uint4 [0..15] into K-major GgufPolicy<Q4_K> uint32 tiles [K//16, N//16, 32]."""
     lp = _tiles_to_lane_order(q_u4.astype(np.uint32))  # [Kt, Nt, 32, 8]
@@ -69,12 +57,9 @@ def _pack_q4_k_tiles(q_u4: np.ndarray) -> np.ndarray:
 def _pack_q6_k_tiles(q_u6: np.ndarray) -> np.ndarray:
     """Pack [N, K] uint6 [0..63] into K-major GgufPolicy<Q6_K> uint32 tiles [K//16, N//16, 48]."""
     lp = _tiles_to_lane_order(q_u6.astype(np.uint64))  # [Kt, Nt, 32, 8]
-    # Pack 2 consecutive lanes (96 bits = 3 uint32 words) MSB-first.
     lp2 = lp.reshape(lp.shape[0], lp.shape[1], 16, 16)
     hi = np.zeros(lp2.shape[:-1], dtype=np.uint64)
     lo = np.zeros(lp2.shape[:-1], dtype=np.uint64)
-    # 16 * 6 = 96 bits: first 10 values (60 bits) + top 4 bits of val 10 -> hi (64b),
-    # remaining 2 bits of val 10 + last 5 values (30 bits) -> lo (32b).
     for i in range(10):
         hi |= (lp2[..., i] & 0x3F) << (58 - 6 * i)
     hi |= (lp2[..., 10] >> 2) & 0xF
@@ -101,32 +86,6 @@ def _pack_sub_min_6b(sub_min_g_n: np.ndarray) -> np.ndarray:
     return out
 
 
-def _pack_lsb_u4_tiles(q_u4: np.ndarray) -> np.ndarray:
-    """Pack [N, K] uint4 into K-major LSB-first uint32 tiles [K//16, N//16, 32] (AWQ/GPTQ)."""
-    lp = _tiles_to_lane_order(q_u4.astype(np.uint32))
-    w = np.zeros(lp.shape[:-1], dtype=np.uint32)
-    for p in range(8):
-        w |= (lp[..., p] & 0xF) << (4 * p)
-    return w
-
-
-def _pack_nvfp4_tiles(codes_u4: np.ndarray) -> np.ndarray:
-    """Pack [N, K] 4-bit E2M1 codes into K-major NvFp4Policy uint32 tiles [K//16, N//16, 32]."""
-    lp = _tiles_to_lane_order(codes_u4.astype(np.uint32))
-    w = np.zeros(lp.shape[:-1], dtype=np.uint32)
-    for p in range(8):
-        w |= (lp[..., p] & 0xF) << (4 * _NVFP4_POS_NIB[p])
-    return w
-
-
-def _pack_mxfp8_tiles(bytes_u8: np.ndarray) -> np.ndarray:
-    """Pack [N, K] uint8 E4M3FN bytes into K-major MxFp8Policy uint32 tiles [K//16, N//16, 64]."""
-    lp = _tiles_to_lane_order(bytes_u8.astype(np.uint32))
-    w0 = lp[..., 0] | (lp[..., 1] << 8) | (lp[..., 2] << 16) | (lp[..., 3] << 24)
-    w1 = lp[..., 4] | (lp[..., 5] << 8) | (lp[..., 6] << 16) | (lp[..., 7] << 24)
-    return np.stack([w0, w1], axis=-1).reshape(bytes_u8.shape[1] // 16, bytes_u8.shape[0] // 16, 64)
-
-
 def _ue4m3_to_float_arr(b: np.ndarray) -> np.ndarray:
     exp = ((b >> 3) & 0xF).astype(np.int32)
     man = (b & 0x7).astype(np.float32)
@@ -149,110 +108,20 @@ def _e4m3fn_to_float_arr(b: np.ndarray) -> np.ndarray:
     return sign * np.where(exp == 0, sub, norm).astype(np.float32)
 
 
+def _pack_lsb_u4_tiles(q_u4: np.ndarray) -> np.ndarray:
+    """Pack [N, K] uint4 into K-major LSB-first uint32 tiles [K//16, N//16, 32] (AWQ/GPTQ)."""
+    lp = _tiles_to_lane_order(q_u4.astype(np.uint32))
+    w = np.zeros(lp.shape[:-1], dtype=np.uint32)
+    for p in range(8):
+        w |= (lp[..., p] & 0xF) << (4 * p)
+    return w
+
+
 def _require_ops():
     assert has_cuda_extension(), "Compiled arbi_kernels._C extension required"
     ops = get_cuda_ops()
     assert ops is not None
     return ops
-
-
-@pytest.mark.parametrize("m_rows", [1, 8, 32])
-def test_gguf_q8_0_dense_decode_gpu_parity(m_rows: int) -> None:
-    ops = _require_ops()
-    rng = np.random.default_rng(1000 + m_rows)
-    n_out, k_in = 512, 512
-    q_i8 = rng.integers(-127, 128, size=(n_out, k_in), dtype=np.int8)
-    d_f16 = (rng.uniform(0.005, 0.03, size=(k_in // 32, n_out))).astype(np.float16)
-    tiles = _pack_q8_0_tiles(q_i8)
-
-    x = torch.randn((m_rows, k_in), dtype=torch.bfloat16, device="cuda")
-    tiles_t = torch.from_numpy(tiles.view(np.int32)).cuda().contiguous()
-    d_t = torch.from_numpy(d_f16).cuda().contiguous()
-    ctr = torch.zeros((n_out // 128,), dtype=torch.int32, device="cuda")
-    out = torch.empty((m_rows, n_out), dtype=torch.bfloat16, device="cuda")
-
-    ops.gguf_q8_0_dense_decode(x, tiles_t, d_t, ctr, out, 0)
-    torch.cuda.synchronize()
-
-    w_ref = q_i8.astype(np.float32) * np.repeat(d_f16.astype(np.float32).T, 32, axis=1)
-    y_ref = F.linear(x.float(), torch.from_numpy(w_ref).cuda())
-    rel_l2, cos = _rel_l2_and_cos(out, y_ref)
-    assert rel_l2 < 0.025, f"Q8_0 M={m_rows}: rel_l2={rel_l2:.5f}"
-    assert cos > 0.9995, f"Q8_0 M={m_rows}: cos={cos:.6f}"
-
-
-@pytest.mark.parametrize("m_rows", [1, 8, 32])
-def test_gguf_q4_k_dense_decode_gpu_parity(m_rows: int) -> None:
-    ops = _require_ops()
-    rng = np.random.default_rng(1100 + m_rows)
-    n_out, k_in = 512, 512
-    q_u4 = rng.integers(0, 16, size=(n_out, k_in), dtype=np.uint8)
-    d_f16 = rng.uniform(0.005, 0.02, size=(k_in // 256, n_out)).astype(np.float16)
-    dmin_f16 = rng.uniform(0.005, 0.02, size=(k_in // 256, n_out)).astype(np.float16)
-    sub_scale = rng.integers(0, 64, size=(k_in // 32, n_out), dtype=np.uint8)
-    sub_min_vals = rng.integers(0, 64, size=(k_in // 32, n_out), dtype=np.uint8)
-    sub_min_packed = _pack_sub_min_6b(sub_min_vals)
-    tiles = _pack_q4_k_tiles(q_u4)
-
-    x = torch.randn((m_rows, k_in), dtype=torch.float16, device="cuda")
-    out = torch.empty((m_rows, n_out), dtype=torch.bfloat16, device="cuda")
-    ctr = torch.zeros((n_out // 128,), dtype=torch.int32, device="cuda")
-
-    ops.gguf_q4_k_dense_decode(
-        x,
-        torch.from_numpy(tiles.view(np.int32)).cuda().contiguous(),
-        torch.from_numpy(d_f16).cuda().contiguous(),
-        torch.from_numpy(dmin_f16).cuda().contiguous(),
-        torch.from_numpy(sub_scale).cuda().contiguous(),
-        torch.from_numpy(sub_min_packed).cuda().contiguous(),
-        ctr,
-        out,
-        0,
-    )
-    torch.cuda.synchronize()
-
-    d_exp = np.repeat(d_f16.astype(np.float32), 8, axis=0) * sub_scale.astype(np.float32)
-    dm_exp = np.repeat(dmin_f16.astype(np.float32), 8, axis=0) * sub_min_vals.astype(np.float32)
-    w_ref = q_u4.astype(np.float32) * np.repeat(d_exp.T, 32, axis=1) - np.repeat(
-        dm_exp.T, 32, axis=1
-    )
-    y_ref = F.linear(x.float(), torch.from_numpy(w_ref).cuda())
-    rel_l2, cos = _rel_l2_and_cos(out, y_ref)
-    assert rel_l2 < 0.01, f"Q4_K M={m_rows}: rel_l2={rel_l2:.5f}"
-    assert cos > 0.9999, f"Q4_K M={m_rows}: cos={cos:.6f}"
-
-
-@pytest.mark.parametrize("m_rows", [1, 8, 32])
-def test_gguf_q6_k_dense_decode_gpu_parity(m_rows: int) -> None:
-    ops = _require_ops()
-    rng = np.random.default_rng(1200 + m_rows)
-    n_out, k_in = 512, 512
-    q_u6 = rng.integers(0, 64, size=(n_out, k_in), dtype=np.uint8)
-    d_f16 = rng.uniform(0.005, 0.02, size=(k_in // 256, n_out)).astype(np.float16)
-    sub_scale = rng.integers(-64, 64, size=(k_in // 16, n_out), dtype=np.int8)
-    tiles = _pack_q6_k_tiles(q_u6)
-
-    x = torch.randn((m_rows, k_in), dtype=torch.float16, device="cuda")
-    out = torch.empty((m_rows, n_out), dtype=torch.bfloat16, device="cuda")
-    ctr = torch.zeros((n_out // 128,), dtype=torch.int32, device="cuda")
-
-    ops.gguf_q6_k_dense_decode(
-        x,
-        torch.from_numpy(tiles.view(np.int32)).cuda().contiguous(),
-        torch.from_numpy(d_f16).cuda().contiguous(),
-        torch.from_numpy(sub_scale).cuda().contiguous(),
-        ctr,
-        out,
-        0,
-    )
-    torch.cuda.synchronize()
-
-    sc = np.repeat(d_f16.astype(np.float32), 16, axis=0) * sub_scale.astype(np.float32)
-    w_ref = (q_u6.astype(np.float32) - 32.0) * np.repeat(sc.T, 16, axis=1)
-    y_ref = F.linear(x.float(), torch.from_numpy(w_ref).cuda())
-    rel_l2, cos = _rel_l2_and_cos(out, y_ref)
-    assert rel_l2 < 0.01, f"Q6_K M={m_rows}: rel_l2={rel_l2:.5f}"
-    assert cos > 0.9999, f"Q6_K M={m_rows}: cos={cos:.6f}"
 
 
 @pytest.mark.parametrize("group_size", [32, 128])
@@ -342,79 +211,6 @@ def test_gptq_int4_dense_decode_gpu_parity(group_size: int, v1_zero: bool) -> No
     rel_l2, cos = _rel_l2_and_cos(out, y_ref)
     assert rel_l2 < 0.01, f"GPTQ G={group_size} v1={v1_zero}: rel_l2={rel_l2:.5f}"
     assert cos > 0.9999, f"GPTQ G={group_size} v1={v1_zero}: cos={cos:.6f}"
-
-
-@pytest.mark.parametrize("m_rows", [1, 8, 32])
-def test_nvfp4_dense_decode_gpu_parity(m_rows: int) -> None:
-    ops = _require_ops()
-    rng = np.random.default_rng(1500 + m_rows)
-    n_out, k_in = 512, 512
-    codes = rng.integers(0, 16, size=(n_out, k_in), dtype=np.uint8)
-    # Valid finite UE4M3 scales (avoid 0x7F NaN and 0x80+ high bit).
-    # Layout [K//16, N//16, 16] where byte (2*g) is col g and byte (2*g+1) is col g+8.
-    sc_col = rng.integers(0x10, 0x58, size=(k_in // 16, n_out // 16, 16), dtype=np.uint8)
-    sc_packed = np.zeros_like(sc_col)
-    for g in range(8):
-        sc_packed[:, :, 2 * g] = sc_col[:, :, g]
-        sc_packed[:, :, 2 * g + 1] = sc_col[:, :, g + 8]
-    global_scale = np.array([0.375], dtype=np.float32)
-    tiles = _pack_nvfp4_tiles(codes)
-
-    x = torch.randn((m_rows, k_in), dtype=torch.float16, device="cuda")
-    out = torch.empty((m_rows, n_out), dtype=torch.bfloat16, device="cuda")
-    ctr = torch.zeros((n_out // 128,), dtype=torch.int32, device="cuda")
-
-    ops.nvfp4_dense_decode(
-        x,
-        torch.from_numpy(tiles.view(np.int32)).cuda().contiguous(),
-        torch.from_numpy(sc_packed).cuda().contiguous(),
-        torch.from_numpy(global_scale).cuda().contiguous(),
-        ctr,
-        out,
-        0,
-    )
-    torch.cuda.synchronize()
-
-    # Reconstruct [N, K] reference: sc_col is [Kt, Nt, 16] -> [Nt, 16, Kt, 1] -> [N, K].
-    sc_f = _ue4m3_to_float_arr(sc_col).transpose(1, 2, 0).reshape(n_out, k_in // 16)
-    w_ref = _e2m1_to_float_arr(codes) * np.repeat(sc_f, 16, axis=1) * float(global_scale[0])
-    y_ref = F.linear(x.float(), torch.from_numpy(w_ref).cuda())
-    rel_l2, cos = _rel_l2_and_cos(out, y_ref)
-    assert rel_l2 < 0.01, f"NVFP4 M={m_rows}: rel_l2={rel_l2:.5f}"
-    assert cos > 0.9999, f"NVFP4 M={m_rows}: cos={cos:.6f}"
-
-
-@pytest.mark.parametrize("m_rows", [1, 8, 32])
-def test_mxfp8_dense_decode_gpu_parity(m_rows: int) -> None:
-    ops = _require_ops()
-    rng = np.random.default_rng(1600 + m_rows)
-    n_out, k_in = 512, 512
-    # Finite E4M3FN bytes (exclude 0x7F and 0xFF NaNs).
-    raw = rng.integers(0, 256, size=(n_out, k_in), dtype=np.uint8)
-    raw = np.where((raw & 0x7F) == 0x7F, raw ^ 0x01, raw).astype(np.uint8)
-    e8m0 = rng.integers(120, 134, size=(k_in // 32, n_out), dtype=np.uint8)
-    tiles = _pack_mxfp8_tiles(raw)
-
-    x = torch.randn((m_rows, k_in), dtype=torch.float16, device="cuda")
-    out = torch.empty((m_rows, n_out), dtype=torch.bfloat16, device="cuda")
-    ctr = torch.zeros((n_out // 128,), dtype=torch.int32, device="cuda")
-
-    ops.mxfp8_dense_decode(
-        x,
-        torch.from_numpy(tiles.view(np.int32)).cuda().contiguous(),
-        torch.from_numpy(e8m0).cuda().contiguous(),
-        ctr,
-        out,
-        0,
-    )
-    torch.cuda.synchronize()
-
-    sc_f = np.ldexp(np.ones_like(e8m0, dtype=np.float32), e8m0.astype(np.int32) - 127)
-    w_ref = _e4m3fn_to_float_arr(raw) * np.repeat(sc_f.T, 32, axis=1)
-    y_ref = F.linear(x.float(), torch.from_numpy(w_ref).cuda())
-    rel_l2, cos = _rel_l2_and_cos(out, y_ref)
-    assert rel_l2 < 0.01, f"MXFP8 M={m_rows}: rel_l2={rel_l2:.5f}"
-    assert cos > 0.9999, f"MXFP8 M={m_rows}: cos={cos:.6f}"
 
 
 def _exl3_ref_dequant_mul1_or_mcg(

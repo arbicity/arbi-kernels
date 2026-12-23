@@ -2,12 +2,9 @@
 // Copyright 2026 Arbi City (Dmitri Evseev <dmitri.evseev@arbi.city>)
 //
 // PyTorch CUDA op registrations for FP16-operand `WeightFormat` dense decode engines:
-//   - torch.ops.arbi_kernels.gguf_q4_k_dense_decode
-//   - torch.ops.arbi_kernels.gguf_q6_k_dense_decode
 //   - torch.ops.arbi_kernels.awq_int4_dense_decode
 //   - torch.ops.arbi_kernels.gptq_int4_dense_decode
-//   - torch.ops.arbi_kernels.nvfp4_dense_decode
-//   - torch.ops.arbi_kernels.mxfp8_dense_decode
+//   - torch.ops.arbi_kernels.int4_ring_w4a16_decode
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -21,8 +18,6 @@
 
 #include "dense/int4_ring_w4a16.cuh"
 #include "dense/wf_fp16_dense_decode.cuh"
-#include "format/fp4_fp8_policy.cuh"
-#include "format/gguf_policy.cuh"
 #include "format/int4_group_policy.cuh"
 
 namespace arbi_kernels::dense_fp16 {
@@ -145,58 +140,6 @@ Fp16DecodeCall make_call(const char* name, const at::Tensor& X, const at::Tensor
                           at::cuda::getCurrentCUDAStream().stream()};
 }
 
-void gguf_q4_k_dense_decode(at::Tensor X, at::Tensor tiles, at::Tensor d, at::Tensor dmin,
-                            at::Tensor sub_scale, at::Tensor sub_min, at::Tensor ctr, at::Tensor C,
-                            int64_t force_splits) {
-    const at::cuda::OptionalCUDAGuard guard(X.device());
-    int size_k = 0, size_n = 0;
-    const auto k = make_call("gguf_q4_k_dense_decode", X, tiles, ctr, C,
-                             GgufPolicy<Q4_K>::kTileWords, force_splits, size_k, size_n, 256);
-    TORCH_CHECK(size_k % 256 == 0, "gguf_q4_k_dense_decode: K must be a multiple of 256");
-    TORCH_CHECK(d.scalar_type() == at::kHalf && d.is_contiguous() &&
-                    d.numel() == static_cast<int64_t>(size_k / 256) * size_n,
-                "gguf_q4_k_dense_decode: d must be contiguous fp16 [K/256, N]");
-    TORCH_CHECK(dmin.scalar_type() == at::kHalf && dmin.is_contiguous() &&
-                    dmin.numel() == static_cast<int64_t>(size_k / 256) * size_n,
-                "gguf_q4_k_dense_decode: dmin must be contiguous fp16 [K/256, N]");
-    TORCH_CHECK(sub_scale.scalar_type() == at::kByte && sub_scale.is_contiguous() &&
-                    sub_scale.numel() == static_cast<int64_t>(size_k / 32) * size_n,
-                "gguf_q4_k_dense_decode: sub_scale must be contiguous uint8 [K/32, N]");
-    TORCH_CHECK(sub_min.scalar_type() == at::kByte && sub_min.is_contiguous() &&
-                    sub_min.numel() == static_cast<int64_t>(size_k / 32) * (size_n * 6 / 8),
-                "gguf_q4_k_dense_decode: sub_min must be contiguous uint8 [K/32, N*6/8]");
-    const GgufPlanes pl{reinterpret_cast<const uint32_t*>(tiles.data_ptr()),
-                        reinterpret_cast<const __half*>(d.data_ptr()),
-                        sub_scale.data_ptr<uint8_t>(),
-                        reinterpret_cast<const __half*>(dmin.data_ptr()),
-                        sub_min.data_ptr<uint8_t>(),
-                        size_n};
-    launch<GgufPolicy<Q4_K>>(pl, k);
-}
-
-void gguf_q6_k_dense_decode(at::Tensor X, at::Tensor tiles, at::Tensor d, at::Tensor sub_scale,
-                            at::Tensor ctr, at::Tensor C, int64_t force_splits) {
-    const at::cuda::OptionalCUDAGuard guard(X.device());
-    int size_k = 0, size_n = 0;
-    const auto k = make_call("gguf_q6_k_dense_decode", X, tiles, ctr, C,
-                             GgufPolicy<Q6_K>::kTileWords, force_splits, size_k, size_n, 256);
-    TORCH_CHECK(size_k % 256 == 0, "gguf_q6_k_dense_decode: K must be a multiple of 256");
-    TORCH_CHECK(d.scalar_type() == at::kHalf && d.is_contiguous() &&
-                    d.numel() == static_cast<int64_t>(size_k / 256) * size_n,
-                "gguf_q6_k_dense_decode: d must be contiguous fp16 [K/256, N]");
-    TORCH_CHECK((sub_scale.scalar_type() == at::kChar || sub_scale.scalar_type() == at::kByte) &&
-                    sub_scale.is_contiguous() &&
-                    sub_scale.numel() == static_cast<int64_t>(size_k / 16) * size_n,
-                "gguf_q6_k_dense_decode: sub_scale must be contiguous int8/uint8 [K/16, N]");
-    const GgufPlanes pl{reinterpret_cast<const uint32_t*>(tiles.data_ptr()),
-                        reinterpret_cast<const __half*>(d.data_ptr()),
-                        reinterpret_cast<const uint8_t*>(sub_scale.data_ptr()),
-                        nullptr,
-                        nullptr,
-                        size_n};
-    launch<GgufPolicy<Q6_K>>(pl, k);
-}
-
 void awq_int4_dense_decode(at::Tensor X, at::Tensor tiles, at::Tensor scales,
                            const c10::optional<at::Tensor>& qzeros, at::Tensor ctr, at::Tensor C,
                            int64_t group_size, int64_t force_splits) {
@@ -257,39 +200,6 @@ void gptq_int4_dense_decode(at::Tensor X, at::Tensor tiles, at::Tensor scales,
         if (group_size == 64) return launch<GptqInt4Policy<64, false>>(pl, k);
         return launch<GptqInt4Policy<128, false>>(pl, k);
     }
-}
-
-void nvfp4_dense_decode(at::Tensor X, at::Tensor tiles, at::Tensor scales, at::Tensor global_scale,
-                        at::Tensor ctr, at::Tensor C, int64_t force_splits) {
-    const at::cuda::OptionalCUDAGuard guard(X.device());
-    int size_k = 0, size_n = 0;
-    const auto k = make_call("nvfp4_dense_decode", X, tiles, ctr, C, NvFp4Policy::kTileWords,
-                             force_splits, size_k, size_n);
-    const int64_t want_sc =
-        static_cast<int64_t>(size_k / 16) * (size_n / 16) * NvFp4Policy::kMetaTileBytes;
-    TORCH_CHECK(scales.is_contiguous() && static_cast<int64_t>(scales.nbytes()) == want_sc,
-                "nvfp4_dense_decode: scales must be contiguous [K/16, N/16, 16] uint8");
-    TORCH_CHECK(global_scale.scalar_type() == at::kFloat && global_scale.is_contiguous() &&
-                    global_scale.numel() >= 1,
-                "nvfp4_dense_decode: global_scale must be contiguous fp32 scalar tensor");
-    const NvFp4Planes pl{reinterpret_cast<const uint32_t*>(tiles.data_ptr()),
-                         reinterpret_cast<const uint16_t*>(scales.data_ptr()),
-                         global_scale.data_ptr<float>(), size_n / 16};
-    launch<NvFp4Policy>(pl, k);
-}
-
-void mxfp8_dense_decode(at::Tensor X, at::Tensor tiles, at::Tensor scales, at::Tensor ctr,
-                        at::Tensor C, int64_t force_splits) {
-    const at::cuda::OptionalCUDAGuard guard(X.device());
-    int size_k = 0, size_n = 0;
-    const auto k = make_call("mxfp8_dense_decode", X, tiles, ctr, C, MxFp8Policy::kTileWords,
-                             force_splits, size_k, size_n);
-    TORCH_CHECK(scales.scalar_type() == at::kByte && scales.is_contiguous() &&
-                    scales.numel() == static_cast<int64_t>(size_k / 32) * size_n,
-                "mxfp8_dense_decode: scales must be contiguous uint8 [K/32, N]");
-    const MxFp8Planes pl{reinterpret_cast<const uint32_t*>(tiles.data_ptr()),
-                         scales.data_ptr<uint8_t>(), size_n};
-    launch<MxFp8Policy>(pl, k);
 }
 
 struct Int4RingStreamkWs {
@@ -471,31 +381,17 @@ at::Tensor int4_ring_w4a16_decode_meta(at::Tensor x, at::Tensor w_ring, at::Tens
     return at::empty({x.size(0), N}, x.options());
 }
 
-void gguf_q4_k_dense_decode_meta(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
-                                 at::Tensor, at::Tensor, at::Tensor, int64_t) {}
-void gguf_q6_k_dense_decode_meta(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
-                                 at::Tensor, int64_t) {}
 void awq_int4_dense_decode_meta(at::Tensor, at::Tensor, at::Tensor,
                                 const c10::optional<at::Tensor>&, at::Tensor, at::Tensor, int64_t,
                                 int64_t) {}
 void gptq_int4_dense_decode_meta(at::Tensor, at::Tensor, at::Tensor,
                                  const c10::optional<at::Tensor>&, at::Tensor, at::Tensor, int64_t,
                                  bool, int64_t) {}
-void nvfp4_dense_decode_meta(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
-                             int64_t) {}
-void mxfp8_dense_decode_meta(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, int64_t) {}
 
 }  // namespace
 }  // namespace arbi_kernels::dense_fp16
 
 TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
-    m.def(
-        "gguf_q4_k_dense_decode(Tensor X, Tensor tiles, Tensor d, Tensor dmin, "
-        "Tensor sub_scale, Tensor sub_min, Tensor(a!) ctr, Tensor(b!) C, "
-        "int force_splits=0) -> ()");
-    m.def(
-        "gguf_q6_k_dense_decode(Tensor X, Tensor tiles, Tensor d, Tensor sub_scale, "
-        "Tensor(a!) ctr, Tensor(b!) C, int force_splits=0) -> ()");
     m.def(
         "awq_int4_dense_decode(Tensor X, Tensor tiles, Tensor scales, Tensor? qzeros, "
         "Tensor(a!) ctr, Tensor(b!) C, int group_size=128, int force_splits=0) -> ()");
@@ -504,32 +400,18 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m) {
         "Tensor(a!) ctr, Tensor(b!) C, int group_size=128, bool v1_zero=True, "
         "int force_splits=0) -> ()");
     m.def(
-        "nvfp4_dense_decode(Tensor X, Tensor tiles, Tensor scales, Tensor global_scale, "
-        "Tensor(a!) ctr, Tensor(b!) C, int force_splits=0) -> ()");
-    m.def(
-        "mxfp8_dense_decode(Tensor X, Tensor tiles, Tensor scales, "
-        "Tensor(a!) ctr, Tensor(b!) C, int force_splits=0) -> ()");
-    m.def(
         "int4_ring_w4a16_decode(Tensor x, Tensor w_ring, Tensor w_so, "
         "int group_size=128, int n_out=-1, Tensor? out=None) -> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m) {
-    m.impl("gguf_q4_k_dense_decode", &arbi_kernels::dense_fp16::gguf_q4_k_dense_decode);
-    m.impl("gguf_q6_k_dense_decode", &arbi_kernels::dense_fp16::gguf_q6_k_dense_decode);
     m.impl("awq_int4_dense_decode", &arbi_kernels::dense_fp16::awq_int4_dense_decode);
     m.impl("gptq_int4_dense_decode", &arbi_kernels::dense_fp16::gptq_int4_dense_decode);
-    m.impl("nvfp4_dense_decode", &arbi_kernels::dense_fp16::nvfp4_dense_decode);
-    m.impl("mxfp8_dense_decode", &arbi_kernels::dense_fp16::mxfp8_dense_decode);
     m.impl("int4_ring_w4a16_decode", &arbi_kernels::dense_fp16::int4_ring_w4a16_decode);
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m) {
-    m.impl("gguf_q4_k_dense_decode", &arbi_kernels::dense_fp16::gguf_q4_k_dense_decode_meta);
-    m.impl("gguf_q6_k_dense_decode", &arbi_kernels::dense_fp16::gguf_q6_k_dense_decode_meta);
     m.impl("awq_int4_dense_decode", &arbi_kernels::dense_fp16::awq_int4_dense_decode_meta);
     m.impl("gptq_int4_dense_decode", &arbi_kernels::dense_fp16::gptq_int4_dense_decode_meta);
-    m.impl("nvfp4_dense_decode", &arbi_kernels::dense_fp16::nvfp4_dense_decode_meta);
-    m.impl("mxfp8_dense_decode", &arbi_kernels::dense_fp16::mxfp8_dense_decode_meta);
     m.impl("int4_ring_w4a16_decode", &arbi_kernels::dense_fp16::int4_ring_w4a16_decode_meta);
 }
