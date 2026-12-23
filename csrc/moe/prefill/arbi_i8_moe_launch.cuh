@@ -90,6 +90,23 @@ __device__ __forceinline__ void arbi_i8_walk_divmod(int x, int d, float inv, int
     else if (r >= d) { ++q; r -= d; }
 }
 
+#include "arbi_i8_moe_tma_sm120.cuh"
+
+static inline int arbi_i8_device_cc_major()
+{
+    static thread_local int dev_cached = -1;
+    static thread_local int major_cached = 0;
+    int dev = 0;
+    AT_CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev != dev_cached)
+    {
+        AT_CUDA_CHECK(
+            cudaDeviceGetAttribute(&major_cached, cudaDevAttrComputeCapabilityMajor, dev));
+        dev_cached = dev;
+    }
+    return major_cached;
+}
+
 //: THE BALANCED WALK'S ITEM -> TILE, shared by the one-expert and the grouped
 //: launches: item `w` of `seg.items` is slice / projection `z` (fastest) of
 //: tile `u`, numbered in raster bands of `seg.band` m-tiles, m fastest inside
@@ -498,6 +515,43 @@ static inline int arbi_i8_moe_walk(I8MoeSeg& seg, int n_tiles, int n_proj, int r
         constexpr bool _SP = decltype(_sp)::value;                                            \
         constexpr bool _ONE = decltype(_one)::value;                                          \
         constexpr int _WALK = decltype(_walk)::value;                                         \
+        if constexpr (is_arbi_trellis_cb(CBI) && !_ONE && !_SP && (TM) == 128 &&              \
+                      (TN) == 128 && (TK) == 128 && (WM_) == 1 && (WN_) == 8 && (GS) &&       \
+                      (GW) == 128 && (BA) == 2)                                               \
+        {                                                                                     \
+            if (!probe && arbi_i8_device_cc_major() >= 12)                                    \
+            {                                                                                 \
+                constexpr int _TMA_R = i8_rate_code(BI);                                      \
+                constexpr int _TMA_ST = (_TMA_R <= 8) ? 2 : 3;                                \
+                constexpr int _TMA_MINB = (_TMA_R <= 8) ? 2 : 1;                              \
+                constexpr int _tma_smem =                                                     \
+                    arbi_i8_tma::tma_sm120_smem_bytes<_TMA_R, _TMA_ST>();                     \
+                I8MoeSeg _seg = seg;                                                          \
+                if (_seg.walk < 0) _seg.walk = 1;                                             \
+                if (_seg.walk != 0)                                                           \
+                {                                                                             \
+                    auto _kt = arbi_i8_tma::arbi_i8_moe_tma_sm120_kernel<_TMA_R, _TMA_ST,     \
+                                                                         _TMA_MINB, 1>;       \
+                    const int _tw = arbi_i8_moe_set_smem((const void*) _kt, _tma_smem, 256);  \
+                    const int _grid = arbi_i8_moe_walk(_seg, N / 128, n_proj, _tw);           \
+                    ARBI_PDL_LAUNCH(_kt, dim3((unsigned) _grid, 1, 1), dim3(256u),            \
+                                    (size_t) _tma_smem, stream, _seg, M, K, N, ldc, w_scale,  \
+                                    a_ld);                                                    \
+                    return;                                                                   \
+                }                                                                             \
+                else                                                                          \
+                {                                                                             \
+                    auto _kt = arbi_i8_tma::arbi_i8_moe_tma_sm120_kernel<_TMA_R, _TMA_ST,     \
+                                                                         _TMA_MINB, 0>;       \
+                    const int _tw = arbi_i8_moe_set_smem((const void*) _kt, _tma_smem, 256);  \
+                    const int _grid = arbi_i8_moe_walk(_seg, N / 128, n_proj, _tw);           \
+                    ARBI_PDL_LAUNCH(_kt, dim3((unsigned) _grid, 1, (unsigned) n_proj),        \
+                                    dim3(256u), (size_t) _tma_smem, stream, _seg, M, K, N,    \
+                                    ldc, w_scale, a_ld);                                      \
+                    return;                                                                   \
+                }                                                                             \
+            }                                                                                 \
+        }                                                                                     \
         constexpr bool _MB = _SP && (TM) >= 64;                                               \
         constexpr int _STAGE_BYTES = (TM * TK) * (_SP ? 2 : 1) +                              \
                                      ((TK / 16) * (TN / 16) * (4 * tile_words<BI, CBI>())) +  \
