@@ -67,9 +67,11 @@ _EXTENSION_SOURCES: tuple[str, ...] = (
     "csrc/moe/exl3_moe_prefill_h5.cu",
     "csrc/moe/exl3_moe_prefill_h7.cu",
     # Engine 5: Blackwell NVFP4 / MXFP4 / MXFP8 MoE (TMA prefill + W4A16/W8A16 decode)
+    #           + Pre-Blackwell (sm_80/86/89/90) full-rate IMMA NVFP4 MoE prefill
     "csrc/moe/nvfp4/nvfp4_moe_tma.cu",
     "csrc/moe/nvfp4/nvfp4_moe_tma_t2.cu",
     "csrc/moe/nvfp4/nvfp4_moe_prefill_bind.cu",
+    "csrc/moe/nvfp4/nvfp4_imma_moe_bind.cu",
     "csrc/moe/nvfp4/fused_quant_bind.cu",
     "csrc/moe/nvfp4/nvfp4_w4a16_moe_bind.cu",
     "csrc/moe/nvfp4/mxfp8_w8a16_moe_bind.cu",

@@ -620,6 +620,104 @@ def test_nvfp4_moe_prefill_two_term_tma_parity(tile_m: int) -> None:
     )
 
 
+@pytest.mark.parametrize("tile_m", [32, 64])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+def test_nvfp4_moe_prefill_imma_parity(tile_m: int, out_dtype: torch.dtype) -> None:
+    """Verify full-rate IMMA (m16n8k32.s8->s32) NVFP4 MoE prefill parity on sm_80+."""
+    ops = _require_ops()
+    assert hasattr(ops, "nvfp4_imma_moe_gemm"), "nvfp4_imma_moe_gemm op missing"
+    from arbi_kernels.moe import _nvfp4_moe_prefill_imma, nvfp4_moe_prefill
+
+    dev = torch.device("cuda")
+    rng = np.random.default_rng(3495 + tile_m + (1 if out_dtype == torch.float16 else 0))
+    n_exp, top_k, m_tokens, hidden, inter = 8, 2, 128, 512, 256
+
+    w13_code = rng.integers(0, 256, size=(n_exp, 2 * inter, hidden // 2), dtype=np.uint8)
+    w13_scale = rng.integers(0x24, 0x40, size=(n_exp, 2 * inter, hidden // 16), dtype=np.uint8)
+    w13_gs = rng.uniform(0.05, 0.25, size=(n_exp, 2)).astype(np.float32)
+
+    w2_code = rng.integers(0, 256, size=(n_exp, hidden, inter // 2), dtype=np.uint8)
+    w2_scale = rng.integers(0x24, 0x40, size=(n_exp, hidden, inter // 16), dtype=np.uint8)
+    w2_gs = rng.uniform(0.05, 0.25, size=(n_exp, 1)).astype(np.float32)
+
+    g = torch.Generator(device="cpu").manual_seed(3499 + tile_m)
+    x = torch.randn((m_tokens, hidden), dtype=out_dtype, generator=g).to(dev)
+    topk_ids = torch.stack(
+        [
+            torch.arange(m_tokens, dtype=torch.int32) % n_exp,
+            (torch.arange(m_tokens, dtype=torch.int32) * 3 + 1) % n_exp,
+        ],
+        dim=1,
+    ).to(dev)
+    raw_w = torch.rand((m_tokens, top_k), generator=g) + 0.1
+    weights = (raw_w / raw_w.sum(dim=1, keepdim=True)).to(torch.float32).to(dev)
+    shared = torch.randn((m_tokens, hidden), dtype=out_dtype, generator=g).to(dev) * 0.1
+
+    w13_c_t = torch.from_numpy(w13_code).to(dev)
+    w13_s_t = torch.from_numpy(w13_scale).to(dev)
+    w13_g_t = torch.from_numpy(w13_gs).to(dev)
+    w2_c_t = torch.from_numpy(w2_code).to(dev)
+    w2_s_t = torch.from_numpy(w2_scale).to(dev)
+    w2_g_t = torch.from_numpy(w2_gs).to(dev)
+
+    cc = torch.cuda.get_device_capability()
+    if cc[0] < 12:
+        y_imma = nvfp4_moe_prefill(
+            x,
+            weights,
+            topk_ids,
+            w13_c_t,
+            w13_s_t,
+            w13_g_t,
+            w2_c_t,
+            w2_s_t,
+            w2_g_t,
+            shared=shared,
+            tile_m=tile_m,
+        )
+    else:
+        y_imma = _nvfp4_moe_prefill_imma(
+            ops,
+            x,
+            weights,
+            topk_ids,
+            w13_c_t,
+            w13_s_t,
+            w13_g_t,
+            w2_c_t,
+            w2_s_t,
+            w2_g_t,
+            shared=shared,
+            softcap=None,
+            tile_m=tile_m,
+        )
+    torch.cuda.synchronize()
+    assert y_imma.dtype == out_dtype
+    assert torch.isfinite(y_imma).all()
+
+    w13_g_ref = _dequant_nvfp4_3d(w13_code[:, :inter], w13_scale[:, :inter], w13_gs[:, :1])
+    w13_u_ref = _dequant_nvfp4_3d(w13_code[:, inter:], w13_scale[:, inter:], w13_gs[:, 1:])
+    w13_ref = torch.from_numpy(np.concatenate([w13_g_ref, w13_u_ref], axis=1)).to(dev)
+    w2_ref = torch.from_numpy(_dequant_nvfp4_3d(w2_code, w2_scale, w2_gs)).to(dev)
+    y_ref = shared.float().clone()
+    for t in range(m_tokens):
+        for k_idx in range(top_k):
+            e = int(topk_ids[t, k_idx].item())
+            wt = float(weights[t, k_idx].item())
+            gu = F.linear(x[t : t + 1].float(), w13_ref[e])
+            mid = F.silu(gu[:, :inter]) * gu[:, inter:]
+            y_ref[t] += wt * F.linear(mid, w2_ref[e]).squeeze(0)
+
+    rel, cos = _rel_l2_and_cos(y_imma, y_ref)
+    sqnr = -20.0 * float(np.log10(max(rel, 1e-12)))
+    assert sqnr >= 37.8, (
+        f"NVFP4 IMMA TileM={tile_m} dtype={out_dtype}: SQNR={sqnr:.2f} dB (rel={rel:.5f})"
+    )
+    assert cos >= 0.9999, (
+        f"NVFP4 IMMA TileM={tile_m} dtype={out_dtype}: cos={cos:.6f} (rel={rel:.5f})"
+    )
+
+
 @pytest.mark.parametrize(("r2", "cb"), [(8, 2), (8, 1), (5, 2)])
 def test_exl3_moe_decode_and_dense_prep_gpu(r2: int, cb: int) -> None:
     """Verify EXL3 MoE decode (whole & half rates) and moe_dense_prep."""
