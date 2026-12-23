@@ -117,9 +117,9 @@ template <int ACT, int R_BITS = 0>
 __host__ __device__ constexpr bool sk_compact_offsets()
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    // On Blackwell (sm_120), R=6/9/10 in gemm_sk_kernel spill 68-80B stores / 100-132B loads at 255 regs
-    // with the 16-reg FragOffsets table; FragOffsetsC (2 regs) frees 14 regs and achieves 0 spills.
-    if constexpr (ACT == kActRow && (R_BITS == 6 || R_BITS == 9 || R_BITS == 10)) return true;
+    // On Blackwell (sm_120+), FragOffsetsC (2 regs vs 16 regs) frees 14 regs in gemm_sk_kernel,
+    // allowing R=6/8/9/10 to run with 0 spills and full-iteration kSkABarrier prefetching.
+    if constexpr (ACT == kActRow && (R_BITS == 6 || R_BITS == 8 || R_BITS == 9 || R_BITS == 10)) return true;
 #endif
     return ACT != kActRow;
 }
@@ -553,7 +553,9 @@ template <int R_BITS>
 __host__ __device__ constexpr bool sk_split_lanes()
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    // On Blackwell (sm_120+), plain lane order reduces live register pressure for R=6/9 in gemm_sk_kernel.
+    // On Blackwell (sm_120+), split lane order on R=8 eliminates STS.128 SMEM bank conflicts in
+    // gemm_sk_kernel (at 0 spills with FragOffsetsC), while plain lane order keeps R=6/9 spill-free.
+    if constexpr (R_BITS == 8) return true;
     if constexpr (R_BITS == 6 || R_BITS == 9) return false;
 #endif
     return R_BITS != 8 && R_BITS != 11;
@@ -591,9 +593,9 @@ template <int R_BITS, int CODEBOOK>
 __host__ __device__ constexpr SkASchedule sk_a_schedule()
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    // On Blackwell (sm_120), R=8 kSkASpread and R=9/10 kSkABarrier spill 64-68B stores / 96-100B loads;
-    // kSkAMid achieves 0 spills (<=254 regs) with SA=2 (matching host sk_smem_bytes).
-    if constexpr (R_BITS == 8 || R_BITS == 9 || R_BITS == 10) return kSkAMid;
+    // On Blackwell (sm_120+), FragOffsetsC frees 14 regs so R=8/9/10 run kSkABarrier at 0 spills
+    // (full-iteration A prefetch and cp_async_wait_g<1>/<5>, avoiding kSkAMid's cp_async_wait_g<0> drain).
+    if constexpr (R_BITS == 8 || R_BITS == 9 || R_BITS == 10) return kSkABarrier;
 #endif
     if constexpr (kCbRing<CODEBOOK> && R_BITS == 10) return kSkABarrier;
     return sk_a_schedule<R_BITS>();
