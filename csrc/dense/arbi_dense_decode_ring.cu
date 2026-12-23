@@ -391,7 +391,8 @@ void streamk_arbi_dense_trellis_decode_prepped(
         case 7: by_dual(std::integral_constant<int, 7>{}); break;
         case 8: by_dual(std::integral_constant<int, 8>{}); break;
         case 9: by_dual(std::integral_constant<int, 9>{}); break;
-        default: TORCH_CHECK(false, "the prepared-row ring is built for rates 7, 8 and 9, got ", r_bits);
+        case 10: by_dual(std::integral_constant<int, 10>{}); break;
+        default: TORCH_CHECK(false, "the prepared-row ring is built for rates 7, 8, 9 and 10, got ", r_bits);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

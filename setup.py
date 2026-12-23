@@ -13,7 +13,7 @@ from setuptools.command.build_py import build_py
 
 ROOT = pathlib.Path(__file__).resolve().parent
 CSRC = ROOT / "csrc"
-DEFAULT_ARCH_LIST = "8.0;8.6;8.9;9.0;12.0a+PTX"
+DEFAULT_ARCH_LIST = "8.0;8.6;8.9;9.0+PTX;12.0a+PTX"
 
 
 # Explicit sharded compilation units for parallel ninja builds (matching turbo-attn).

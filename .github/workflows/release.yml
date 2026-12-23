@@ -12,7 +12,7 @@ on:
       cuda_arch_list:
         description: "CUDA architectures to bake into wheels"
         required: false
-        default: "8.0;8.6;8.9;9.0;12.0a"
+        default: "8.0;8.6;8.9;9.0+PTX;12.0a"
         type: string
       build_all_cuda:
         description: "Also build cu132 and cu134 wheels (default: cu130 only)"
@@ -28,7 +28,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  TORCH_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list || '8.0;8.6;8.9;9.0;12.0a' }}
+  TORCH_CUDA_ARCH_LIST: ${{ inputs.cuda_arch_list || '8.0;8.6;8.9;9.0+PTX;12.0a' }}
 
 jobs:
   build-sdist:
