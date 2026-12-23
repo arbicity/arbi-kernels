@@ -417,6 +417,174 @@ def moe_forward(
 
 _NVFP4_MOE_WS_POOL: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _NVFP4_MOE_BUF_POOL: dict[tuple[str, int, int, int, int, int, int], dict[str, torch.Tensor]] = {}
+_NVFP4_IMMA_BUF_POOL: dict[tuple[str, int, int, int, int, int, int], dict[str, torch.Tensor]] = {}
+
+
+def _nvfp4_imma_buffers(
+    device: torch.device,
+    m_tokens: int,
+    slots: int,
+    hidden: int,
+    inter: int,
+    n_exp: int,
+    tile_m: int,
+) -> dict[str, torch.Tensor]:
+    key = (str(device), m_tokens, slots, hidden, inter, n_exp, tile_m)
+    buf = _NVFP4_IMMA_BUF_POOL.get(key)
+    if buf is not None:
+        return buf
+    if len(_NVFP4_IMMA_BUF_POOL) >= 8:
+        _NVFP4_IMMA_BUF_POOL.clear()
+    max_tiles = max(1, min(slots, n_exp + slots // tile_m))
+    buf = {
+        "expert_offsets": torch.empty((n_exp + 1,), dtype=torch.int32, device=device),
+        "slot_pos": torch.empty((slots,), dtype=torch.int32, device=device),
+        "sorted_tok": torch.empty((slots,), dtype=torch.int32, device=device),
+        "sorted_w": torch.empty((slots,), dtype=torch.float32, device=device),
+        "tile_expert": torch.empty((max_tiles,), dtype=torch.int32, device=device),
+        "tile_m_start": torch.empty((max_tiles,), dtype=torch.int32, device=device),
+        "tile_m_end": torch.empty((max_tiles,), dtype=torch.int32, device=device),
+        "total_m_tiles": torch.empty((1,), dtype=torch.int32, device=device),
+        "a1_i8": torch.empty((m_tokens, hidden), dtype=torch.int8, device=device),
+        "a1_scale": torch.empty((m_tokens, hidden // 64), dtype=torch.float32, device=device),
+        "a2_i8": torch.empty((slots, inter), dtype=torch.int8, device=device),
+        "a2_scale": torch.empty((slots, inter // 64), dtype=torch.float32, device=device),
+    }
+    _NVFP4_IMMA_BUF_POOL[key] = buf
+    return buf
+
+
+def _nvfp4_moe_prefill_imma(
+    ops,
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13_code: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w13_gs: torch.Tensor | None,
+    w2_code: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w2_gs: torch.Tensor | None,
+    *,
+    shared: torch.Tensor | None,
+    softcap: tuple[float, float] | None,
+    tile_m: int | None,
+) -> torch.Tensor:
+    """Pre-Blackwell (sm_80/sm_86/sm_89/sm_90) full-rate IMMA NVFP4 MoE prefill."""
+    m_tokens, hidden = int(x.shape[0]), int(x.shape[1])
+    top_k = int(topk_ids.shape[-1])
+    n_exp = int(w13_code.shape[0])
+    inter = int(w2_code.shape[2]) * 2
+    slots = m_tokens * top_k
+    dev = x.device
+
+    avg_m = slots / max(1, n_exp)
+    if tile_m is None:
+        tm = 32 if avg_m <= 32.0 else 64
+    else:
+        tm = 32 if int(tile_m) <= 32 else 64
+
+    buf = _nvfp4_imma_buffers(dev, m_tokens, slots, hidden, inter, n_exp, tm)
+    expert_offsets = buf["expert_offsets"]
+    slot_pos = buf["slot_pos"]
+    sorted_tok = buf["sorted_tok"]
+    sorted_w = buf["sorted_w"]
+    ops.nvfp4_moe_route_sort(
+        topk_ids.contiguous(),
+        topk_weights.contiguous(),
+        n_exp,
+        expert_offsets,
+        slot_pos,
+        sorted_tok,
+        sorted_w,
+    )
+    ops.nvfp4_imma_build_tiles(
+        expert_offsets,
+        tm,
+        buf["tile_expert"],
+        buf["tile_m_start"],
+        buf["tile_m_end"],
+        buf["total_m_tiles"],
+    )
+    ops.nvfp4_imma_quant_rows(x.contiguous(), buf["a1_i8"], buf["a1_scale"])
+
+    p0 = float(softcap[0]) if softcap is not None else 0.0
+    p1 = float(softcap[1]) if softcap is not None else 0.0
+    ops.nvfp4_imma_moe_gemm(
+        buf["a1_i8"],
+        buf["a1_scale"],
+        w13_code.contiguous(),
+        w13_scale.view(torch.uint8).contiguous(),
+        None if w13_gs is None else w13_gs.to(torch.float32).contiguous(),
+        buf["tile_expert"],
+        buf["tile_m_start"],
+        buf["tile_m_end"],
+        buf["total_m_tiles"],
+        sorted_tok,
+        sorted_w,
+        buf["a2_i8"],
+        buf["a2_scale"],
+        tm,
+        7,
+        True,
+        p0,
+        p1,
+    )
+
+    out_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    if out_dtype == torch.bfloat16:
+        out = torch.empty((m_tokens, hidden), dtype=torch.bfloat16, device=dev)
+        if shared is not None:
+            out.copy_(shared.to(torch.bfloat16))
+        else:
+            out.zero_()
+        ops.nvfp4_imma_moe_gemm(
+            buf["a2_i8"],
+            buf["a2_scale"],
+            w2_code.contiguous(),
+            w2_scale.view(torch.uint8).contiguous(),
+            None if w2_gs is None else w2_gs.to(torch.float32).contiguous(),
+            buf["tile_expert"],
+            buf["tile_m_start"],
+            buf["tile_m_end"],
+            buf["total_m_tiles"],
+            sorted_tok,
+            sorted_w,
+            out,
+            None,
+            tm,
+            2,
+            False,
+            0.0,
+            0.0,
+        )
+        return out if out.dtype == x.dtype else out.to(x.dtype)
+
+    y_bf16 = torch.empty((slots, hidden), dtype=torch.bfloat16, device=dev)
+    ops.nvfp4_imma_moe_gemm(
+        buf["a2_i8"],
+        buf["a2_scale"],
+        w2_code.contiguous(),
+        w2_scale.view(torch.uint8).contiguous(),
+        None if w2_gs is None else w2_gs.to(torch.float32).contiguous(),
+        buf["tile_expert"],
+        buf["tile_m_start"],
+        buf["tile_m_end"],
+        buf["total_m_tiles"],
+        sorted_tok,
+        sorted_w,
+        y_bf16,
+        None,
+        tm,
+        0,
+        False,
+        0.0,
+        0.0,
+    )
+    out = torch.empty((m_tokens, hidden), dtype=out_dtype, device=dev)
+    sh_c = None if shared is None else shared.to(out_dtype).contiguous()
+    ops.nvfp4_moe_combine(y_bf16, slot_pos, topk_weights.contiguous(), sh_c, out)
+    return out if out.dtype == x.dtype else out.to(x.dtype)
 
 
 def _nvfp4_moe_workspace(
@@ -511,7 +679,7 @@ def nvfp4_moe_prefill(
     if terms not in (1, 2):
         raise ValueError(f"nvfp4_moe_prefill: terms must be 1 or 2, got {terms}")
     ops = get_cuda_ops()
-    if ops is None or not hasattr(ops, "nvfp4_moe_gemm"):
+    if ops is None or not (hasattr(ops, "nvfp4_moe_gemm") or hasattr(ops, "nvfp4_imma_moe_gemm")):
         raise RuntimeError("nvfp4_moe_prefill requires the compiled arbi_kernels CUDA extension")
 
     m_tokens, hidden = int(x.shape[0]), int(x.shape[1])
@@ -523,6 +691,26 @@ def nvfp4_moe_prefill(
     if m_tokens == 0 or slots == 0:
         out = torch.zeros((m_tokens, hidden), dtype=x.dtype, device=dev)
         return out if shared is None else out.copy_(shared)
+
+    props = torch.cuda.get_device_properties(dev)
+    sm_count = int(props.multi_processor_count)
+    is_sm120 = int(props.major) >= 12
+    if not is_sm120 and hasattr(ops, "nvfp4_imma_moe_gemm"):
+        return _nvfp4_moe_prefill_imma(
+            ops,
+            x,
+            topk_weights,
+            topk_ids,
+            w13_code,
+            w13_scale,
+            w13_gs,
+            w2_code,
+            w2_scale,
+            w2_gs,
+            shared=shared,
+            softcap=softcap,
+            tile_m=tile_m,
+        )
 
     buf = _nvfp4_moe_buffers(dev, m_tokens, slots, hidden, inter, n_exp, int(terms))
     expert_offsets = buf["expert_offsets"]
@@ -539,9 +727,6 @@ def nvfp4_moe_prefill(
         sorted_w,
     )
 
-    props = torch.cuda.get_device_properties(dev)
-    sm_count = int(props.multi_processor_count)
-    is_sm120 = int(props.major) >= 12
     tm = _nvfp4_select_tile_m(slots, n_exp, int(terms)) if tile_m is None else int(tile_m)
     use_gather_a = (
         is_sm120
