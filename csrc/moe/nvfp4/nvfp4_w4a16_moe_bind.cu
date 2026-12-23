@@ -359,17 +359,19 @@ void w4a16_moe_decode(
             if constexpr (HalfWarp) {
                 if (use_ks8_2ch) {
                     ARBI_PDL_LAUNCH(
-                        (w4a16_moe_t1_down_combine_ks8_2ch_kernel<OutT, HasShared, FastF16, IsMx>),
+                        (w4a16_moe_t1_down_combine_ks8_kernel<OutT, HasShared, FastF16, IsMx, 2,
+                                                              true>),
                         dn_grid, dim3(128u), 0, stream, topk_ids.data_ptr<int32_t>(),
                         weights.data_ptr<float>(), w2_code.data_ptr<uint8_t>(),
                         w2_scale.data_ptr<uint8_t>(), w2_gs_ptr, w2_groups, h_ptr,
                         reinterpret_cast<const OutT*>(shared_ptr),
-                        reinterpret_cast<OutT*>(out.data_ptr()), top_k, E, inter, H, sh);
+                        reinterpret_cast<OutT*>(out.data_ptr()), top_k, E, inter, H, T, sh);
                     return;
                 }
                 if (use_ks8) {
                     ARBI_PDL_LAUNCH(
-                        (w4a16_moe_t1_down_combine_ks8_kernel<OutT, HasShared, FastF16, IsMx>),
+                        (w4a16_moe_t1_down_combine_ks8_kernel<OutT, HasShared, FastF16, IsMx, 4,
+                                                              false>),
                         dn_grid, dim3(128u), 0, stream, topk_ids.data_ptr<int32_t>(),
                         weights.data_ptr<float>(), w2_code.data_ptr<uint8_t>(),
                         w2_scale.data_ptr<uint8_t>(), w2_gs_ptr, w2_groups, h_ptr,
