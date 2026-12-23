@@ -837,10 +837,22 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
     // any measurement, which is exactly why the bound is 16 and not something
     // larger.
     constexpr bool HOIST_STAGING = !(STAGE_SCALE && TILE_M <= 16);
-    constexpr bool ARBI_HOIST_B = is_arbi_trellis_cb(CB) && (B_KT_STEP != 0 || THREADS >= 256);
+    // ARBI trellis N-major SMEM staging: global B is N-major [N/16, K/16, 4*R], so each of the
+    // NT16=8 n-tiles spans KT16*R = 8*R contiguous 16B chunks. Keeping sB(stage) N-major lets
+    // TPN = THREADS / NT16 (16/32/64) consecutive threads copy 256B/512B/1024B contiguous rows
+    // directly with 1 offset reg, zero c/R division, and 100% coalesced DRAM/L2 loads. Enabled
+    // whenever B_KT_STEP == 0 and either TILE_M < 128 (coalesced loads + eliminates c/R on 128T)
+    // or B_STEPS >= 3 (cuts b_off[3] -> b_off[1] on R=9..10 TM=128; keeps ARBI_HOIST_B on R=6..8 TM=128).
+    constexpr bool ARBI_NMAJOR_SB =
+        is_arbi_trellis_cb(CB) && !WARPSPEC && !SPLIT && (THREADS % NT16 == 0) &&
+        (B_KT_STEP == 0) && (TILE_M < 128 || B_STEPS >= 3);
+    constexpr int ARBI_TPN = ARBI_NMAJOR_SB ? (THREADS / NT16) : 1;
+    constexpr bool ARBI_HOIST_B =
+        is_arbi_trellis_cb(CB) && !ARBI_NMAJOR_SB && (B_KT_STEP != 0 || THREADS >= 256);
     constexpr int A_HELD = HOIST_STAGING ? (A_MT_STEP ? 1 : A_STEPS) : 1;
     constexpr int B_HELD = is_arbi_trellis_cb(CB)
-                               ? (ARBI_HOIST_B ? (B_KT_STEP ? 1 : B_STEPS) : 1)
+                               ? (ARBI_NMAJOR_SB ? 1
+                                                 : (ARBI_HOIST_B ? (B_KT_STEP ? 1 : B_STEPS) : 1))
                                : (HOIST_STAGING ? (B_KT_STEP ? 1 : B_STEPS) : 1);
     int a_off[A_HELD];
     int b_off[B_HELD];
@@ -856,7 +868,14 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
     }
     if constexpr (is_arbi_trellis_cb(CB))
     {
-        if constexpr (ARBI_HOIST_B)
+        if constexpr (ARBI_NMAJOR_SB)
+        {
+            const int k16_total = K >> 4;
+            const int nt = t / ARBI_TPN;
+            const int sub = t % ARBI_TPN;
+            b_off[0] = nt * k16_total * TILE_WORDS + sub * 4;
+        }
+        else if constexpr (ARBI_HOIST_B)
         {
             constexpr int TILE_CHUNKS = TILE_WORDS / 4;
             const int k16_total = K >> 4;
@@ -939,7 +958,32 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
             // mainloop is 100% unchanged. Each tile is TILE_WORDS / 4 = R whole 16-byte chunks.
             static_assert(TILE_WORDS % 4 == 0, "ARBI trellis tile is whole 16-byte chunks");
             const int k16_total = K >> 4;
-            if constexpr (ARBI_HOIST_B)
+            if constexpr (ARBI_NMAJOR_SB)
+            {
+                constexpr int ROW_CHUNKS = KT16 * (TILE_WORDS / 4);
+                constexpr int FULL_STEPS = ROW_CHUNKS / ARBI_TPN;
+                constexpr int TAIL_CHUNKS = ROW_CHUNKS % ARBI_TPN;
+                const int nt = t / ARBI_TPN;
+                const int sub = t % ARBI_TPN;
+                const uint32_t* src_base =
+                    B + ((size_t) (block_n / 16) * k16_total + (size_t) (it * KT16)) * TILE_WORDS
+                    + b_off[0];
+                uint32_t* dst_base = sB(stage) + nt * (KT16 * TILE_WORDS) + sub * 4;
+                #pragma unroll
+                for (int p = 0; p < FULL_STEPS; ++p)
+                {
+                    cp_async16(dst_base + (p * ARBI_TPN) * 4, src_base + (p * ARBI_TPN) * 4);
+                }
+                if constexpr (TAIL_CHUNKS > 0)
+                {
+                    if (sub < TAIL_CHUNKS)
+                    {
+                        constexpr int TAIL_OFF = FULL_STEPS * ARBI_TPN * 4;
+                        cp_async16(dst_base + TAIL_OFF, src_base + TAIL_OFF);
+                    }
+                }
+            }
+            else if constexpr (ARBI_HOIST_B)
             {
                 const uint32_t* base =
                     B + ((size_t) (block_n / 16) * k16_total + (size_t) (it * KT16)) * TILE_WORDS;
@@ -2267,10 +2311,14 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
                 nt = pinned;
             }
             uint32_t lo0, hi0, lo1, hi1;
+            const uint32_t* t0 = ARBI_NMAJOR_SB ? (sBp + (nt * KT16 + 2 * kk) * TILE_WORDS)
+                                                : (sBp + ((2 * kk) * NT16 + nt) * TILE_WORDS);
+            const uint32_t* t1 = ARBI_NMAJOR_SB ? (sBp + (nt * KT16 + 2 * kk + 1) * TILE_WORDS)
+                                                : (sBp + ((2 * kk + 1) * NT16 + nt) * TILE_WORDS);
             dq8_i8<BITS, CB, NULL_DECODE, SHFL_NB, ELIDE_CLAMP, DIET, IDV2, IDENT_SPREAD>(
-                sBp + ((2 * kk) * NT16 + nt) * TILE_WORDS, lane, lo0, hi0, sGrid);
+                t0, lane, lo0, hi0, sGrid);
             dq8_i8<BITS, CB, NULL_DECODE, SHFL_NB, ELIDE_CLAMP, DIET, IDV2, IDENT_SPREAD>(
-                sBp + ((2 * kk + 1) * NT16 + nt) * TILE_WORDS, lane, lo1, hi1, sGrid);
+                t1, lane, lo1, hi1, sGrid);
             dst[kk][nn][0][0] = lo0;
             dst[kk][nn][0][1] = lo1;
             dst[kk][nn][1][0] = hi0;
@@ -2549,10 +2597,14 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
             {
                 int nt = warp_n * WNT + nn;
                 uint32_t lo0, hi0, lo1, hi1;
+                const uint32_t* t0 = ARBI_NMAJOR_SB ? (sB(cur) + (nt * KT16 + 2 * kk) * TILE_WORDS)
+                                                    : (sB(cur) + ((2 * kk) * NT16 + nt) * TILE_WORDS);
+                const uint32_t* t1 = ARBI_NMAJOR_SB ? (sB(cur) + (nt * KT16 + 2 * kk + 1) * TILE_WORDS)
+                                                    : (sB(cur) + ((2 * kk + 1) * NT16 + nt) * TILE_WORDS);
                 dq8_i8<BITS, CB, NULL_DECODE, SHFL_NB, ELIDE_CLAMP>(
-                    sB(cur) + ((2 * kk) * NT16 + nt) * TILE_WORDS, lane, lo0, hi0, sGrid);
+                    t0, lane, lo0, hi0, sGrid);
                 dq8_i8<BITS, CB, NULL_DECODE, SHFL_NB, ELIDE_CLAMP>(
-                    sB(cur) + ((2 * kk + 1) * NT16 + nt) * TILE_WORDS, lane, lo1, hi1, sGrid);
+                    t1, lane, lo1, hi1, sGrid);
                 bf[nn][0][0] = lo0;  // mma n-tile 0 (cols 0..7 of the exl3 tile)
                 bf[nn][0][1] = lo1;
                 bf[nn][1][0] = hi0;  // mma n-tile 1 (cols 8..15)
@@ -3489,10 +3541,14 @@ __device__ __forceinline__ void arbi_i8_gemm_body(const int8_t* __restrict__ A, 
                     nt = pinned;
                 }
                 uint32_t lo0, hi0, lo1, hi1;
+                const uint32_t* t0 = ARBI_NMAJOR_SB ? (sB(cur) + (nt * KT16 + 2 * kkg) * TILE_WORDS)
+                                                    : (sB(cur) + ((2 * kkg) * NT16 + nt) * TILE_WORDS);
+                const uint32_t* t1 = ARBI_NMAJOR_SB ? (sB(cur) + (nt * KT16 + 2 * kkg + 1) * TILE_WORDS)
+                                                    : (sB(cur) + ((2 * kkg + 1) * NT16 + nt) * TILE_WORDS);
                 dq8_i8<BITS, CB, NULL_DECODE, SHFL_NB, ELIDE_CLAMP>(
-                    sB(cur) + ((2 * kkg) * NT16 + nt) * TILE_WORDS, lane, lo0, hi0, sGrid);
+                    t0, lane, lo0, hi0, sGrid);
                 dq8_i8<BITS, CB, NULL_DECODE, SHFL_NB, ELIDE_CLAMP>(
-                    sB(cur) + ((2 * kkg + 1) * NT16 + nt) * TILE_WORDS, lane, lo1, hi1, sGrid);
+                    t1, lane, lo1, hi1, sGrid);
                 b[0][0] = lo0;
                 b[0][1] = lo1;
                 b[1][0] = hi0;
