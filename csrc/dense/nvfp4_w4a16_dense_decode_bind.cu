@@ -25,7 +25,10 @@ struct DenseStreamkWs {
     at::Tensor partial_acc;
     at::Tensor tree_counters;
     at::Tensor tree_slots;
+    at::Tensor argmax_vals;
+    at::Tensor argmax_idxs;
     int max_ctas = 0;
+    int max_argmax_blocks = 0;
     int sm_count = 0;
     int cc_major = 0;
 };
@@ -42,6 +45,7 @@ DenseStreamkWs& get_dense_ws(int device)
         ws.sm_count = std::max(1, prop.multiProcessorCount);
         ws.cc_major = prop.major;
         ws.max_ctas = ws.sm_count * 2;
+        ws.max_argmax_blocks = ws.sm_count * 6;
         constexpr int kSlotElems = 16 * 64;
         const auto opt = at::TensorOptions().device(at::kCUDA, device);
         ws.partial_acc =
@@ -52,6 +56,8 @@ DenseStreamkWs& get_dense_ws(int device)
         ws.tree_slots = at::zeros(
             {static_cast<int64_t>(StreamkWorkspace::tree_slot_elems(ws.max_ctas))},
             opt.dtype(at::kInt));
+        ws.argmax_vals = at::empty({32, ws.max_argmax_blocks}, opt.dtype(at::kFloat));
+        ws.argmax_idxs = at::empty({32, ws.max_argmax_blocks}, opt.dtype(at::kInt));
     }
     return ws;
 }
@@ -135,8 +141,37 @@ void launch_typed(
         return;
     }
 
-    // Path 2: M = 2..16 (and M == 1 fallback) 1-Wave Stream-K Transposed FP16 MMA.
+    // Path 2B: M = 2..32 Zero-Atomic N-Tiled High-Occupancy Verify Kernel.
+    // Fires on sm_120+ whenever n_tiles >= sm_count * 2 (large-N dense like GDN
+    // in_proj_qkvz, Attn q_proj, lm_head) OR whenever M > 16 (--spec 32!).
+    // 128 threads, 6 CTAs/SM = 24 warps/SM, zero Stream-K atomics, L1::evict_first, late PDL.
     const int n_tiles = (N + 63) / 64;
+    if (M > 16 || (is_blackwell && M >= 2 && n_tiles >= sm_count * 2)) {
+        const int grid = std::min(n_tiles, sm_count * 6);
+        auto launch_nt = [&]<int TileM, bool HasNorm>() {
+            auto kernel = nvfp4_w4a16_dense_m_ntiled_kernel<ActT, TileM, HasNorm>;
+            ARBI_PDL_LAUNCH(
+                kernel, dim3(static_cast<unsigned>(grid)), dim3(128u), 0, stream,
+                x_ptr, w_code_ptr, w_scale_ptr, w_gs_ptr, bias_ptr, norm_weight_ptr, out_ptr,
+                M, N, K, ld_scale, w_groups, alpha, rms_eps);
+        };
+        if (M <= 8) {
+            if (has_norm) {
+                launch_nt.template operator()<8, true>();
+            } else {
+                launch_nt.template operator()<8, false>();
+            }
+        } else {
+            if (has_norm) {
+                launch_nt.template operator()<16, true>();
+            } else {
+                launch_nt.template operator()<16, false>();
+            }
+        }
+        return;
+    }
+
+    // Path 2A: M = 2..16 (and M == 1 fallback) 1-Wave Stream-K Transposed FP16 MMA.
     const int k_tiles = (K + 127) / 128;
     const int64_t total_work = static_cast<int64_t>(n_tiles) * static_cast<int64_t>(k_tiles);
     const int grid = static_cast<int>(
@@ -197,7 +232,7 @@ at::Tensor nvfp4_w4a16_dense_decode_cuda(
     const int M = static_cast<int>(x.size(0));
     const int K = static_cast<int>(x.size(1));
     const int N = static_cast<int>(w_packed.size(0));
-    TORCH_CHECK(M >= 1 && M <= 16, "nvfp4_w4a16_dense_decode: M must be in 1..16, got ", M);
+    TORCH_CHECK(M >= 1 && M <= 32, "nvfp4_w4a16_dense_decode: M must be in 1..32, got ", M);
     TORCH_CHECK(K > 0 && (K % 128) == 0,
                 "nvfp4_w4a16_dense_decode: K must be positive and divisible by 128, got ", K);
     TORCH_CHECK(N > 0 && (N % 16) == 0,
@@ -290,6 +325,118 @@ at::Tensor nvfp4_w4a16_dense_decode_meta(
     return x.new_empty({x.size(0), w_packed.size(0)});
 }
 
+std::tuple<at::Tensor, at::Tensor> nvfp4_w4a16_dense_argmax_cuda(
+    const at::Tensor& x,
+    const at::Tensor& w_packed,
+    const at::Tensor& w_scale,
+    const std::optional<at::Tensor>& w_global_scale,
+    const std::optional<at::Tensor>& bias,
+    double alpha)
+{
+    TORCH_CHECK(
+        x.is_cuda() && x.dim() == 2 && x.is_contiguous() &&
+            (x.dtype() == at::kBFloat16 || x.dtype() == at::kHalf),
+        "nvfp4_w4a16_dense_argmax: x must be contiguous CUDA bf16/fp16 [M, K]");
+    TORCH_CHECK(
+        w_packed.is_cuda() && w_packed.dim() == 2 && w_packed.is_contiguous() &&
+            w_packed.dtype() == at::kByte,
+        "nvfp4_w4a16_dense_argmax: w_packed must be contiguous CUDA uint8 [N, K/2]");
+    TORCH_CHECK(
+        w_scale.is_cuda() && w_scale.dim() == 2 && w_scale.stride(1) == 1 &&
+            (w_scale.dtype() == at::kByte || w_scale.dtype() == at::kFloat8_e4m3fn),
+        "nvfp4_w4a16_dense_argmax: w_scale must be row-major CUDA uint8/float8_e4m3fn [N, K/16]");
+
+    const int M = static_cast<int>(x.size(0));
+    const int K = static_cast<int>(x.size(1));
+    const int N = static_cast<int>(w_packed.size(0));
+    TORCH_CHECK(M >= 1 && M <= 32, "nvfp4_w4a16_dense_argmax: M must be in 1..32, got ", M);
+    TORCH_CHECK(K > 0 && (K % 128) == 0, "nvfp4_w4a16_dense_argmax: K must be divisible by 128");
+    TORCH_CHECK(N > 0 && (N % 16) == 0, "nvfp4_w4a16_dense_argmax: N must be divisible by 16");
+    TORCH_CHECK(w_packed.size(1) == K / 2, "nvfp4_w4a16_dense_argmax: w_packed shape mismatch");
+    const int ld_scale = static_cast<int>(w_scale.stride(0));
+    TORCH_CHECK((ld_scale & 7) == 0, "nvfp4_w4a16_dense_argmax: w_scale stride must be % 8 == 0");
+
+    const float* w_gs_ptr = nullptr;
+    int w_groups = 1;
+    if (w_global_scale.has_value()) {
+        TORCH_CHECK(w_global_scale->is_cuda() && w_global_scale->is_contiguous() &&
+                        w_global_scale->dtype() == at::kFloat && w_global_scale->numel() >= 1);
+        w_gs_ptr = w_global_scale->data_ptr<float>();
+        w_groups = static_cast<int>(w_global_scale->numel());
+        TORCH_CHECK(N % w_groups == 0);
+    }
+
+    const at::cuda::CUDAGuard guard(x.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    DenseStreamkWs& ws_buf = get_dense_ws(x.get_device());
+    const int n_tiles = (N + 63) / 64;
+    const int num_blocks = std::min(n_tiles, ws_buf.max_argmax_blocks);
+    const auto* w_scale_ptr = reinterpret_cast<const uint8_t*>(w_scale.data_ptr());
+    const float alpha_f = static_cast<float>(alpha);
+
+    float* bv_ptr = ws_buf.argmax_vals.data_ptr<float>();
+    int32_t* bi_ptr = ws_buf.argmax_idxs.data_ptr<int32_t>();
+
+    if (x.dtype() == at::kBFloat16) {
+        const __nv_bfloat16* bias_ptr =
+            bias.has_value()
+                ? reinterpret_cast<const __nv_bfloat16*>(bias->data_ptr<at::BFloat16>())
+                : nullptr;
+        auto x_p = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>());
+        if (M <= 8) {
+            ARBI_PDL_LAUNCH(
+                (nvfp4_w4a16_dense_argmax_stage1_kernel<__nv_bfloat16, 8>),
+                dim3(static_cast<unsigned>(num_blocks)), dim3(128u), 0, stream,
+                x_p, w_packed.data_ptr<uint8_t>(), w_scale_ptr, w_gs_ptr, bias_ptr,
+                bv_ptr, bi_ptr, M, N, K, ld_scale, w_groups, alpha_f);
+        } else {
+            ARBI_PDL_LAUNCH(
+                (nvfp4_w4a16_dense_argmax_stage1_kernel<__nv_bfloat16, 16>),
+                dim3(static_cast<unsigned>(num_blocks)), dim3(128u), 0, stream,
+                x_p, w_packed.data_ptr<uint8_t>(), w_scale_ptr, w_gs_ptr, bias_ptr,
+                bv_ptr, bi_ptr, M, N, K, ld_scale, w_groups, alpha_f);
+        }
+    } else {
+        const __half* bias_ptr =
+            bias.has_value() ? reinterpret_cast<const __half*>(bias->data_ptr<at::Half>())
+                             : nullptr;
+        auto x_p = reinterpret_cast<const __half*>(x.data_ptr<at::Half>());
+        if (M <= 8) {
+            ARBI_PDL_LAUNCH(
+                (nvfp4_w4a16_dense_argmax_stage1_kernel<__half, 8>),
+                dim3(static_cast<unsigned>(num_blocks)), dim3(128u), 0, stream,
+                x_p, w_packed.data_ptr<uint8_t>(), w_scale_ptr, w_gs_ptr, bias_ptr,
+                bv_ptr, bi_ptr, M, N, K, ld_scale, w_groups, alpha_f);
+        } else {
+            ARBI_PDL_LAUNCH(
+                (nvfp4_w4a16_dense_argmax_stage1_kernel<__half, 16>),
+                dim3(static_cast<unsigned>(num_blocks)), dim3(128u), 0, stream,
+                x_p, w_packed.data_ptr<uint8_t>(), w_scale_ptr, w_gs_ptr, bias_ptr,
+                bv_ptr, bi_ptr, M, N, K, ld_scale, w_groups, alpha_f);
+        }
+    }
+
+    const auto opt = at::TensorOptions().device(x.device());
+    at::Tensor out_ids = at::empty({M}, opt.dtype(at::kLong));
+    at::Tensor out_vals = at::empty({M}, opt.dtype(at::kFloat));
+    ARBI_PDL_LAUNCH(
+        lmhead_argmax_stage2_kernel, dim3(static_cast<unsigned>(M)), dim3(256u), 0, stream,
+        bv_ptr, bi_ptr, out_ids.data_ptr<int64_t>(), out_vals.data_ptr<float>(), M, num_blocks);
+    return {out_ids, out_vals};
+}
+
+std::tuple<at::Tensor, at::Tensor> nvfp4_w4a16_dense_argmax_meta(
+    const at::Tensor& x,
+    const at::Tensor& /*w_packed*/,
+    const at::Tensor& /*w_scale*/,
+    const std::optional<at::Tensor>& /*w_global_scale*/,
+    const std::optional<at::Tensor>& /*bias*/,
+    double /*alpha*/)
+{
+    return {x.new_empty({x.size(0)}, x.options().dtype(at::kLong)),
+            x.new_empty({x.size(0)}, x.options().dtype(at::kFloat))};
+}
+
 }  // namespace
 }  // namespace arbi_kernels::nvfp4_dense
 
@@ -299,16 +446,23 @@ TORCH_LIBRARY_FRAGMENT(arbi_kernels, m)
         "nvfp4_w4a16_dense_decode(Tensor x, Tensor w_packed, Tensor w_scale, "
         "Tensor? w_global_scale=None, Tensor? bias=None, float alpha=1.0, "
         "Tensor? norm_weight=None, float rms_eps=1e-6) -> Tensor");
+    m.def(
+        "nvfp4_w4a16_dense_argmax(Tensor x, Tensor w_packed, Tensor w_scale, "
+        "Tensor? w_global_scale=None, Tensor? bias=None, float alpha=1.0) -> (Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, CUDA, m)
 {
     m.impl("nvfp4_w4a16_dense_decode",
            &arbi_kernels::nvfp4_dense::nvfp4_w4a16_dense_decode_cuda);
+    m.impl("nvfp4_w4a16_dense_argmax",
+           &arbi_kernels::nvfp4_dense::nvfp4_w4a16_dense_argmax_cuda);
 }
 
 TORCH_LIBRARY_IMPL(arbi_kernels, Meta, m)
 {
     m.impl("nvfp4_w4a16_dense_decode",
            &arbi_kernels::nvfp4_dense::nvfp4_w4a16_dense_decode_meta);
+    m.impl("nvfp4_w4a16_dense_argmax",
+           &arbi_kernels::nvfp4_dense::nvfp4_w4a16_dense_argmax_meta);
 }

@@ -466,45 +466,55 @@ void w4a16_moe_decode(
         x_f16_dst, x_pairs, x.data_ptr(), x.dtype() == at::kBFloat16, sh.gate_w, sh.gate_bf16,
         sh.sh_gate_val, T, H);
 
-    // 2. Gate/Up (or NonGated w1) + Fused Activation (KChunk=128, NS=4 -> 3 CTAs/SM)
-    //    + Optional Fused Shared Expert appended to the same grid (zero extra launches!)
+    // 2. Gate/Up (or NonGated w1) + Fused Activation
+    //    + Optional Fused Shared Expert FIRST in the grid (hides shared tail, zero extra launches!)
+    //    On sm_120+: NS=3 (20.3 KiB SMEM -> 4 CTAs/SM = 16 warps/SM, +33% occupancy).
+    //    On sm_89 and older: NS=4 (27.1 KiB SMEM -> 3 CTAs/SM) preserved for zero regression.
+    const bool is_blackwell = (at::cuda::getCurrentDeviceProperties()->major >= 12);
     const int sh_t_tiles = has_fused_sh ? ((T + kW4A16TT - 1) / kW4A16TT) : 0;
     const int sh_w13_rows = has_fused_sh ? (non_gated ? sh.sh_inter : (2 * sh.sh_inter)) : 0;
-    const unsigned gu_grid_x = static_cast<unsigned>(
-        max_tiles * (w13_rows / kW4A16Rows) + sh_t_tiles * (sh_w13_rows / kW4A16Rows));
-    auto launch_b_gu_dn = [&]<bool IsMx, bool NonGated>() {
-        constexpr size_t kSmem128 = static_cast<size_t>(W4A16StageCfg<128, 4, IsMx>::smem_bytes);
+    const int sh_gu_ctas = sh_t_tiles * (sh_w13_rows / kW4A16Rows);
+    const int sh_dn_ctas = sh_t_tiles * (H / kW4A16Rows);
+    const unsigned gu_grid_x =
+        static_cast<unsigned>(max_tiles * (w13_rows / kW4A16Rows) + sh_gu_ctas);
+    const unsigned dn_grid_x = static_cast<unsigned>(max_tiles * (H / kW4A16Rows) + sh_dn_ctas);
+    auto* slot_bf16_ptr = reinterpret_cast<__nv_bfloat16*>(slot_out_buf.data_ptr());
+    auto launch_b_gu_dn = [&]<int NS, bool IsMx, bool NonGated>() {
+        constexpr size_t kSmem128 = static_cast<size_t>(W4A16StageCfg<128, NS, IsMx>::smem_bytes);
         ARBI_PDL_LAUNCH(
-            (w4a16_moe_gate_up_kernel<128, 4, IsMx, NonGated>), dim3(gu_grid_x),
+            (w4a16_moe_gate_up_kernel<128, NS, IsMx, NonGated>), dim3(gu_grid_x),
             dim3(kW4A16Threads), kSmem128, stream, tile_expert, tile_start, tile_count, tok,
             total_tiles_ptr, w13_code.data_ptr<uint8_t>(), w13_scale.data_ptr<uint8_t>(),
             w13_gs_ptr, w13_groups, x_f16_ptr, h_ptr, H, inter, static_cast<int>(act), p0f, p1f,
-            inv_p0, inv_p1, T, max_tiles, sh);
+            inv_p0, inv_p1, T, max_tiles, sh, sh_gu_ctas);
 
         // 3. Down Projection ONLY (zero __threadfence, zero ticket atomics, pre-PDL-wait w2 prefetch!)
-        const unsigned dn_grid_x =
-            static_cast<unsigned>((max_tiles + sh_t_tiles) * (H / kW4A16Rows));
-        auto* slot_bf16_ptr = reinterpret_cast<__nv_bfloat16*>(slot_out_buf.data_ptr());
         ARBI_PDL_LAUNCH(
-            (w4a16_moe_down_kernel<128, 4, IsMx>), dim3(dn_grid_x), dim3(kW4A16Threads), kSmem128,
+            (w4a16_moe_down_kernel<128, NS, IsMx>), dim3(dn_grid_x), dim3(kW4A16Threads), kSmem128,
             stream, tile_expert, tile_start, tile_count, dst, total_tiles_ptr,
             w2_code.data_ptr<uint8_t>(), w2_scale.data_ptr<uint8_t>(), w2_gs_ptr, w2_groups,
-            h_ptr, slot_bf16_ptr, inter, H, T, max_tiles, sh);
+            h_ptr, slot_bf16_ptr, inter, H, T, max_tiles, sh, sh_dn_ctas);
     };
-    if (is_mx) {
-        if (non_gated) {
-            launch_b_gu_dn.template operator()<true, true>();
+    auto dispatch_b_ns = [&]<int NS>() {
+        if (is_mx) {
+            if (non_gated) {
+                launch_b_gu_dn.template operator()<NS, true, true>();
+            } else {
+                launch_b_gu_dn.template operator()<NS, true, false>();
+            }
         } else {
-            launch_b_gu_dn.template operator()<true, false>();
+            if (non_gated) {
+                launch_b_gu_dn.template operator()<NS, false, true>();
+            } else {
+                launch_b_gu_dn.template operator()<NS, false, false>();
+            }
         }
+    };
+    if (is_blackwell) {
+        dispatch_b_ns.template operator()<3>();
     } else {
-        if (non_gated) {
-            launch_b_gu_dn.template operator()<false, true>();
-        } else {
-            launch_b_gu_dn.template operator()<false, false>();
-        }
+        dispatch_b_ns.template operator()<4>();
     }
-    auto* slot_bf16_ptr = reinterpret_cast<__nv_bfloat16*>(slot_out_buf.data_ptr());
 
     // 4. Multi-CTA 1-Warp Zero-SMEM Vectorized PDL Combine (dim3(H/128, T), 32 threads/CTA)
     const dim3 comb_grid(static_cast<unsigned>(H / 128), static_cast<unsigned>(T));

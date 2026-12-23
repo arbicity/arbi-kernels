@@ -1749,7 +1749,6 @@ __device__ __forceinline__ void w4a16_moe_smem_k_loop(
             }
         }
         arbi_pdl_wait();
-        arbi_pdl_release();
 #pragma unroll
         for (int q = 0; q < NS - 1; ++q) {
             if (q < kc) {
@@ -1912,7 +1911,6 @@ __device__ __forceinline__ void w4a16_moe_smem_k_loop_fp8(
             }
         }
         arbi_pdl_wait();
-        arbi_pdl_release();
 #pragma unroll
         for (int q = 0; q < NS - 1; ++q) {
             if (q < kc) {
@@ -2080,7 +2078,6 @@ __device__ __forceinline__ void w4a16_moe_smem_k_loop_f16(
             }
         }
         arbi_pdl_wait();
-        arbi_pdl_release();
 #pragma unroll
         for (int q = 0; q < NS - 1; ++q) {
             if (q < kc) {
@@ -2142,10 +2139,10 @@ __device__ __forceinline__ void w4a16_moe_smem_k_loop_f16(
 
 // ---------------------------------------------------------------------------
 // Path B2: Gate/Up + Fused Activation (KChunk=128, NS=4 -> 27.1 KiB -> 3 CTAs/SM)
-//          + Optional Fused Shared Expert (blockIdx.x >= max_tiles * nblk)
+//          + Optional Fused Shared Expert FIRST (blockIdx.x < sh_ctas)
 // ---------------------------------------------------------------------------
 template <int KChunk, int NS, bool IsMxFp4 = false, bool NonGated = false>
-__global__ __launch_bounds__(kW4A16Threads, 3) void w4a16_moe_gate_up_kernel(
+__global__ __launch_bounds__(kW4A16Threads, (NS <= 3) ? 4 : 3) void w4a16_moe_gate_up_kernel(
     const int32_t* __restrict__ tile_expert,
     const int32_t* __restrict__ tile_start,
     const int32_t* __restrict__ tile_count,
@@ -2166,15 +2163,14 @@ __global__ __launch_bounds__(kW4A16Threads, 3) void w4a16_moe_gate_up_kernel(
     float inv_p1,
     int T,
     int max_tiles,
-    W4A16SharedParams sh)
+    W4A16SharedParams sh,
+    int sh_ctas)
 {
     extern __shared__ __align__(128) uint8_t smem[];
     __shared__ int s_arow[kW4A16TT];
     arbi_pdl_wait();
-    arbi_pdl_release();
 
     const int nblk = (NonGated ? inter : (2 * inter)) / kW4A16Rows;
-    const int routed_ctas = max_tiles * nblk;
     const int bid = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2182,14 +2178,17 @@ __global__ __launch_bounds__(kW4A16Threads, 3) void w4a16_moe_gate_up_kernel(
     const int g = lane >> 2;
     const int c = lane & 3;
 
-    if (bid >= routed_ctas) {
+    if (bid < sh_ctas) {
         const int sh_nblk = (NonGated ? sh.sh_inter : (2 * sh.sh_inter)) / kW4A16Rows;
-        const int sh_bid = bid - routed_ctas;
+        const int sh_bid = bid;
         const int sh_t_tile = sh_bid / sh_nblk;
         const int sh_rblk = sh_bid - sh_t_tile * sh_nblk;
         const int t0 = sh_t_tile * kW4A16TT;
         const int n = min(kW4A16TT, T - t0);
-        if (n <= 0) return;
+        if (n <= 0) {
+            arbi_pdl_release();
+            return;
+        }
 
         const int i0 = sh_rblk * (NonGated ? kW4A16Rows : 32);
         const int ch = NonGated ? (i0 + warp * 16 + 2 * g) : (i0 + warp * 8 + g);
@@ -2245,13 +2244,16 @@ __global__ __launch_bounds__(kW4A16Threads, 3) void w4a16_moe_gate_up_kernel(
                 }
             }
         }
+        arbi_pdl_release();
         return;
     }
 
     const int total_tiles = *total_tiles_ptr;
-    const int tile0 = bid / nblk;
-    const int rblk = bid - tile0 * nblk;
+    const int routed_bid = bid - sh_ctas;
+    const int tile0 = routed_bid / nblk;
+    const int rblk = routed_bid - tile0 * nblk;
     if (tile0 >= total_tiles) {
+        arbi_pdl_release();
         return;
     }
 
@@ -2301,16 +2303,17 @@ __global__ __launch_bounds__(kW4A16Threads, 3) void w4a16_moe_gate_up_kernel(
             }
         }
     }
+    arbi_pdl_release();
 }
 
 // ---------------------------------------------------------------------------
 // Path B3: Down Projection ONLY (zero __threadfence, zero ticket atomics!)
-//          + Optional Fused Shared Expert Down (blockIdx.x >= max_tiles * nblk)
+//          + Optional Fused Shared Expert Down FIRST (blockIdx.x < sh_ctas)
 // Writes compact BF16 slot_out [slots, H], pre-PDL-wait prefetches w2 weights,
-// 27.1 KiB SMEM (NS=4) -> 3 CTAs/SM = 12 warps/SM.
+// 20.3 KiB SMEM (NS=3, sm_120+ -> 4 CTAs/SM = 16 warps/SM) or 27.1 KiB (NS=4).
 // ---------------------------------------------------------------------------
 template <int KChunk, int NS, bool IsMxFp4 = false>
-__global__ __launch_bounds__(kW4A16Threads, 3) void w4a16_moe_down_kernel(
+__global__ __launch_bounds__(kW4A16Threads, (NS <= 3) ? 4 : 3) void w4a16_moe_down_kernel(
     const int32_t* __restrict__ tile_expert,
     const int32_t* __restrict__ tile_start,
     const int32_t* __restrict__ tile_count,
@@ -2326,13 +2329,13 @@ __global__ __launch_bounds__(kW4A16Threads, 3) void w4a16_moe_down_kernel(
     int H_dim,
     int T,
     int max_tiles,
-    W4A16SharedParams sh)
+    W4A16SharedParams sh,
+    int sh_ctas)
 {
     extern __shared__ __align__(128) uint8_t smem[];
     __shared__ int s_arow[kW4A16TT];
 
     const int nblk = H_dim / kW4A16Rows;
-    const int routed_ctas = max_tiles * nblk;
     const int bid = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -2340,8 +2343,8 @@ __global__ __launch_bounds__(kW4A16Threads, 3) void w4a16_moe_down_kernel(
     const int g = lane >> 2;
     const int c = lane & 3;
 
-    if (bid >= routed_ctas) {
-        const int sh_bid = bid - routed_ctas;
+    if (bid < sh_ctas) {
+        const int sh_bid = bid;
         const int sh_t_tile = sh_bid / nblk;
         const int sh_rblk = sh_bid - sh_t_tile * nblk;
         const int t0 = sh_t_tile * kW4A16TT;
@@ -2391,11 +2394,13 @@ __global__ __launch_bounds__(kW4A16Threads, 3) void w4a16_moe_down_kernel(
                     sh.sh_out + static_cast<size_t>(t0 + t) * H_dim + ch) = v;
             }
         }
+        arbi_pdl_release();
         return;
     }
 
-    const int tile = bid / nblk;
-    const int rblk = bid - tile * nblk;
+    const int routed_bid = bid - sh_ctas;
+    const int tile = routed_bid / nblk;
+    const int rblk = routed_bid - tile * nblk;
     const int total_tiles = *total_tiles_ptr;
     if (tile >= total_tiles) {
         arbi_pdl_wait();
@@ -2439,6 +2444,7 @@ __global__ __launch_bounds__(kW4A16Threads, 3) void w4a16_moe_down_kernel(
                 slot_out + static_cast<size_t>(dst[e0 + t]) * H_dim + ch) = v;
         }
     }
+    arbi_pdl_release();
 }
 
 // ---------------------------------------------------------------------------
@@ -2485,7 +2491,6 @@ __global__ __launch_bounds__(32) void w4a16_moe_vec_combine_kernel(
     }
 
     arbi_pdl_wait();
-    arbi_pdl_release();
 
     const uint2* slot_u2 = reinterpret_cast<const uint2*>(slot_out);
     for (int q = 0; q < top_k; ++q) {
@@ -2529,6 +2534,7 @@ __global__ __launch_bounds__(32) void w4a16_moe_vec_combine_kernel(
     } else {
         *reinterpret_cast<float4*>(out_p) = make_float4(a0, a1, a2, a3);
     }
+    arbi_pdl_release();
 }
 
 }  // namespace arbi_streamk_nvfp4
