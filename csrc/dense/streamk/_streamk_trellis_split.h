@@ -23,7 +23,7 @@ inline constexpr int kMinWholeSteps = 96;
 // would leave the rest less than a wave to spread. Past that the whole waves run as tiles and the tail streams alone
 // when it gives every SM kMinSteps, else with one whole wave; and every tile streams when the waves left whole are
 // too short to pay for the second launch.
-constexpr int sk_tiles(int tiles, int k_tiles, int sms, bool block_wide = false)
+constexpr int sk_tiles(int tiles, int k_tiles, int sms, bool block_wide = false, int min_whole_steps = kMinWholeSteps)
 {
     const int tail = tiles % sms;
     if (tail == 0) return 0;
@@ -42,9 +42,9 @@ constexpr int sk_tiles(int tiles, int k_tiles, int sms, bool block_wide = false)
     if (whole == 0 && static_cast<int64_t>(tiles) * k_tiles <= static_cast<int64_t>(tiles) * (kMinSteps / 2)) return 0;
     if (whole < 2) return tiles;
     if (static_cast<int64_t>(tail) * k_tiles >= static_cast<int64_t>(sms) * kMinSteps &&
-        whole * k_tiles >= kMinWholeSteps)
+        whole * k_tiles >= min_whole_steps)
         return tail;
-    if ((whole - 1) * k_tiles >= kMinWholeSteps) return sms + tail;
+    if ((whole - 1) * k_tiles >= min_whole_steps) return sms + tail;
     return tiles;
 }
 

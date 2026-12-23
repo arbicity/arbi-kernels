@@ -70,7 +70,8 @@ struct TrellisPrefillPlan {
 };
 
 static TrellisPrefillPlan plan_trellis_prefill(
-    int M, int N, int K, int codebook_id, int sm_count, int max_slots_256, bool streamk_slots_ok, bool force256 = false)
+    int M, int N, int K, int codebook_id, int sm_count, int max_slots_256, bool streamk_slots_ok,
+    bool force256 = false, int min_whole_steps = trellis_split::kMinWholeSteps)
 {
     TrellisPrefillPlan plan;
     const int S = sm_count;
@@ -84,7 +85,7 @@ static TrellisPrefillPlan plan_trellis_prefill(
     if (force256) use256 = true;
     if (use256) {
         plan.tile256 = true;
-        const int sk_tiles = max_slots_256 < 1 ? 0 : trellis_split::sk_tiles(t256, k_tiles, S, force256);
+        const int sk_tiles = max_slots_256 < 1 ? 0 : trellis_split::sk_tiles(t256, k_tiles, S, force256, min_whole_steps);
         plan.dp_tiles = t256 - sk_tiles;
         plan.sk_ctas = trellis_split::sk_ctas(sk_tiles, k_tiles, S, max_slots_256);
         return plan;
@@ -309,9 +310,12 @@ static void streamk_arbi_dense_trellis_zerodrain_impl(
         static_cast<int>(tile_done.numel()));
     // Past the skinny kernel's per-block rows, per-block scales are read by the 256-row kernels at every row count.
     const bool block_wide = block_stride > 0 && M > trellis_pb::kBlockScaleRows;
+    // On Blackwell (sm_120+), single-launch 0-spill gemm_sk_kernel avoids the 2-launch DP+SK wave-drain
+    // gap for grids up to ~6 waves; require >= 256 whole K-steps before splitting into 2 launches.
+    const int min_whole_steps = (_cached_trellis_cc(dev) >= 120) ? 256 : trellis_split::kMinWholeSteps;
     TrellisPrefillPlan plan = plan_trellis_prefill(
         M, N, K, static_cast<int>(codebook_id), sm_count, max_slots_256,
-        max_slots >= std::min(wave_ctas, total_work), block_wide);
+        max_slots >= std::min(wave_ctas, total_work), block_wide, min_whole_steps);
     const int max_smem_optin = _cached_trellis_max_smem_optin(dev);
     if (block_wide && group < 128 && plan.dp_tiles > 0 &&
         !trellis_group_dp_fits(static_cast<int>(r_bits), group, max_smem_optin)) {
