@@ -186,7 +186,7 @@ jobs:
       - name: Build arm64 CUDA cp312-abi3 wheel (GH200/GB200/GB300/DGX Spark)
         env:
           CUDA_HOME: /usr/local/cuda
-          ARBI_CUDA_ARCH_LIST: "8.7;9.0+PTX;12.0+PTX"
+          ARBI_CUDA_ARCH_LIST: "8.7;9.0+PTX;12.0a;12.1a"
           CUDA_TAG: "cu130"
           CCACHE_DIR: /tmp/ccache
           CCACHE_MAXSIZE: "4G"
