@@ -47,12 +47,6 @@ struct W8A16StageCfg {
     static_assert(w_slot % 16 == 0 && slot % 16 == 0, "stage alignment");
 };
 
-__device__ __forceinline__ void w8a16_cp_async4(void* dst, const void* src)
-{
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(w4a16_smem_u32(dst)), "l"(src)
-                 : "memory");
-}
-
 __device__ __forceinline__ uint32_t w8a16_e4m3x2_f16x2(uint16_t raw)
 {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
@@ -347,145 +341,87 @@ __global__ __launch_bounds__(64, 8) void w8a16_moe_t1_down_combine_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Path B shared K-loop: XOR-swizzled 128B MXFP8 + BF16 m16n8k16 MMA (3 CTAs/SM)
+// Path B weight-tile policy: XOR-swizzled 128B MXFP8 + BF16 m16n8k16 MMA (3 CTAs/SM)
 // ---------------------------------------------------------------------------
-template <int KChunk, int NS, bool GU, bool PdlWaitAfterPrefetch>
-__device__ __forceinline__ void w8a16_moe_smem_k_loop(
-    uint8_t* __restrict__ smem,
-    const uint8_t* __restrict__ w_code_base,
-    const uint8_t* __restrict__ w_scale_base,
-    int row_off0,
-    int row_off1,
-    int K,
-    int n,
-    const int* __restrict__ s_arow,
-    const __nv_bfloat16* __restrict__ X,
-    float (&acc)[4])
-{
+template <int KChunk>
+struct W8A16MxFp8TilePolicy {
     static_assert(KChunk == 128, "W8A16 MoE Path B uses KChunk=128");
-    using C = W8A16StageCfg<KChunk, NS>;
+    using C = W8A16StageCfg<KChunk, 1>;
+    using ActT = __nv_bfloat16;
 
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int c = lane & 3;
-    const int kc = K / KChunk;
-    const size_t code_stride = static_cast<size_t>(K);
-    const size_t scale_stride = static_cast<size_t>(K >> 5);
+    static constexpr int kChunk = KChunk;
+    static constexpr int kCodeB = C::code_b;
+    static constexpr int kWCodeBytes = C::w_code_bytes;
+    static constexpr int kWSlot = C::w_slot;
+    static constexpr int kAst = C::ast;
+    static constexpr int kSlot = C::slot;
+    static constexpr bool kReleasePdlAfterWait = true;
 
-    auto w_row_idx = [&](int r) -> int {
-        if constexpr (GU) {
-            return r < 32 ? (row_off0 + r) : (row_off1 + (r - 32));
-        } else {
-            return row_off0 + r;
-        }
+    struct Params {
+        const uint8_t* w_scale_base = nullptr;
     };
 
-    constexpr int kWCopies = C::w_code_bytes / (kW4A16Threads * 16);  // 4
-    const uint8_t* wc_src[kWCopies];
-    uint32_t wc_dst_off[kWCopies];
-#pragma unroll
-    for (int j = 0; j < kWCopies; ++j) {
-        const int id = tid + kW4A16Threads * j;
-        const int r = id >> 3;
-        const int col16 = id & 7;
-        wc_src[j] = w_code_base + static_cast<size_t>(w_row_idx(r)) * code_stride + col16 * 16;
-        wc_dst_off[j] = static_cast<uint32_t>(r * C::code_b + ((col16 ^ (r & 7)) << 4));
+    const uint8_t* ws_src;
+
+    static __device__ __forceinline__ size_t code_stride(int K) { return static_cast<size_t>(K); }
+    static __device__ __forceinline__ uint32_t code_smem_off(int r, int col16)
+    {
+        return static_cast<uint32_t>(r * kCodeB + ((col16 ^ (r & 7)) << 4));
     }
-
-    const uint8_t* ws_src =
-        tid < kW4A16Rows ? (w_scale_base + static_cast<size_t>(w_row_idx(tid)) * scale_stride)
-                         : nullptr;
-
-    const int a_t = tid >> 4;
-    const int a_col16 = tid & 15;
-    const uint16_t* a_src =
-        a_t < n ? (reinterpret_cast<const uint16_t*>(X) + static_cast<size_t>(s_arow[a_t]) * K +
-                   a_col16 * 8)
-                : nullptr;
-    const uint32_t a_dst_off = static_cast<uint32_t>(C::w_slot + a_t * C::ast + a_col16 * 16);
-
-    auto load_w = [&](int q, int s) {
-        uint8_t* st = smem + s * C::slot;
-#pragma unroll
-        for (int j = 0; j < kWCopies; ++j) {
-            w4a16_cp_async16_w(st + wc_dst_off[j], wc_src[j] + static_cast<size_t>(q) * C::code_b);
-        }
-        if (tid < kW4A16Rows) {
-            w8a16_cp_async4(st + C::w_code_bytes + tid * 8, ws_src + static_cast<size_t>(q) * 4);
-        }
-    };
-
-    auto load_a = [&](int q, int s) {
-        uint8_t* st = smem + s * C::slot;
-        if (a_src != nullptr) {
-            w4a16_cp_async16(st + a_dst_off, a_src + static_cast<size_t>(q) * KChunk);
-        } else {
-            *reinterpret_cast<uint4*>(st + a_dst_off) = make_uint4(0u, 0u, 0u, 0u);
-        }
-    };
-
-    if constexpr (PdlWaitAfterPrefetch) {
-#pragma unroll
-        for (int q = 0; q < NS - 1; ++q) {
-            if (q < kc) {
-                load_w(q, q);
-            }
-        }
-        arbi_pdl_wait();
-        arbi_pdl_release();
-#pragma unroll
-        for (int q = 0; q < NS - 1; ++q) {
-            if (q < kc) {
-                load_a(q, q);
-            }
-            w4a16_cp_commit();
-        }
-    } else {
-#pragma unroll
-        for (int q = 0; q < NS - 1; ++q) {
-            if (q < kc) {
-                load_w(q, q);
-                load_a(q, q);
-            }
-            w4a16_cp_commit();
-        }
-    }
-
-    acc[0] = acc[1] = acc[2] = acc[3] = 0.0f;
     // Consecutive g = 0..7 rows for both GU and down -> 0 smem bank conflicts with XOR swizzle!
-    const int ra = GU ? (8 * warp + g) : (16 * warp + g);
-    const int rb = GU ? (32 + 8 * warp + g) : (16 * warp + 8 + g);
-    const int ra_swz = ra & 7;
-    const int rb_swz = rb & 7;
+    template <bool GU>
+    static __device__ __forceinline__ int row_a(int warp, int g_idx)
+    {
+        return GU ? (8 * warp + g_idx) : (16 * warp + g_idx);
+    }
+    template <bool GU>
+    static __device__ __forceinline__ int row_b(int warp, int g_idx)
+    {
+        return GU ? (32 + 8 * warp + g_idx) : (16 * warp + 8 + g_idx);
+    }
 
-    int stage = 0;
-#pragma unroll 1
-    for (int q = 0; q < kc; ++q) {
-        w4a16_cp_wait<NS - 2>();
-        __syncthreads();
-        const int next_q = q + NS - 1;
-        if (next_q < kc) {
-            const int next_s = (stage + NS - 1) % NS;
-            load_w(next_q, next_s);
-            load_a(next_q, next_s);
+    template <typename RowFn>
+    __device__ __forceinline__ W8A16MxFp8TilePolicy(
+        const Params& p, int tid, int K, RowFn w_row_idx)
+    {
+        const size_t scale_stride = static_cast<size_t>(K >> 5);
+        ws_src = tid < kW4A16Rows
+                     ? (p.w_scale_base + static_cast<size_t>(w_row_idx(tid)) * scale_stride)
+                     : nullptr;
+    }
+
+    __device__ __forceinline__ void load_extra_w(uint8_t* st, int q, int tid) const
+    {
+        if (tid < kW4A16Rows) {
+            w4a16_cp_async4(st + kWCodeBytes + tid * 8, ws_src + static_cast<size_t>(q) * 4);
         }
-        w4a16_cp_commit();
+    }
 
-        const uint8_t* st = smem + stage * C::slot;
-        const uint8_t* wc_ra = st + ra * C::code_b;
-        const uint8_t* wc_rb = st + rb * C::code_b;
-        const uint32_t sa_raw = *reinterpret_cast<const uint32_t*>(st + C::w_code_bytes + ra * 8);
-        const uint32_t sb_raw = *reinterpret_cast<const uint32_t*>(st + C::w_code_bytes + rb * 8);
-        const uint8_t* a_row = st + C::w_slot + g * C::ast + 4 * c;
+    __device__ __forceinline__ void compute_stage(
+        const uint8_t* st,
+        int /*q*/,
+        int ra,
+        int rb,
+        int g,
+        int c,
+        int /*g_ra*/,
+        int /*g_rb*/,
+        float (&acc)[4]) const
+    {
+        const uint8_t* wc_ra = st + ra * kCodeB;
+        const uint8_t* wc_rb = st + rb * kCodeB;
+        const uint32_t sa_raw = *reinterpret_cast<const uint32_t*>(st + kWCodeBytes + ra * 8);
+        const uint32_t sb_raw = *reinterpret_cast<const uint32_t*>(st + kWCodeBytes + rb * 8);
+        const uint8_t* a_row = st + kWSlot + g * kAst + 4 * c;
+        const int ra_swz = ra & 7;
+        const int rb_swz = rb & 7;
 
 #pragma unroll
         for (int mp = 0; mp < 4; ++mp) {
             const uint32_t sa_bf2 = w8a16_ue8m0_bf16x2((sa_raw >> (mp * 8)) & 0xFFu);
             const uint32_t sb_bf2 = w8a16_ue8m0_bf16x2((sb_raw >> (mp * 8)) & 0xFFu);
 
-            #pragma unroll
+#pragma unroll
             for (int sub = 0; sub < 2; ++sub) {
                 const int m = 2 * mp + sub;
                 const uint8_t* pa = wc_ra + ((m ^ ra_swz) << 4);
@@ -507,10 +443,8 @@ __device__ __forceinline__ void w8a16_moe_smem_k_loop(
                 w8a16_mma_m16n8k16_bf16(acc, a_frag, b0, b1);
             }
         }
-        stage = (stage + 1 == NS) ? 0 : (stage + 1);
     }
-    w4a16_cp_wait<0>();
-}
+};
 
 // ---------------------------------------------------------------------------
 // Path B2: MXFP8 Gate/Up + Fused Activation (KChunk=128, NS=3 -> 3 CTAs/SM)
@@ -572,8 +506,8 @@ __global__ __launch_bounds__(kW4A16Threads, 3) void w8a16_moe_gate_up_kernel(
     const uint8_t* ws_e = w_scale + static_cast<size_t>(e) * exp_scale_stride;
 
     float acc[4];
-    w8a16_moe_smem_k_loop<KChunk, NS, true, false>(
-        smem, wc_e, ws_e, i0, inter + i0, K, n, s_arow, X_bf16, acc);
+    moe_smem_k_loop<W8A16MxFp8TilePolicy<KChunk>, NS, true, false>(
+        smem, wc_e, i0, inter + i0, K, n, s_arow, X_bf16, acc, {ws_e});
 
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
@@ -640,8 +574,8 @@ __global__ __launch_bounds__(kW4A16Threads, 3) void w8a16_moe_down_kernel(
     const uint8_t* ws_e = w_scale + static_cast<size_t>(e) * exp_scale_stride;
 
     float acc[4];
-    w8a16_moe_smem_k_loop<KChunk, NS, false, true>(
-        smem, wc_e, ws_e, n0, 0, inter, n, s_arow, H, acc);
+    moe_smem_k_loop<W8A16MxFp8TilePolicy<KChunk>, NS, false, true>(
+        smem, wc_e, n0, 0, inter, n, s_arow, H, acc, {ws_e});
 
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
