@@ -20,6 +20,7 @@
 
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 
 #include "moe/nvfp4/_streamk_drive.cuh"
@@ -247,6 +248,171 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks) streamk_nvfp4_
     }
     arbi_pdl_release();
 }
+
+// ---------------------------------------------------------------------------
+// Shared Consumer K-Step & Register-Epilogue Dispatch Helpers for TMA Kernels
+// ---------------------------------------------------------------------------
+template <
+    typename Policy,
+    bool UseWScaleTma,
+    int kLM,
+    bool kDoubleBufA,
+    int kAScaleStride = kNvFp4ScaleSlotBytes,
+    int kATerms = 1,
+    int kATermCodeBytes = 0,
+    int kATermScaleBytes = 0,
+    int kMPerWarp,
+    int kNPairs>
+__device__ __forceinline__ void nvfp4_tma_consume_kstep(
+    uint32_t a_base,
+    uint32_t b_base_sm,
+    const uint8_t* as_sc,
+    const uint8_t* bs_sc,
+    const uint32_t (&a_off)[2],
+    const uint32_t (&b_off)[2],
+    const int (&b_base)[kNPairs],
+    int sfa_row,
+    int g,
+    int ks,
+    float (&acc)[kMPerWarp][kNPairs * 2][4])
+{
+    constexpr int kBScaleStride = UseWScaleTma ? 16 : kNvFp4ScaleSlotBytes;
+    #pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        uint32_t bf[kNPairs][4];
+        uint32_t sfb0[kNPairs], sfb1[kNPairs];
+        #pragma unroll
+        for (int p = 0; p < kNPairs; ++p) {
+            if constexpr (Policy::kIsW4A8) {
+                uint32_t bf_raw_p[4];
+                const uint32_t b_off_ks = (ks & 1) ? b_off[1] : b_off[0];
+                nvfp4_ldmatrix_x4_u32(bf_raw_p, b_base_sm + b_off_ks + b_base[p] * 64);
+                Policy::unpack_b_quad(bf_raw_p[s], bf[p][0], bf[p][1]);
+                Policy::unpack_b_quad(bf_raw_p[2 + s], bf[p][2], bf[p][3]);
+            } else {
+                nvfp4_ldmatrix_x4_u32(bf[p], b_base_sm + b_off[s] + b_base[p] * 64);
+            }
+            sfb0[p] = Policy::load_scale_step(bs_sc + (b_base[p] + g) * kBScaleStride, s);
+            sfb1[p] = Policy::load_scale_step(bs_sc + (b_base[p] + 8 + g) * kBScaleStride, s);
+        }
+        #pragma unroll
+        for (int t = 0; t < kATerms; ++t) {
+            const uint32_t a_base_t = a_base + t * kATermCodeBytes;
+            const uint8_t* as_sc_t = as_sc + t * kATermScaleBytes;
+            if constexpr (kDoubleBufA && kLM > 1) {
+                uint32_t af[2][4];
+                uint32_t sfa[2];
+                nvfp4_ldmatrix_x4_u32(af[0], a_base_t + a_off[s]);
+                sfa[0] = Policy::load_scale_step(as_sc_t + sfa_row * kAScaleStride, s);
+                #pragma unroll
+                for (int m_i = 0; m_i < kLM; ++m_i) {
+                    if (m_i + 1 < kLM) {
+                        nvfp4_ldmatrix_x4_u32(
+                            af[(m_i + 1) & 1], a_base_t + a_off[s] + (m_i + 1) * 16 * 64);
+                        sfa[(m_i + 1) & 1] = Policy::load_scale_step(
+                            as_sc_t + (sfa_row + (m_i + 1) * 16) * kAScaleStride, s);
+                    }
+                    const int cur = m_i & 1;
+                    #pragma unroll
+                    for (int p = 0; p < kNPairs; ++p) {
+                        Policy::mma_inplace(
+                            acc[m_i][2 * p], af[cur], bf[p][0], bf[p][1], sfa[cur], sfb0[p]);
+                        Policy::mma_inplace(
+                            acc[m_i][2 * p + 1], af[cur], bf[p][2], bf[p][3], sfa[cur], sfb1[p]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int m_i = 0; m_i < kLM; ++m_i) {
+                    uint32_t af[4];
+                    nvfp4_ldmatrix_x4_u32(af, a_base_t + a_off[s] + m_i * 16 * 64);
+                    const uint32_t sfa_s = Policy::load_scale_step(
+                        as_sc_t + (sfa_row + m_i * 16) * kAScaleStride, s);
+                    #pragma unroll
+                    for (int p = 0; p < kNPairs; ++p) {
+                        Policy::mma_inplace(
+                            acc[m_i][2 * p], af, bf[p][0], bf[p][1], sfa_s, sfb0[p]);
+                        Policy::mma_inplace(
+                            acc[m_i][2 * p + 1], af, bf[p][2], bf[p][3], sfa_s, sfb1[p]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <int TileM, int kTileN, int EpilogueMode, int Terms = 1>
+__device__ __forceinline__ void dispatch_moe_reg_epilogue(
+    const MoeUnit& unit,
+    const float (&acc)[TileM / 32][kTileN / 32][4],
+    int ct,
+    __nv_bfloat16* out,
+    uint8_t* out_scale,
+    const float* a_gs,
+    const float* w_gs,
+    const int32_t* token_ids,
+    const float* routing_weights,
+    int M_total,
+    int N,
+    int w_groups,
+    float act_p0,
+    float act_p1,
+    int m0_override = -1,
+    int m_per_warp_lim = TileM / 32,
+    const int32_t* a_gs_idx = nullptr)
+{
+    if constexpr (EpilogueMode == 0) {
+        RegStoreBf16Epilogue<TileM, kTileN, 2, 4> ep{
+            out, a_gs, w_gs, nullptr, N, M_total, w_groups, 0, 1.0f, a_gs_idx};
+        ep(unit, acc, ct, m0_override, m_per_warp_lim);
+    } else if constexpr (EpilogueMode == 1) {
+        RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false> ep{
+            out, a_gs, w_gs, N >> 1, w_groups, 0.0f, 0.0f, a_gs_idx};
+        ep(unit, acc, ct, m0_override, m_per_warp_lim);
+    } else if constexpr (EpilogueMode == 3) {
+        RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, true> ep{
+            out, a_gs, w_gs, N >> 1, w_groups, act_p0, act_p1, a_gs_idx};
+        ep(unit, acc, ct, m0_override, m_per_warp_lim);
+    } else if constexpr (EpilogueMode == 4) {
+        RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false, float> ep{
+            reinterpret_cast<float*>(out), a_gs, w_gs, N >> 1, w_groups, 0.0f, 0.0f, a_gs_idx};
+        ep(unit, acc, ct, m0_override, m_per_warp_lim);
+    } else if constexpr (EpilogueMode == 5) {
+        RegClampedRelu2Bf16Epilogue<TileM, kTileN, 2, 4> ep{
+            out, a_gs, w_gs, N, M_total, w_groups, act_p0};
+        ep(unit, acc, ct, m0_override, m_per_warp_lim);
+    } else if constexpr (EpilogueMode == 6) {
+        RegClampedRelu2MxFp8Epilogue<TileM, kTileN, 2, 4> ep{
+            reinterpret_cast<uint8_t*>(out),
+            const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(routing_weights)),
+            a_gs, w_gs, N, M_total, w_groups, act_p0};
+        ep(unit, acc, ct, m0_override, m_per_warp_lim);
+    } else if constexpr (EpilogueMode == 7) {
+        RegFusedSiluMulNvFp4Epilogue<TileM, kTileN, 2, 4, Terms> ep{
+            reinterpret_cast<uint8_t*>(out), out_scale, a_gs, w_gs, M_total, N >> 1, w_groups,
+            act_p0, a_gs_idx};
+        ep(unit, acc, ct, m0_override, m_per_warp_lim);
+    } else {
+        RegWeightedScatterAddBf16Epilogue<TileM, kTileN, 2, 4> ep{
+            out, a_gs, w_gs, token_ids, routing_weights, N, w_groups};
+        ep(unit, acc, ct, m0_override, m_per_warp_lim);
+    }
+}
+
+struct NvFp4TmaASrc {
+    NvFp4TmaDesc a_code_desc;
+    NvFp4TmaDesc a_code_desc_32;
+    NvFp4TmaDesc a_code_desc_64;
+    NvFp4TmaDesc a_scale_desc;
+    NvFp4TmaDesc a_scale_desc_32;
+    NvFp4TmaDesc a_scale_desc_64;
+};
+
+struct NvFp4GatherASrc {
+    const uint8_t* a_code;
+    const uint8_t* a_scale;
+    int A_rows;
+};
 
 // ---------------------------------------------------------------------------
 // Blackwell sm_120a 3D-TMA + Warp-Specialized Persistent Hybrid DP+Stream-K
@@ -486,6 +652,11 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_dense_kernel(
     const int lb_off = ((mi >> 1) << 3) + ri;
     const int sfa_row = m0 + g + ((lane & 1) << 3);
 
+    int b_base[kNPairs];
+    #pragma unroll
+    for (int p = 0; p < kNPairs; ++p) {
+        b_base[p] = warp_n * (kNPairs * 16) + p * 16;
+    }
     uint32_t a_off[2], b_off[2];
     #pragma unroll
     for (int s = 0; s < 2; ++s) {
@@ -565,51 +736,15 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_dense_kernel(
                 const uint32_t a_base = smem_u32addr(sh.a_codes[stage]);
                 const uint32_t b_base_sm =
                     smem_u32addr(sh.b_codes[Policy::kIsW4A8 ? b_slot : stage]);
-
-                #pragma unroll
-                for (int s = 0; s < 2; ++s) {
-                    uint32_t bf[kNPairs][4];
-                    uint32_t sfb0[kNPairs], sfb1[kNPairs];
-                    #pragma unroll
-                    for (int p = 0; p < kNPairs; ++p) {
-                        const int bb = warp_n * (kNPairs * 16) + p * 16;
-                        if constexpr (Policy::kIsW4A8) {
-                            uint32_t bf_raw_p[4];
-                            const uint32_t b_off_ks = (ks & 1) ? b_off[1] : b_off[0];
-                            nvfp4_ldmatrix_x4_u32(bf_raw_p, b_base_sm + b_off_ks + bb * 64);
-                            Policy::unpack_b_quad(bf_raw_p[s], bf[p][0], bf[p][1]);
-                            Policy::unpack_b_quad(bf_raw_p[2 + s], bf[p][2], bf[p][3]);
-                        } else {
-                            nvfp4_ldmatrix_x4_u32(bf[p], b_base_sm + b_off[s] + bb * 64);
-                        }
-                        if constexpr (UseWScaleTma) {
-                            const uint8_t* bs_sc =
-                                sh.b_scales.tma[sc_slot] + ((ks & kWsMask) * kScaleBytesStage);
-                            sfb0[p] = Policy::load_scale_step(bs_sc + (bb + g) * 16, s);
-                            sfb1[p] = Policy::load_scale_step(bs_sc + (bb + 8 + g) * 16, s);
-                        } else {
-                            const uint8_t* bs_sc = sh.b_scales.cp[stage];
-                            sfb0[p] = Policy::load_scale_step(
-                                bs_sc + (bb + g) * kNvFp4ScaleSlotBytes, s);
-                            sfb1[p] = Policy::load_scale_step(
-                                bs_sc + (bb + 8 + g) * kNvFp4ScaleSlotBytes, s);
-                        }
-                    }
-                    #pragma unroll
-                    for (int m_i = 0; m_i < kLM; ++m_i) {
-                        uint32_t af[4];
-                        nvfp4_ldmatrix_x4_u32(af, a_base + a_off[s] + m_i * 16 * 64);
-                        const uint32_t sfa_s = Policy::load_scale_step(
-                            sh.a_scales[stage] + (sfa_row + m_i * 16) * kNvFp4ScaleSlotBytes, s);
-                        #pragma unroll
-                        for (int p = 0; p < kNPairs; ++p) {
-                            Policy::mma_inplace(
-                                acc[m_i][2 * p], af, bf[p][0], bf[p][1], sfa_s, sfb0[p]);
-                            Policy::mma_inplace(
-                                acc[m_i][2 * p + 1], af, bf[p][2], bf[p][3], sfa_s, sfb1[p]);
-                        }
-                    }
+                const uint8_t* bs_sc = nullptr;
+                if constexpr (UseWScaleTma) {
+                    bs_sc = sh.b_scales.tma[sc_slot] + ((ks & kWsMask) * kScaleBytesStage);
+                } else {
+                    bs_sc = sh.b_scales.cp[stage];
                 }
+                nvfp4_tma_consume_kstep<Policy, UseWScaleTma, kLM, /*kDoubleBufA=*/true>(
+                    a_base, b_base_sm, sh.a_scales[stage], bs_sc, a_off, b_off, b_base, sfa_row,
+                    g, ks, acc);
                 tma_fence_async_reads();
                 __syncwarp();
                 if (lane == 0) {
@@ -1036,54 +1171,15 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
                     const uint32_t a_base = smem_u32addr(sh.a_codes[stage]);
                     const uint32_t b_base_sm =
                         smem_u32addr(sh.b_codes[(kTwoTerm || Policy::kIsW4A8) ? b_slot : stage]);
-
-                    #pragma unroll
-                    for (int s = 0; s < 2; ++s) {
-                        uint32_t bf[4][4];
-                        uint32_t sfb0[4], sfb1[4];
-                        #pragma unroll
-                        for (int p = 0; p < 4; ++p) {
-                            if constexpr (Policy::kIsW4A8) {
-                                uint32_t bf_raw_p[4];
-                                const uint32_t b_off_ks = (ks & 1) ? b_off[1] : b_off[0];
-                                nvfp4_ldmatrix_x4_u32(
-                                    bf_raw_p, b_base_sm + b_off_ks + b_base[p] * 64);
-                                Policy::unpack_b_quad(bf_raw_p[s], bf[p][0], bf[p][1]);
-                                Policy::unpack_b_quad(bf_raw_p[2 + s], bf[p][2], bf[p][3]);
-                            } else {
-                                nvfp4_ldmatrix_x4_u32(
-                                    bf[p], b_base_sm + b_off[s] + b_base[p] * 64);
-                            }
-                            if constexpr (UseWScaleTma) {
-                                const uint8_t* bs_sc =
-                                    sh.b_scales.tma[sc_slot] + ((ks & kWsMask) * kScaleBytesStage);
-                                sfb0[p] = Policy::load_scale_step(bs_sc + (b_base[p] + g) * 16, s);
-                                sfb1[p] =
-                                    Policy::load_scale_step(bs_sc + (b_base[p] + 8 + g) * 16, s);
-                            } else {
-                                const uint8_t* bs_sc = sh.b_scales.cp[kTwoTerm ? b_slot : stage];
-                                sfb0[p] = Policy::load_scale_step(
-                                    bs_sc + (b_base[p] + g) * kNvFp4ScaleSlotBytes, s);
-                                sfb1[p] = Policy::load_scale_step(
-                                    bs_sc + (b_base[p] + 8 + g) * kNvFp4ScaleSlotBytes, s);
-                            }
-                        }
-                        #pragma unroll
-                        for (int m_i = 0; m_i < kLM; ++m_i) {
-                            uint32_t af[4];
-                            nvfp4_ldmatrix_x4_u32(af, a_base + a_off[s] + m_i * 16 * 64);
-                            const uint32_t sfa_s = Policy::load_scale_step(
-                                sh.a_scales[stage] + (sfa_row + m_i * 16) * kNvFp4ScaleSlotBytes,
-                                s);
-                            #pragma unroll
-                            for (int p = 0; p < 4; ++p) {
-                                Policy::mma_inplace(
-                                    acc[m_i][2 * p], af, bf[p][0], bf[p][1], sfa_s, sfb0[p]);
-                                Policy::mma_inplace(
-                                    acc[m_i][2 * p + 1], af, bf[p][2], bf[p][3], sfa_s, sfb1[p]);
-                            }
-                        }
+                    const uint8_t* bs_sc = nullptr;
+                    if constexpr (UseWScaleTma) {
+                        bs_sc = sh.b_scales.tma[sc_slot] + ((ks & kWsMask) * kScaleBytesStage);
+                    } else {
+                        bs_sc = sh.b_scales.cp[kTwoTerm ? b_slot : stage];
                     }
+                    nvfp4_tma_consume_kstep<Policy, UseWScaleTma, kLM, (TileM < 128)>(
+                        a_base, b_base_sm, sh.a_scales[stage], bs_sc, a_off, b_off, b_base,
+                        sfa_row, g, ks, acc);
                     tma_fence_async_reads();
                     __syncwarp();
                     if (c_lane == 0) {
@@ -1102,42 +1198,9 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
         const MoeUnit unit{
             e_cur, t_off, t_cnt, m_tile, n_tile, m_start, m_start + m_valid,
             n_start, (n_start + kTileN < N) ? (n_start + kTileN) : N};
-        if constexpr (EpilogueMode == 0) {
-            RegStoreBf16Epilogue<TileM, kTileN, 2, 4> ep{
-                out, a_gs, w_gs, nullptr, N, M_total, w_groups, 0, 1.0f};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 1) {
-            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false> ep{
-                out, a_gs, w_gs, N >> 1, w_groups};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 3) {
-            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, true> ep{
-                out, a_gs, w_gs, N >> 1, w_groups, act_p0, act_p1};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 4) {
-            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false, float> ep{
-                reinterpret_cast<float*>(out), a_gs, w_gs, N >> 1, w_groups};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 5) {
-            RegClampedRelu2Bf16Epilogue<TileM, kTileN, 2, 4> ep{
-                out, a_gs, w_gs, N, M_total, w_groups, act_p0};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 6) {
-            RegClampedRelu2MxFp8Epilogue<TileM, kTileN, 2, 4> ep{
-                reinterpret_cast<uint8_t*>(out),
-                const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(routing_weights)),
-                a_gs, w_gs, N, M_total, w_groups, act_p0};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 7) {
-            RegFusedSiluMulNvFp4Epilogue<TileM, kTileN, 2, 4, Terms> ep{
-                reinterpret_cast<uint8_t*>(out), out_scale, a_gs, w_gs, M_total, N >> 1, w_groups,
-                act_p0};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else {
-            RegWeightedScatterAddBf16Epilogue<TileM, kTileN, 2, 4> ep{
-                out, a_gs, w_gs, token_ids, routing_weights, N, w_groups};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        }
+        dispatch_moe_reg_epilogue<TileM, kTileN, EpilogueMode, Terms>(
+            unit, acc, ct, out, out_scale, a_gs, w_gs, token_ids, routing_weights, M_total, N,
+            w_groups, act_p0, act_p1, eff_m0, eff_m_lim);
     }
     if (cta >= total_units_i) {
         arbi_pdl_release();
@@ -1145,30 +1208,26 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// All-TMA (a_code + b_code + a_scale + b_scale) Zero-Spill Whole-Unit DP MoE
-// Kernel for Blackwell sm_120a / sm_121a:
+// All-TMA (GatherA=false) / L2-Resident A-Gather (GatherA=true) Zero-Spill
+// Whole-Unit DP MoE Kernel for Blackwell sm_120a / sm_121a:
 //   - Requires (K & 255) == 0 and 16B-aligned a_scale / w_scale (even k_tiles).
-//   - Warpgroup 0 (128 threads) drops to 24 regs; only tid==0 issues 3D-TMA
+//   - GatherA=false: Warpgroup 0 drops to 24 regs; only tid==0 issues 3D-TMA
 //     loads -> 1 mbarrier arrival per stage (down from 129) and zero cp.async!
+//   - GatherA=true: Eliminates scattered 8x activation writes in quant_scatter
+//     by reading token-indexed a_code / a_scale directly from L2 via all 128
+//     producer threads' cp.async.cg.shared.global while tid==0 issues B TMA.
 //   - Warpgroups 1-2 (256 consumer threads) get 240 regs -> 0 spills on TM=128.
-//   - Terms=2, TileM=128 uses asymmetric 3-stage B + 4 single-term A slots
-//     (NvFp4TmaMoeDpSharedT2_128, 98.3 KiB <= 99 KiB) for full 3-stage B overlap.
 //   - Double-buffered af[2][4] + sfa[2] hides ldmatrix.x4 latency behind MMAs.
-//   - L2::evict_first cache hint on streaming weights in ep2 / single-M experts.
 //   - Caches expert_offsets[0..num_experts] in SMEM when num_experts < 512.
 // ---------------------------------------------------------------------------
 template <
     int TileM,
     int EpilogueMode,
     typename Policy = MmaPolicyNvFp4,
-    int Terms = 1>
+    int Terms = 1,
+    bool GatherA = false>
 __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_kernel(
-    const __grid_constant__ NvFp4TmaDesc a_code_desc,
-    const __grid_constant__ NvFp4TmaDesc a_code_desc_32,
-    const __grid_constant__ NvFp4TmaDesc a_code_desc_64,
-    const __grid_constant__ NvFp4TmaDesc a_scale_desc,
-    const __grid_constant__ NvFp4TmaDesc a_scale_desc_32,
-    const __grid_constant__ NvFp4TmaDesc a_scale_desc_64,
+    const __grid_constant__ std::conditional_t<GatherA, NvFp4GatherASrc, NvFp4TmaASrc> a_src,
     const __grid_constant__ NvFp4TmaDesc w_code_desc,
     const __grid_constant__ NvFp4TmaDesc w_scale_desc,
     const float* __restrict__ a_gs,
@@ -1218,7 +1277,7 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_kernel(
     if (tid == 0) {
         #pragma unroll
         for (int s = 0; s < kNS; ++s) {
-            tma_mbar_init(&sh.full[s], 1);
+            tma_mbar_init(&sh.full[s], GatherA ? (kProdThreads + 1) : 1);
             tma_mbar_init(&sh.empty[s], 8);
         }
 #if ARBI_STREAMK_HAS_NVFP4_MMA
@@ -1281,517 +1340,175 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_kernel(
 #if ARBI_STREAMK_HAS_NVFP4_MMA
         asm volatile("setmaxnreg.dec.sync.aligned.u32 24;" ::: "memory");
 #endif
-        if (tid != 0) {
-            return;
-        }
-        const CUtensorMap* ac_map = reinterpret_cast<const CUtensorMap*>(&a_code_desc);
-        const CUtensorMap* ac_map_32 = reinterpret_cast<const CUtensorMap*>(&a_code_desc_32);
-        const CUtensorMap* ac_map_64 = reinterpret_cast<const CUtensorMap*>(&a_code_desc_64);
-        const CUtensorMap* as_map = reinterpret_cast<const CUtensorMap*>(&a_scale_desc);
-        const CUtensorMap* as_map_32 = reinterpret_cast<const CUtensorMap*>(&a_scale_desc_32);
-        const CUtensorMap* as_map_64 = reinterpret_cast<const CUtensorMap*>(&a_scale_desc_64);
         const CUtensorMap* wc_map = reinterpret_cast<const CUtensorMap*>(&w_code_desc);
         const CUtensorMap* ws_map = reinterpret_cast<const CUtensorMap*>(&w_scale_desc);
-        int g_ks = 0;
-        int e_cur = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
+        constexpr uint32_t kTxBCode = 2u * 128u * 64u;
+        constexpr uint32_t kTxBScale = 2u * 128u * 16u;
 
-        for (int u = cta; u < total_units_i; u += P_dp) {
-            advance_expert(e_cur, e_u0, e_u1, t_off, t_cnt, u);
-            const int local_u = u - e_u0;
-            const int m_tile = local_u / n_tiles;
-            const int n_tile = local_u % n_tiles;
-            const int m_start = m_tile * TileM;
-            const int m_valid = (m_start + TileM < t_cnt) ? TileM : (t_cnt - m_start);
-            const int row_base = t_off + m_start;
-            const int n0 = kFused ? (n_tile * kCH) : (n_tile * kTileN);
-
-            const bool use_a32 = (TileM > 32) && (m_valid <= 32);
-            const bool use_a64 = (TileM == 128) && (!use_a32) && (m_valid <= 64);
-            const CUtensorMap* ac_use = use_a32 ? ac_map_32 : (use_a64 ? ac_map_64 : ac_map);
-            const CUtensorMap* as_use = use_a32 ? as_map_32 : (use_a64 ? as_map_64 : as_map);
-            const uint32_t tx_a = use_a32 ? (32u * 64u)
-                                          : (use_a64 ? (64u * 64u)
-                                                     : static_cast<uint32_t>(TileM * 64));
-            const uint32_t tx_as = use_a32 ? (32u * 16u)
-                                           : (use_a64 ? (64u * 16u)
-                                                      : static_cast<uint32_t>(TileM * 16));
-
-            constexpr uint32_t kTxBCode = 2u * 128u * 64u;
-            constexpr uint32_t kTxBScale = 2u * 128u * 16u;
-
-            #pragma unroll 1
-            for (int ks = 0; ks < k_tiles; ++ks) {
-                const int stage = (kNS == 2) ? (g_ks & 1) : (g_ks % 3);
-                const uint32_t phase = 1u ^ (((kNS == 2) ? (g_ks >> 1) : (g_ks / 3)) & 1u);
-                tma_mbar_wait(&sh.empty[stage], phase);
-
-                const bool load_sc = ((ks & 1) == 0);
-                const int sc_slot = (kNS == 2) ? ((g_ks >> 1) & 1) : ((g_ks >> 1) % 3);
-
-                tma_mbar_expect_tx(
-                    &sh.full[stage],
-                    static_cast<uint32_t>(Terms) * tx_a + kTxBCode +
-                        (load_sc ? (static_cast<uint32_t>(Terms) * tx_as + kTxBScale) : 0u));
-
-                #pragma unroll
-                for (int t = 0; t < Terms; ++t) {
-                    tma_load_3d(
-                        sh.a_codes[stage] + t * (TileM * 64), ac_use, ks * 64, row_base, t,
-                        &sh.full[stage]);
-                }
-                tma_load_3d(sh.b_codes[stage], wc_map, ks * 64, n0, e_cur, &sh.full[stage]);
-                tma_load_3d(
-                    sh.b_codes[stage] + 128 * 64, wc_map, ks * 64, n0 + half2, e_cur,
-                    &sh.full[stage]);
-
-                if (load_sc) {
-                    const int c0_sc = ks * kScaleBytesStage;
-                    #pragma unroll
-                    for (int t = 0; t < Terms; ++t) {
-                        tma_load_3d(
-                            sh.a_scales[sc_slot] + t * (TileM * 16), as_use, c0_sc, row_base, t,
-                            &sh.full[stage]);
-                    }
-                    tma_load_3d(
-                        sh.b_scales[sc_slot], ws_map, c0_sc, n0, e_cur, &sh.full[stage]);
-                    tma_load_3d(
-                        sh.b_scales[sc_slot] + 128 * 16, ws_map, c0_sc, n0 + half2, e_cur,
-                        &sh.full[stage]);
-                }
-                ++g_ks;
+        if constexpr (!GatherA) {
+            if (tid != 0) {
+                return;
             }
-        }
-        arbi_pdl_release();
-        return;
-    }
+            const CUtensorMap* ac_map = reinterpret_cast<const CUtensorMap*>(&a_src.a_code_desc);
+            const CUtensorMap* ac_map_32 =
+                reinterpret_cast<const CUtensorMap*>(&a_src.a_code_desc_32);
+            const CUtensorMap* ac_map_64 =
+                reinterpret_cast<const CUtensorMap*>(&a_src.a_code_desc_64);
+            const CUtensorMap* as_map = reinterpret_cast<const CUtensorMap*>(&a_src.a_scale_desc);
+            const CUtensorMap* as_map_32 =
+                reinterpret_cast<const CUtensorMap*>(&a_src.a_scale_desc_32);
+            const CUtensorMap* as_map_64 =
+                reinterpret_cast<const CUtensorMap*>(&a_src.a_scale_desc_64);
+            int g_ks = 0;
+            int e_cur = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
 
-#if ARBI_STREAMK_HAS_NVFP4_MMA
-    asm volatile("setmaxnreg.inc.sync.aligned.u32 240;" ::: "memory");
-#endif
-    const int ct = tid - kProdThreads;
-    const int c_lane = ct & 31;
-    const int c_warp = ct >> 5;
-    const int warp_m = c_warp >> 2;
-    const int warp_n = c_warp & 3;
-    const int g = c_lane >> 2;
-    const int mi = c_lane >> 3;
-    const int ri = c_lane & 7;
-    const int la_chunk = mi >> 1;
-    const int lb_off = ((mi >> 1) << 3) + ri;
+            for (int u = cta; u < total_units_i; u += P_dp) {
+                advance_expert(e_cur, e_u0, e_u1, t_off, t_cnt, u);
+                const int local_u = u - e_u0;
+                const int m_tile = local_u / n_tiles;
+                const int n_tile = local_u % n_tiles;
+                const int m_start = m_tile * TileM;
+                const int m_valid = (m_start + TileM < t_cnt) ? TileM : (t_cnt - m_start);
+                const int row_base = t_off + m_start;
+                const int n0 = kFused ? (n_tile * kCH) : (n_tile * kTileN);
 
-    int b_base[4];
-    #pragma unroll
-    for (int p = 0; p < 4; ++p) {
-        b_base[p] = kFused ? ((p < 2 ? 0 : 128) + warp_n * 32 + (p & 1) * 16)
-                           : (warp_n * 64 + p * 16);
-    }
-    uint32_t b_off[2];
-    #pragma unroll
-    for (int s = 0; s < 2; ++s) {
-        b_off[s] = static_cast<uint32_t>(nvfp4_swz(lb_off, 2 * s + (mi & 1)) << 4);
-    }
-
-    int g_ks = 0;
-    int e_cur = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
-
-    for (int u = cta; u < total_units_i; u += P_dp) {
-        advance_expert(e_cur, e_u0, e_u1, t_off, t_cnt, u);
-        const int local_u = u - e_u0;
-        const int m_tile = local_u / n_tiles;
-        const int n_tile = local_u % n_tiles;
-        const int m_start = m_tile * TileM;
-        const int m_valid = (m_start + TileM < t_cnt) ? TileM : (t_cnt - m_start);
-        const int n0 = kFused ? (n_tile * kCH) : (n_tile * kTileN);
-
-        int eff_m_lim = kMPerWarp;
-        if constexpr (TileM > 32) {
-            if (m_valid <= 32) {
-                eff_m_lim = 1;
-            } else if constexpr (TileM == 128) {
-                if (m_valid <= 64) {
-                    eff_m_lim = 2;
-                }
-            }
-        }
-        const int eff_m0 = warp_m * (eff_m_lim * 16);
-        const int la_row = eff_m0 + ri + ((mi & 1) << 3);
-        const int sfa_row = eff_m0 + g + ((c_lane & 1) << 3);
-        uint32_t a_off[2];
-        #pragma unroll
-        for (int s = 0; s < 2; ++s) {
-            a_off[s] = static_cast<uint32_t>(nvfp4_swz(la_row, 2 * s + la_chunk) << 4);
-        }
-
-        float acc[kMPerWarp][8][4];
-        #pragma unroll
-        for (int m_i = 0; m_i < kMPerWarp; ++m_i) {
-            #pragma unroll
-            for (int nb = 0; nb < 8; ++nb) {
-                acc[m_i][nb][0] = 0.0f;
-                acc[m_i][nb][1] = 0.0f;
-                acc[m_i][nb][2] = 0.0f;
-                acc[m_i][nb][3] = 0.0f;
-            }
-        }
-        int live_cnt = (m_valid - eff_m0 + 15) >> 4;
-        if (live_cnt > eff_m_lim) {
-            live_cnt = eff_m_lim;
-        }
-        const int warp_col0 = kFused ? (n0 + warp_n * 32) : (n0 + warp_n * 64);
-        if (live_cnt < 0 || warp_col0 >= (kFused ? pair : N)) {
-            live_cnt = 0;
-        }
-        if (live_cnt == 0) {
-            #pragma unroll 1
-            for (int ks = 0; ks < k_tiles; ++ks) {
-                const int stage = (kNS == 2) ? (g_ks & 1) : (g_ks % 3);
-                const uint32_t phase = ((kNS == 2) ? (g_ks >> 1) : (g_ks / 3)) & 1u;
-                tma_mbar_wait(&sh.full[stage], phase);
-                tma_fence_async_reads();
-                __syncwarp();
-                if (c_lane == 0) {
-                    tma_mbar_arrive(&sh.empty[stage]);
-                }
-                ++g_ks;
-            }
-        } else {
-            const auto run_live = [&](const auto lm_tag) {
-                constexpr int kLM = decltype(lm_tag)::value;
-                auto run_term_m = [&](uint32_t a_base_t, const uint8_t* as_sc_t, int s,
-                                      const uint32_t (&bf)[4][4], const uint32_t (&sfb0)[4],
-                                      const uint32_t (&sfb1)[4]) {
-                    uint32_t af[2][4];
-                    uint32_t sfa[2];
-                    nvfp4_ldmatrix_x4_u32(af[0], a_base_t + a_off[s]);
-                    sfa[0] = Policy::load_scale_step(as_sc_t + sfa_row * 16, s);
-                    #pragma unroll
-                    for (int m_i = 0; m_i < kLM; ++m_i) {
-                        if constexpr (kLM > 1) {
-                            if (m_i + 1 < kLM) {
-                                nvfp4_ldmatrix_x4_u32(
-                                    af[(m_i + 1) & 1],
-                                    a_base_t + a_off[s] + (m_i + 1) * 16 * 64);
-                                sfa[(m_i + 1) & 1] = Policy::load_scale_step(
-                                    as_sc_t + (sfa_row + (m_i + 1) * 16) * 16, s);
-                            }
-                        }
-                        const int cur = m_i & 1;
-                        #pragma unroll
-                        for (int p = 0; p < 4; ++p) {
-                            Policy::mma_inplace(
-                                acc[m_i][2 * p], af[cur], bf[p][0], bf[p][1], sfa[cur], sfb0[p]);
-                            Policy::mma_inplace(
-                                acc[m_i][2 * p + 1], af[cur], bf[p][2], bf[p][3], sfa[cur],
-                                sfb1[p]);
-                        }
-                    }
-                };
+                const bool use_a32 = (TileM > 32) && (m_valid <= 32);
+                const bool use_a64 = (TileM == 128) && (!use_a32) && (m_valid <= 64);
+                const CUtensorMap* ac_use = use_a32 ? ac_map_32 : (use_a64 ? ac_map_64 : ac_map);
+                const CUtensorMap* as_use = use_a32 ? as_map_32 : (use_a64 ? as_map_64 : as_map);
+                const uint32_t tx_a = use_a32 ? (32u * 64u)
+                                              : (use_a64 ? (64u * 64u)
+                                                         : static_cast<uint32_t>(TileM * 64));
+                const uint32_t tx_as = use_a32 ? (32u * 16u)
+                                               : (use_a64 ? (64u * 16u)
+                                                          : static_cast<uint32_t>(TileM * 16));
 
                 #pragma unroll 1
                 for (int ks = 0; ks < k_tiles; ++ks) {
                     const int stage = (kNS == 2) ? (g_ks & 1) : (g_ks % 3);
-                    const uint32_t phase = ((kNS == 2) ? (g_ks >> 1) : (g_ks / 3)) & 1u;
-                    const int sc_slot = (kNS == 2) ? ((g_ks >> 1) & 1) : ((g_ks >> 1) % 3);
-                    const int sc_half = (ks & 1) * kScaleBytesStage;
-                    tma_mbar_wait(&sh.full[stage], phase);
+                    const uint32_t phase = 1u ^ (((kNS == 2) ? (g_ks >> 1) : (g_ks / 3)) & 1u);
+                    tma_mbar_wait(&sh.empty[stage], phase);
 
-                    const uint32_t a_base = smem_u32addr(sh.a_codes[stage]);
-                    const uint32_t b_base_sm = smem_u32addr(sh.b_codes[stage]);
-                    const uint8_t* bs_sc = sh.b_scales[sc_slot] + sc_half;
-                    const uint8_t* as_sc = sh.a_scales[sc_slot] + sc_half;
+                    const bool load_sc = ((ks & 1) == 0);
+                    const int sc_slot = (kNS == 2) ? ((g_ks >> 1) & 1) : ((g_ks >> 1) % 3);
+
+                    tma_mbar_expect_tx(
+                        &sh.full[stage],
+                        static_cast<uint32_t>(Terms) * tx_a + kTxBCode +
+                            (load_sc ? (static_cast<uint32_t>(Terms) * tx_as + kTxBScale) : 0u));
 
                     #pragma unroll
-                    for (int s = 0; s < 2; ++s) {
-                        uint32_t bf[4][4];
-                        uint32_t sfb0[4], sfb1[4];
-                        #pragma unroll
-                        for (int p = 0; p < 4; ++p) {
-                            nvfp4_ldmatrix_x4_u32(
-                                bf[p], b_base_sm + b_off[s] + b_base[p] * 64);
-                            sfb0[p] =
-                                Policy::load_scale_step(bs_sc + (b_base[p] + g) * 16, s);
-                            sfb1[p] =
-                                Policy::load_scale_step(bs_sc + (b_base[p] + 8 + g) * 16, s);
-                        }
-                        #pragma unroll
-                        for (int t = 0; t < Terms; ++t) {
-                            run_term_m(
-                                a_base + t * (TileM * 64), as_sc + t * (TileM * 16), s, bf, sfb0,
-                                sfb1);
-                        }
+                    for (int t = 0; t < Terms; ++t) {
+                        tma_load_3d(
+                            sh.a_codes[stage] + t * (TileM * 64), ac_use, ks * 64, row_base, t,
+                            &sh.full[stage]);
                     }
-                    tma_fence_async_reads();
-                    __syncwarp();
-                    if (c_lane == 0) {
-                        tma_mbar_arrive(&sh.empty[stage]);
-                    }
-                    ++g_ks;
-                }
-            };
-            tma_with_live<kMPerWarp>(live_cnt, run_live);
-        }
-
-        if (u + P_dp >= total_units_i) {
-            arbi_pdl_release();
-        }
-        const int n_start = n_tile * kTileN;
-        const MoeUnit unit{
-            e_cur, t_off, t_cnt, m_tile, n_tile, m_start, m_start + m_valid,
-            n_start, (n_start + kTileN < N) ? (n_start + kTileN) : N};
-        if constexpr (EpilogueMode == 0) {
-            RegStoreBf16Epilogue<TileM, kTileN, 2, 4> ep{
-                out, a_gs, w_gs, nullptr, N, M_total, w_groups, 0, 1.0f};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 1) {
-            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false> ep{
-                out, a_gs, w_gs, N >> 1, w_groups};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 3) {
-            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, true> ep{
-                out, a_gs, w_gs, N >> 1, w_groups, act_p0, act_p1};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 4) {
-            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false, float> ep{
-                reinterpret_cast<float*>(out), a_gs, w_gs, N >> 1, w_groups};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 5) {
-            RegClampedRelu2Bf16Epilogue<TileM, kTileN, 2, 4> ep{
-                out, a_gs, w_gs, N, M_total, w_groups, act_p0};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 6) {
-            RegClampedRelu2MxFp8Epilogue<TileM, kTileN, 2, 4> ep{
-                reinterpret_cast<uint8_t*>(out),
-                const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(routing_weights)),
-                a_gs, w_gs, N, M_total, w_groups, act_p0};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 7) {
-            RegFusedSiluMulNvFp4Epilogue<TileM, kTileN, 2, 4, Terms> ep{
-                reinterpret_cast<uint8_t*>(out), out_scale, a_gs, w_gs, M_total, N >> 1, w_groups,
-                act_p0};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else {
-            RegWeightedScatterAddBf16Epilogue<TileM, kTileN, 2, 4> ep{
-                out, a_gs, w_gs, token_ids, routing_weights, N, w_groups};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        }
-    }
-    if (cta >= total_units_i) {
-        arbi_pdl_release();
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Zero-Scatter L2-Resident A-Gather + 3D-TMA B-Load Whole-Unit DP MoE Kernel
-// Eliminates scattered 8x activation writes in quant_scatter by reading
-// token-indexed a_code [Terms, T, K/2] / a_scale [Terms, T, K/16] / a_gs [T]
-// directly from L2 via all 128 producer threads' cp.async.cg.shared.global
-// while tid==0 issues 3D-TMA loads for B codes & scales.
-// ---------------------------------------------------------------------------
-template <
-    int TileM,
-    int EpilogueMode,
-    typename Policy = MmaPolicyNvFp4,
-    int Terms = 1>
-__global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_gather_kernel(
-    const uint8_t* __restrict__ a_code,
-    const uint8_t* __restrict__ a_scale,
-    const __grid_constant__ NvFp4TmaDesc w_code_desc,
-    const __grid_constant__ NvFp4TmaDesc w_scale_desc,
-    const float* __restrict__ a_gs,
-    const float* __restrict__ w_gs,
-    const int32_t* __restrict__ expert_offsets,
-    const int32_t* __restrict__ token_ids,
-    const float* __restrict__ routing_weights,
-    __nv_bfloat16* __restrict__ out,
-    int num_experts,
-    int A_rows,
-    int M_total,
-    int N,
-    int K,
-    int w_groups,
-    float act_p0 = 0.0f,
-    float act_p1 = 0.0f,
-    uint8_t* __restrict__ out_scale = nullptr)
-{
-    static_assert(Terms == 1 || Terms == 2, "Terms must be 1 or 2");
-    static_assert(Policy::kWsStagesPerTma == 2, "dp_fast_gather expects NVFP4");
-    constexpr int kNS = (Terms == 2 && TileM == 128) ? 2 : 3;
-    constexpr int kTileN = 256;
-    constexpr int kCH = 128;
-    constexpr int kProdThreads = 128;
-    constexpr int kMPerWarp = TileM / 32;
-    constexpr int kAIters = TileM / 32;
-    constexpr bool kFused =
-        (EpilogueMode == 1 || EpilogueMode == 3 || EpilogueMode == 4 || EpilogueMode == 7);
-    constexpr int kScaleBytesStage = Policy::kScaleBytesPerStage128;  // 8
-
-    const int n_tiles = (N + kTileN - 1) / kTileN;
-    const int k_tiles = K >> Policy::kStageKShift;
-    const int P_dp = static_cast<int>(gridDim.x);
-    const int cta = static_cast<int>(blockIdx.x);
-    if (num_experts <= 0 || n_tiles <= 0 || k_tiles <= 0 || cta >= P_dp) {
-        arbi_pdl_wait();
-        arbi_pdl_release();
-        return;
-    }
-
-    extern __shared__ __align__(128) uint8_t shared_bytes[];
-    auto& sh = *reinterpret_cast<NvFp4TmaMoeDpShared<TileM, kNS, Terms>*>(shared_bytes);
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    constexpr int kNumWarps = 12;
-
-    if (tid == 0) {
-        #pragma unroll
-        for (int s = 0; s < kNS; ++s) {
-            tma_mbar_init(&sh.full[s], kProdThreads + 1);
-            tma_mbar_init(&sh.empty[s], 8);
-        }
-#if ARBI_STREAMK_HAS_NVFP4_MMA
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-#endif
-    }
-    arbi_pdl_wait();
-
-    const bool use_smem_eoff = (num_experts < kMoeSmemMaxExperts);
-    if (use_smem_eoff) {
-        for (int e = tid; e <= num_experts; e += 384) {
-            sh.s_eoff[e] = expert_offsets[e];
-        }
-    }
-    long long my_m_tiles = 0;
-    for (int e = tid; e < num_experts; e += 384) {
-        const int tok_cnt = expert_offsets[e + 1] - expert_offsets[e];
-        if (tok_cnt > 0) {
-            my_m_tiles += (tok_cnt + TileM - 1) / TileM;
-        }
-    }
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        my_m_tiles += __shfl_xor_sync(0xffffffffu, my_m_tiles, o);
-    }
-    if (lane == 0) {
-        sh.s_wsum[warp] = my_m_tiles;
-    }
-    __syncthreads();
-
-    int total_m_tiles = 0;
-    #pragma unroll
-    for (int w_i = 0; w_i < kNumWarps; ++w_i) {
-        total_m_tiles += static_cast<int>(sh.s_wsum[w_i]);
-    }
-    const int total_units_i = total_m_tiles * n_tiles;
-    if (total_units_i <= 0) {
-        arbi_pdl_release();
-        return;
-    }
-
-    const int32_t* eoff_ptr = use_smem_eoff ? sh.s_eoff : expert_offsets;
-    const int pair = kFused ? (N >> 1) : kCH;
-    const int half2 = kFused ? pair : kCH;
-
-    auto advance_expert = [&](int& e_cur, int& e_u0, int& e_u1, int& t_off, int& t_cnt,
-                              int target_u) {
-        while (target_u >= e_u1) {
-            e_u0 = e_u1;
-            ++e_cur;
-            t_off = eoff_ptr[e_cur];
-            t_cnt = eoff_ptr[e_cur + 1] - t_off;
-            if (t_cnt > 0) {
-                e_u1 += ((t_cnt + TileM - 1) / TileM) * n_tiles;
-            }
-        }
-    };
-
-    if (tid < kProdThreads) {
-#if ARBI_STREAMK_HAS_NVFP4_MMA
-        asm volatile("setmaxnreg.dec.sync.aligned.u32 24;" ::: "memory");
-#endif
-        const CUtensorMap* wc_map = reinterpret_cast<const CUtensorMap*>(&w_code_desc);
-        const CUtensorMap* ws_map = reinterpret_cast<const CUtensorMap*>(&w_scale_desc);
-        const int ld_code = K >> Policy::kCodeShiftA;
-        const int ld_scale = K >> Policy::kScaleShift;
-        const int64_t a_code_plane_stride = static_cast<int64_t>(A_rows) * ld_code;
-        const int64_t a_scale_plane_stride = static_cast<int64_t>(A_rows) * ld_scale;
-        const int ld_row0 = tid >> 2;
-        const int ld_chunk = tid & 3;
-        const int ld_chunk_bytes = ld_chunk << 4;
-
-        int g_ks = 0;
-        int e_cur = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
-
-        for (int u = cta; u < total_units_i; u += P_dp) {
-            advance_expert(e_cur, e_u0, e_u1, t_off, t_cnt, u);
-            const int local_u = u - e_u0;
-            const int m_tile = local_u / n_tiles;
-            const int n_tile = local_u % n_tiles;
-            const int m_start = m_tile * TileM;
-            const int m_valid = (m_start + TileM < t_cnt) ? TileM : (t_cnt - m_start);
-            const int row_base = t_off + m_start;
-            const int n0 = kFused ? (n_tile * kCH) : (n_tile * kTileN);
-
-            const int tok_sc = (tid < TileM && tid < m_valid) ? token_ids[row_base + tid] : -1;
-
-            constexpr uint32_t kTxBCode = 2u * 128u * 64u;
-            constexpr uint32_t kTxBScale = 2u * 128u * 16u;
-
-            #pragma unroll 1
-            for (int ks = 0; ks < k_tiles; ++ks) {
-                const int stage = (kNS == 2) ? (g_ks & 1) : (g_ks % 3);
-                const uint32_t phase = 1u ^ (((kNS == 2) ? (g_ks >> 1) : (g_ks / 3)) & 1u);
-                tma_mbar_wait(&sh.empty[stage], phase);
-
-                const bool load_sc = ((ks & 1) == 0);
-                const int sc_slot = (kNS == 2) ? ((g_ks >> 1) & 1) : ((g_ks >> 1) % 3);
-
-                if (tid == 0) {
-                    tma_mbar_expect_tx(&sh.full[stage], kTxBCode + (load_sc ? kTxBScale : 0u));
                     tma_load_3d(sh.b_codes[stage], wc_map, ks * 64, n0, e_cur, &sh.full[stage]);
                     tma_load_3d(
                         sh.b_codes[stage] + 128 * 64, wc_map, ks * 64, n0 + half2, e_cur,
                         &sh.full[stage]);
+
                     if (load_sc) {
                         const int c0_sc = ks * kScaleBytesStage;
+                        #pragma unroll
+                        for (int t = 0; t < Terms; ++t) {
+                            tma_load_3d(
+                                sh.a_scales[sc_slot] + t * (TileM * 16), as_use, c0_sc, row_base,
+                                t, &sh.full[stage]);
+                        }
                         tma_load_3d(
                             sh.b_scales[sc_slot], ws_map, c0_sc, n0, e_cur, &sh.full[stage]);
                         tma_load_3d(
                             sh.b_scales[sc_slot] + 128 * 16, ws_map, c0_sc, n0 + half2, e_cur,
                             &sh.full[stage]);
                     }
+                    ++g_ks;
                 }
+            }
+        } else {
+            constexpr int kAIters = TileM / 32;
+            const int ld_code = K >> Policy::kCodeShiftA;
+            const int ld_scale = K >> Policy::kScaleShift;
+            const int64_t a_code_plane_stride = static_cast<int64_t>(a_src.A_rows) * ld_code;
+            const int64_t a_scale_plane_stride = static_cast<int64_t>(a_src.A_rows) * ld_scale;
+            const int ld_row0 = tid >> 2;
+            const int ld_chunk = tid & 3;
+            const int ld_chunk_bytes = ld_chunk << 4;
 
-                const int k_code_off = ks * 64 + ld_chunk_bytes;
-                #pragma unroll
-                for (int i = 0; i < kAIters; ++i) {
-                    const int r = ld_row0 + i * 32;
-                    if (r < m_valid) {
-                        const int tok_i = token_ids[row_base + r];
-                        if (tok_i >= 0) {
-                            const int dst_off = nvfp4_swz(r, ld_chunk) << 4;
-                            const int64_t src_off = static_cast<int64_t>(tok_i) * ld_code + k_code_off;
-                            #pragma unroll
-                            for (int t = 0; t < Terms; ++t) {
-                                cp_async_cg_16_fast(
-                                    sh.a_codes[stage] + t * (TileM * 64) + dst_off,
-                                    a_code + t * a_code_plane_stride + src_off);
+            int g_ks = 0;
+            int e_cur = -1, e_u0 = 0, e_u1 = 0, t_off = 0, t_cnt = 0;
+
+            for (int u = cta; u < total_units_i; u += P_dp) {
+                advance_expert(e_cur, e_u0, e_u1, t_off, t_cnt, u);
+                const int local_u = u - e_u0;
+                const int m_tile = local_u / n_tiles;
+                const int n_tile = local_u % n_tiles;
+                const int m_start = m_tile * TileM;
+                const int m_valid = (m_start + TileM < t_cnt) ? TileM : (t_cnt - m_start);
+                const int row_base = t_off + m_start;
+                const int n0 = kFused ? (n_tile * kCH) : (n_tile * kTileN);
+
+                const int tok_sc = (tid < TileM && tid < m_valid) ? token_ids[row_base + tid] : -1;
+
+                #pragma unroll 1
+                for (int ks = 0; ks < k_tiles; ++ks) {
+                    const int stage = (kNS == 2) ? (g_ks & 1) : (g_ks % 3);
+                    const uint32_t phase = 1u ^ (((kNS == 2) ? (g_ks >> 1) : (g_ks / 3)) & 1u);
+                    tma_mbar_wait(&sh.empty[stage], phase);
+
+                    const bool load_sc = ((ks & 1) == 0);
+                    const int sc_slot = (kNS == 2) ? ((g_ks >> 1) & 1) : ((g_ks >> 1) % 3);
+
+                    if (tid == 0) {
+                        tma_mbar_expect_tx(
+                            &sh.full[stage], kTxBCode + (load_sc ? kTxBScale : 0u));
+                        tma_load_3d(
+                            sh.b_codes[stage], wc_map, ks * 64, n0, e_cur, &sh.full[stage]);
+                        tma_load_3d(
+                            sh.b_codes[stage] + 128 * 64, wc_map, ks * 64, n0 + half2, e_cur,
+                            &sh.full[stage]);
+                        if (load_sc) {
+                            const int c0_sc = ks * kScaleBytesStage;
+                            tma_load_3d(
+                                sh.b_scales[sc_slot], ws_map, c0_sc, n0, e_cur, &sh.full[stage]);
+                            tma_load_3d(
+                                sh.b_scales[sc_slot] + 128 * 16, ws_map, c0_sc, n0 + half2, e_cur,
+                                &sh.full[stage]);
+                        }
+                    }
+
+                    const int k_code_off = ks * 64 + ld_chunk_bytes;
+                    #pragma unroll
+                    for (int i = 0; i < kAIters; ++i) {
+                        const int r = ld_row0 + i * 32;
+                        if (r < m_valid) {
+                            const int tok_i = token_ids[row_base + r];
+                            if (tok_i >= 0) {
+                                const int dst_off = nvfp4_swz(r, ld_chunk) << 4;
+                                const int64_t src_off =
+                                    static_cast<int64_t>(tok_i) * ld_code + k_code_off;
+                                #pragma unroll
+                                for (int t = 0; t < Terms; ++t) {
+                                    cp_async_cg_16_fast(
+                                        sh.a_codes[stage] + t * (TileM * 64) + dst_off,
+                                        a_src.a_code + t * a_code_plane_stride + src_off);
+                                }
                             }
                         }
                     }
-                }
-                if (load_sc && tok_sc >= 0) {
-                    const int64_t sc_src_off =
-                        static_cast<int64_t>(tok_sc) * ld_scale + ks * kScaleBytesStage;
-                    #pragma unroll
-                    for (int t = 0; t < Terms; ++t) {
-                        cp_async_cg_16_fast(
-                            sh.a_scales[sc_slot] + t * (TileM * 16) + tid * 16,
-                            a_scale + t * a_scale_plane_stride + sc_src_off);
+                    if (load_sc && tok_sc >= 0) {
+                        const int64_t sc_src_off =
+                            static_cast<int64_t>(tok_sc) * ld_scale + ks * kScaleBytesStage;
+                        #pragma unroll
+                        for (int t = 0; t < Terms; ++t) {
+                            cp_async_cg_16_fast(
+                                sh.a_scales[sc_slot] + t * (TileM * 16) + tid * 16,
+                                a_src.a_scale + t * a_scale_plane_stride + sc_src_off);
+                        }
                     }
+                    tma_cp_mbar_arrive(&sh.full[stage]);
+                    ++g_ks;
                 }
-                tma_cp_mbar_arrive(&sh.full[stage]);
-                ++g_ks;
             }
         }
         arbi_pdl_release();
@@ -1890,36 +1607,6 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_gather_k
         } else {
             const auto run_live = [&](const auto lm_tag) {
                 constexpr int kLM = decltype(lm_tag)::value;
-                auto run_term_m = [&](uint32_t a_base_t, const uint8_t* as_sc_t, int s,
-                                      const uint32_t (&bf)[4][4], const uint32_t (&sfb0)[4],
-                                      const uint32_t (&sfb1)[4]) {
-                    uint32_t af[2][4];
-                    uint32_t sfa[2];
-                    nvfp4_ldmatrix_x4_u32(af[0], a_base_t + a_off[s]);
-                    sfa[0] = Policy::load_scale_step(as_sc_t + sfa_row * 16, s);
-                    #pragma unroll
-                    for (int m_i = 0; m_i < kLM; ++m_i) {
-                        if constexpr (kLM > 1) {
-                            if (m_i + 1 < kLM) {
-                                nvfp4_ldmatrix_x4_u32(
-                                    af[(m_i + 1) & 1],
-                                    a_base_t + a_off[s] + (m_i + 1) * 16 * 64);
-                                sfa[(m_i + 1) & 1] = Policy::load_scale_step(
-                                    as_sc_t + (sfa_row + (m_i + 1) * 16) * 16, s);
-                            }
-                        }
-                        const int cur = m_i & 1;
-                        #pragma unroll
-                        for (int p = 0; p < 4; ++p) {
-                            Policy::mma_inplace(
-                                acc[m_i][2 * p], af[cur], bf[p][0], bf[p][1], sfa[cur], sfb0[p]);
-                            Policy::mma_inplace(
-                                acc[m_i][2 * p + 1], af[cur], bf[p][2], bf[p][3], sfa[cur],
-                                sfb1[p]);
-                        }
-                    }
-                };
-
                 #pragma unroll 1
                 for (int ks = 0; ks < k_tiles; ++ks) {
                     const int stage = (kNS == 2) ? (g_ks & 1) : (g_ks % 3);
@@ -1933,26 +1620,11 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_gather_k
                     const uint8_t* bs_sc = sh.b_scales[sc_slot] + sc_half;
                     const uint8_t* as_sc = sh.a_scales[sc_slot] + sc_half;
 
-                    #pragma unroll
-                    for (int s = 0; s < 2; ++s) {
-                        uint32_t bf[4][4];
-                        uint32_t sfb0[4], sfb1[4];
-                        #pragma unroll
-                        for (int p = 0; p < 4; ++p) {
-                            nvfp4_ldmatrix_x4_u32(
-                                bf[p], b_base_sm + b_off[s] + b_base[p] * 64);
-                            sfb0[p] =
-                                Policy::load_scale_step(bs_sc + (b_base[p] + g) * 16, s);
-                            sfb1[p] =
-                                Policy::load_scale_step(bs_sc + (b_base[p] + 8 + g) * 16, s);
-                        }
-                        #pragma unroll
-                        for (int t = 0; t < Terms; ++t) {
-                            run_term_m(
-                                a_base + t * (TileM * 64), as_sc + t * (TileM * 16), s, bf, sfb0,
-                                sfb1);
-                        }
-                    }
+                    nvfp4_tma_consume_kstep<
+                        Policy, true, kLM, /*kDoubleBufA=*/true,
+                        /*kAScaleStride=*/16, Terms, TileM * 64, TileM * 16>(
+                        a_base, b_base_sm, as_sc, bs_sc, a_off, b_off, b_base, sfa_row, g, ks,
+                        acc);
                     tma_fence_async_reads();
                     __syncwarp();
                     if (c_lane == 0) {
@@ -1971,29 +1643,9 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_dp_fast_gather_k
         const MoeUnit unit{
             e_cur, t_off, t_cnt, m_tile, n_tile, m_start, m_start + m_valid,
             n_start, (n_start + kTileN < N) ? (n_start + kTileN) : N};
-        if constexpr (EpilogueMode == 0) {
-            RegStoreBf16Epilogue<TileM, kTileN, 2, 4> ep{
-                out, a_gs, w_gs, nullptr, N, M_total, w_groups, 0, 1.0f, token_ids};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 1) {
-            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false> ep{
-                out, a_gs, w_gs, N >> 1, w_groups, 0.0f, 0.0f, token_ids};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 3) {
-            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, true> ep{
-                out, a_gs, w_gs, N >> 1, w_groups, act_p0, act_p1, token_ids};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 4) {
-            RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false, float> ep{
-                reinterpret_cast<float*>(out), a_gs, w_gs, N >> 1, w_groups, 0.0f, 0.0f,
-                token_ids};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        } else if constexpr (EpilogueMode == 7) {
-            RegFusedSiluMulNvFp4Epilogue<TileM, kTileN, 2, 4, Terms> ep{
-                reinterpret_cast<uint8_t*>(out), out_scale, a_gs, w_gs, M_total, N >> 1, w_groups,
-                act_p0, token_ids};
-            ep(unit, acc, ct, eff_m0, eff_m_lim);
-        }
+        dispatch_moe_reg_epilogue<TileM, kTileN, EpilogueMode, Terms>(
+            unit, acc, ct, out, out_scale, a_gs, w_gs, token_ids, routing_weights, M_total, N,
+            w_groups, act_p0, act_p1, eff_m0, eff_m_lim, GatherA ? token_ids : nullptr);
     }
     if (cta >= total_units_i) {
         arbi_pdl_release();
@@ -2404,59 +2056,15 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
                         const uint32_t a_base = smem_u32addr(sh.a_codes[stage]);
                         const uint32_t b_base_sm = smem_u32addr(
                             sh.b_codes[(kTwoTerm || Policy::kIsW4A8) ? b_slot : stage]);
-
-                        #pragma unroll
-                        for (int s = 0; s < 2; ++s) {
-                            uint32_t bf[4][4];
-                            uint32_t sfb0[4], sfb1[4];
-                            #pragma unroll
-                            for (int p = 0; p < 4; ++p) {
-                                if constexpr (Policy::kIsW4A8) {
-                                    uint32_t bf_raw_p[4];
-                                    const uint32_t b_off_ks = (ks & 1) ? b_off[1] : b_off[0];
-                                    nvfp4_ldmatrix_x4_u32(
-                                        bf_raw_p, b_base_sm + b_off_ks + b_base[p] * 64);
-                                    Policy::unpack_b_quad(bf_raw_p[s], bf[p][0], bf[p][1]);
-                                    Policy::unpack_b_quad(bf_raw_p[2 + s], bf[p][2], bf[p][3]);
-                                } else {
-                                    nvfp4_ldmatrix_x4_u32(
-                                        bf[p], b_base_sm + b_off[s] + b_base[p] * 64);
-                                }
-                                if constexpr (UseWScaleTma) {
-                                    const uint8_t* bs_sc =
-                                        sh.b_scales.tma[sc_slot] +
-                                        ((ks & kWsMask) * kScaleBytesStage);
-                                    sfb0[p] =
-                                        Policy::load_scale_step(bs_sc + (b_base[p] + g) * 16, s);
-                                    sfb1[p] = Policy::load_scale_step(
-                                        bs_sc + (b_base[p] + 8 + g) * 16, s);
-                                } else {
-                                    const uint8_t* bs_sc =
-                                        sh.b_scales.cp[kTwoTerm ? b_slot : stage];
-                                    sfb0[p] = Policy::load_scale_step(
-                                        bs_sc + (b_base[p] + g) * kNvFp4ScaleSlotBytes, s);
-                                    sfb1[p] = Policy::load_scale_step(
-                                        bs_sc + (b_base[p] + 8 + g) * kNvFp4ScaleSlotBytes, s);
-                                }
-                            }
-                            #pragma unroll
-                            for (int m_i = 0; m_i < kLM; ++m_i) {
-                                uint32_t af[4];
-                                nvfp4_ldmatrix_x4_u32(af, a_base + a_off[s] + m_i * 16 * 64);
-                                const uint32_t sfa_s = Policy::load_scale_step(
-                                    sh.a_scales[stage] +
-                                        (sfa_row + m_i * 16) * kNvFp4ScaleSlotBytes,
-                                    s);
-                                #pragma unroll
-                                for (int p = 0; p < 4; ++p) {
-                                    Policy::mma_inplace(
-                                        acc[m_i][2 * p], af, bf[p][0], bf[p][1], sfa_s, sfb0[p]);
-                                    Policy::mma_inplace(
-                                        acc[m_i][2 * p + 1], af, bf[p][2], bf[p][3], sfa_s,
-                                        sfb1[p]);
-                                }
-                            }
+                        const uint8_t* bs_sc = nullptr;
+                        if constexpr (UseWScaleTma) {
+                            bs_sc = sh.b_scales.tma[sc_slot] + ((ks & kWsMask) * kScaleBytesStage);
+                        } else {
+                            bs_sc = sh.b_scales.cp[kTwoTerm ? b_slot : stage];
                         }
+                        nvfp4_tma_consume_kstep<Policy, UseWScaleTma, kLM, (TileM < 128)>(
+                            a_base, b_base_sm, sh.a_scales[stage], bs_sc, a_off, b_off, b_base,
+                            sfa_row, g, ks, acc);
                         tma_fence_async_reads();
                         __syncwarp();
                         if (c_lane == 0) {
@@ -2474,42 +2082,9 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
                 arbi_pdl_release();
             }
 
-            if constexpr (EpilogueMode == 0) {
-                RegStoreBf16Epilogue<TileM, kTileN, 2, 4> ep{
-                    out, a_gs, w_gs, nullptr, N, M_total, w_groups, 0, 1.0f};
-                ep(unit, acc, ct, eff_m0, eff_m_lim);
-            } else if constexpr (EpilogueMode == 1) {
-                RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false> ep{
-                    out, a_gs, w_gs, N >> 1, w_groups};
-                ep(unit, acc, ct, eff_m0, eff_m_lim);
-            } else if constexpr (EpilogueMode == 3) {
-                RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, true> ep{
-                    out, a_gs, w_gs, N >> 1, w_groups, act_p0, act_p1};
-                ep(unit, acc, ct, eff_m0, eff_m_lim);
-            } else if constexpr (EpilogueMode == 4) {
-                RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false, float> ep{
-                    reinterpret_cast<float*>(out), a_gs, w_gs, N >> 1, w_groups};
-                ep(unit, acc, ct, eff_m0, eff_m_lim);
-            } else if constexpr (EpilogueMode == 5) {
-                RegClampedRelu2Bf16Epilogue<TileM, kTileN, 2, 4> ep{
-                    out, a_gs, w_gs, N, M_total, w_groups, act_p0};
-                ep(unit, acc, ct, eff_m0, eff_m_lim);
-            } else if constexpr (EpilogueMode == 6) {
-                RegClampedRelu2MxFp8Epilogue<TileM, kTileN, 2, 4> ep{
-                    reinterpret_cast<uint8_t*>(out),
-                    const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(routing_weights)),
-                    a_gs, w_gs, N, M_total, w_groups, act_p0};
-                ep(unit, acc, ct, eff_m0, eff_m_lim);
-            } else if constexpr (EpilogueMode == 7) {
-                RegFusedSiluMulNvFp4Epilogue<TileM, kTileN, 2, 4, Terms> ep{
-                    reinterpret_cast<uint8_t*>(out), out_scale, a_gs, w_gs, M_total, N >> 1,
-                    w_groups, act_p0};
-                ep(unit, acc, ct, eff_m0, eff_m_lim);
-            } else {
-                RegWeightedScatterAddBf16Epilogue<TileM, kTileN, 2, 4> ep{
-                    out, a_gs, w_gs, token_ids, routing_weights, N, w_groups};
-                ep(unit, acc, ct, eff_m0, eff_m_lim);
-            }
+            dispatch_moe_reg_epilogue<TileM, kTileN, EpilogueMode, Terms>(
+                unit, acc, ct, out, out_scale, a_gs, w_gs, token_ids, routing_weights, M_total, N,
+                w_groups, act_p0, act_p1, eff_m0, eff_m_lim);
         }
         return;
     }
@@ -2851,59 +2426,15 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
                         const uint32_t a_base = smem_u32addr(sh.a_codes[stage]);
                         const uint32_t b_base_sm = smem_u32addr(
                             sh.b_codes[(kTwoTerm || Policy::kIsW4A8) ? b_slot : stage]);
-
-                        #pragma unroll
-                        for (int s = 0; s < 2; ++s) {
-                            uint32_t bf[4][4];
-                            uint32_t sfb0[4], sfb1[4];
-                            #pragma unroll
-                            for (int p = 0; p < 4; ++p) {
-                                if constexpr (Policy::kIsW4A8) {
-                                    uint32_t bf_raw_p[4];
-                                    const uint32_t b_off_ks = (ks & 1) ? b_off[1] : b_off[0];
-                                    nvfp4_ldmatrix_x4_u32(
-                                        bf_raw_p, b_base_sm + b_off_ks + b_base[p] * 64);
-                                    Policy::unpack_b_quad(bf_raw_p[s], bf[p][0], bf[p][1]);
-                                    Policy::unpack_b_quad(bf_raw_p[2 + s], bf[p][2], bf[p][3]);
-                                } else {
-                                    nvfp4_ldmatrix_x4_u32(
-                                        bf[p], b_base_sm + b_off[s] + b_base[p] * 64);
-                                }
-                                if constexpr (UseWScaleTma) {
-                                    const uint8_t* bs_sc =
-                                        sh.b_scales.tma[sc_slot] +
-                                        ((ks & kWsMask) * kScaleBytesStage);
-                                    sfb0[p] =
-                                        Policy::load_scale_step(bs_sc + (b_base[p] + g) * 16, s);
-                                    sfb1[p] = Policy::load_scale_step(
-                                        bs_sc + (b_base[p] + 8 + g) * 16, s);
-                                } else {
-                                    const uint8_t* bs_sc =
-                                        sh.b_scales.cp[kTwoTerm ? b_slot : stage];
-                                    sfb0[p] = Policy::load_scale_step(
-                                        bs_sc + (b_base[p] + g) * kNvFp4ScaleSlotBytes, s);
-                                    sfb1[p] = Policy::load_scale_step(
-                                        bs_sc + (b_base[p] + 8 + g) * kNvFp4ScaleSlotBytes, s);
-                                }
-                            }
-                            #pragma unroll
-                            for (int m_i = 0; m_i < kLM; ++m_i) {
-                                uint32_t af[4];
-                                nvfp4_ldmatrix_x4_u32(af, a_base + a_off[s] + m_i * 16 * 64);
-                                const uint32_t sfa_s = Policy::load_scale_step(
-                                    sh.a_scales[stage] +
-                                        (sfa_row + m_i * 16) * kNvFp4ScaleSlotBytes,
-                                    s);
-                                #pragma unroll
-                                for (int p = 0; p < 4; ++p) {
-                                    Policy::mma_inplace(
-                                        acc[m_i][2 * p], af, bf[p][0], bf[p][1], sfa_s, sfb0[p]);
-                                    Policy::mma_inplace(
-                                        acc[m_i][2 * p + 1], af, bf[p][2], bf[p][3], sfa_s,
-                                        sfb1[p]);
-                                }
-                            }
+                        const uint8_t* bs_sc = nullptr;
+                        if constexpr (UseWScaleTma) {
+                            bs_sc = sh.b_scales.tma[sc_slot] + ((ks & kWsMask) * kScaleBytesStage);
+                        } else {
+                            bs_sc = sh.b_scales.cp[kTwoTerm ? b_slot : stage];
                         }
+                        nvfp4_tma_consume_kstep<Policy, UseWScaleTma, kLM, (TileM < 128)>(
+                            a_base, b_base_sm, sh.a_scales[stage], bs_sc, a_off, b_off, b_base,
+                            sfa_row, g, ks, acc);
                         tma_fence_async_reads();
                         __syncwarp();
                         if (c_lane == 0) {
@@ -2918,42 +2449,9 @@ __global__ void __launch_bounds__(384, 1) streamk_nvfp4_tma_moe_kernel(
 
         auto write_epilogue = [&](const MoeUnit& u_ref, const float (&acc_ref)[kMPerWarp][8][4],
                                   int ctid) {
-            if constexpr (EpilogueMode == 0) {
-                RegStoreBf16Epilogue<TileM, kTileN, 2, 4> ep{
-                    out, a_gs, w_gs, nullptr, N, M_total, w_groups, 0, 1.0f};
-                ep(u_ref, acc_ref, ctid);
-            } else if constexpr (EpilogueMode == 1) {
-                RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false> ep{
-                    out, a_gs, w_gs, N >> 1, w_groups};
-                ep(u_ref, acc_ref, ctid);
-            } else if constexpr (EpilogueMode == 3) {
-                RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, true> ep{
-                    out, a_gs, w_gs, N >> 1, w_groups, act_p0, act_p1};
-                ep(u_ref, acc_ref, ctid);
-            } else if constexpr (EpilogueMode == 4) {
-                RegFusedSiluMulBf16Epilogue<TileM, kTileN, 2, 4, false, float> ep{
-                    reinterpret_cast<float*>(out), a_gs, w_gs, N >> 1, w_groups};
-                ep(u_ref, acc_ref, ctid);
-            } else if constexpr (EpilogueMode == 5) {
-                RegClampedRelu2Bf16Epilogue<TileM, kTileN, 2, 4> ep{
-                    out, a_gs, w_gs, N, M_total, w_groups, act_p0};
-                ep(u_ref, acc_ref, ctid);
-            } else if constexpr (EpilogueMode == 6) {
-                RegClampedRelu2MxFp8Epilogue<TileM, kTileN, 2, 4> ep{
-                    reinterpret_cast<uint8_t*>(out),
-                    const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(routing_weights)),
-                    a_gs, w_gs, N, M_total, w_groups, act_p0};
-                ep(u_ref, acc_ref, ctid);
-            } else if constexpr (EpilogueMode == 7) {
-                RegFusedSiluMulNvFp4Epilogue<TileM, kTileN, 2, 4, Terms> ep{
-                    reinterpret_cast<uint8_t*>(out), out_scale, a_gs, w_gs, M_total, N >> 1,
-                    w_groups, act_p0};
-                ep(u_ref, acc_ref, ctid);
-            } else {
-                RegWeightedScatterAddBf16Epilogue<TileM, kTileN, 2, 4> ep{
-                    out, a_gs, w_gs, token_ids, routing_weights, N, w_groups};
-                ep(u_ref, acc_ref, ctid);
-            }
+            dispatch_moe_reg_epilogue<TileM, kTileN, EpilogueMode, Terms>(
+                u_ref, acc_ref, ctid, out, out_scale, a_gs, w_gs, token_ids, routing_weights,
+                M_total, N, w_groups, act_p0, act_p1);
         };
 
         if (s0 == 0 && s1 == kt) {

@@ -118,13 +118,14 @@ bool launch_moe_tma_nvfp4_t2(
                 constexpr int kFastSmem =
                     static_cast<int>(sizeof(NvFp4TmaMoeDpShared<TM, kFastNS, 2>));
                 auto run_fast = [&]<int Mode>() {
-                    auto kernel = streamk_nvfp4_tma_moe_dp_fast_kernel<TM, Mode, Policy, 2>;
+                    auto kernel = streamk_nvfp4_tma_moe_dp_fast_kernel<TM, Mode, Policy, 2, false>;
                     ensure_smem(kernel, kFastSmem);
+                    const NvFp4TmaASrc a_src{
+                        ac_desc, ac_desc_32, ac_desc_64, as_desc, as_desc_32, as_desc_64};
                     ARBI_PDL_LAUNCH(
-                        kernel, dim3(g_ctas), dim3(384), kFastSmem, stream, ac_desc, ac_desc_32,
-                        ac_desc_64, as_desc, as_desc_32, as_desc_64, wc_desc, ws_desc, a_gs, w_gs,
-                        expert_offsets, token_ids, routing_weights, out, num_experts, M_total, N,
-                        K, w_groups, act_p0, act_p1, out_scale);
+                        kernel, dim3(g_ctas), dim3(384), kFastSmem, stream, a_src, wc_desc,
+                        ws_desc, a_gs, w_gs, expert_offsets, token_ids, routing_weights, out,
+                        num_experts, M_total, N, K, w_groups, act_p0, act_p1, out_scale);
                 };
                 if (epilogue_mode == 0) run_fast.template operator()<0>();
                 else if (epilogue_mode == 1) run_fast.template operator()<1>();
@@ -256,12 +257,13 @@ bool launch_moe_tma_nvfp4_gather_t2(
         constexpr int kFastNS = (TM == 128) ? 2 : 3;
         constexpr int kFastSmem = static_cast<int>(sizeof(NvFp4TmaMoeDpShared<TM, kFastNS, 2>));
         auto run = [&]<int Mode>() {
-            auto kernel = streamk_nvfp4_tma_moe_dp_fast_gather_kernel<TM, Mode, Policy, 2>;
+            auto kernel = streamk_nvfp4_tma_moe_dp_fast_kernel<TM, Mode, Policy, 2, true>;
             ensure_smem(kernel, kFastSmem);
+            const NvFp4GatherASrc a_src{a_code, a_scale, A_rows};
             ARBI_PDL_LAUNCH(
-                kernel, dim3(g_ctas), dim3(384), kFastSmem, stream, a_code, a_scale, wc_desc,
-                ws_desc, a_gs, w_gs, expert_offsets, token_ids, routing_weights, out, num_experts,
-                A_rows, M_total, N, K, w_groups, act_p0, act_p1, out_scale);
+                kernel, dim3(g_ctas), dim3(384), kFastSmem, stream, a_src, wc_desc, ws_desc, a_gs,
+                w_gs, expert_offsets, token_ids, routing_weights, out, num_experts, M_total, N, K,
+                w_groups, act_p0, act_p1, out_scale);
         };
         if (epilogue_mode == 0) run.template operator()<0>();
         else if (epilogue_mode == 1) run.template operator()<1>();
