@@ -914,6 +914,7 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m_kernel(
     }
 
     arbi_pdl_wait();
+    arbi_pdl_release();
 
     // Optional fused RMSNorm: compute inv_rms[0..M-1] once per CTA in SMEM (8 warps, 16B loads).
     float inv_rms0 = 1.0f;
@@ -1066,7 +1067,6 @@ __global__ __launch_bounds__(256, 2) void nvfp4_w4a16_dense_m_kernel(
             }
         },
         epilogue);
-    arbi_pdl_release();
 }
 
 // ---------------------------------------------------------------------------

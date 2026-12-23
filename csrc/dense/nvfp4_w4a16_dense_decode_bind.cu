@@ -141,12 +141,11 @@ void launch_typed(
         return;
     }
 
-    // Path 2B: M = 2..32 Zero-Atomic N-Tiled High-Occupancy Verify Kernel.
-    // Fires on sm_120+ whenever n_tiles >= sm_count * 2 (large-N dense like GDN
-    // in_proj_qkvz, Attn q_proj, lm_head) OR whenever M > 16 (--spec 32!).
-    // 128 threads, 6 CTAs/SM = 24 warps/SM, zero Stream-K atomics, L1::evict_first, late PDL.
+    // Path 2B: M = 2..8 (large-N on sm_120+, e.g. lm_head -> 87.2% HBM!) and M = 17..32 (--spec 32!)
+    // Zero-Atomic N-Tiled High-Occupancy Verify Kernel.
+    // For M = 9..16, Stream-K Path 2A (256t, 2-way K-warp) is faster on sm_120 (259us vs 330us).
     const int n_tiles = (N + 63) / 64;
-    if (M > 16 || (is_blackwell && M >= 2 && n_tiles >= sm_count * 2)) {
+    if (M > 16 || (is_blackwell && M >= 2 && M <= 8 && n_tiles >= sm_count * 2)) {
         const int grid = std::min(n_tiles, sm_count * 6);
         auto launch_nt = [&]<int TileM, bool HasNorm>() {
             auto kernel = nvfp4_w4a16_dense_m_ntiled_kernel<ActT, TileM, HasNorm>;
