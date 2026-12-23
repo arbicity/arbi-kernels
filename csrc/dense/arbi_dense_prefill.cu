@@ -115,7 +115,7 @@ static void launch_trellis_prefill_256(
         if (tp::dp_fits<R_BITS, ACT>(max_smem_optin)) {
             constexpr int smem = tp::dp_smem_bytes<R_BITS>();
             bool launched_persist = false;
-            if constexpr (ACT == tp::kActRow && R_BITS == 8) {
+            if constexpr (ACT == tp::kActRow) {
                 const int sm_count = _cached_trellis_sm_count(dev);
                 const int k_tiles = K >> 6;
                 if (_cached_trellis_cc(dev) == 89 && k_tiles >= 16 && k_tiles <= 32 &&

@@ -188,6 +188,8 @@ __device__ __forceinline__ uint32_t decode_2pairs_i8x4(
 // selecting the row's first address between the two put a select in front of that load, which on the
 // MMA-interleaved path moved the whole loop's schedule at the register cap. Any other codebook's row loads as is.
 struct LeadOr {};
+struct SmemRow0 {};
+struct SmemRow1 {};
 
 template <int R_BITS, int CODEBOOK>
 struct RowDecoder {
@@ -203,6 +205,17 @@ struct RowDecoder {
         if constexpr (kCbRing<CODEBOOK> && kLead > 0)
             row.bits[0] |= (r_in_16 == 0 ? tile_u32[4 * R_BITS - 1] : 0u) >> (32 - kLead);
     }
+    __device__ __forceinline__ RowDecoder(const uint32_t* __restrict__ base, uint32_t shift, bool is_row0, SmemRow0)
+        : row(base, shift, is_row0, typename WindowRow::SmemR0{})
+    {
+        constexpr int kLead = WindowRow::kLead;
+        static_assert(kLead < 32, "a row's lead lies in the tile's last word");
+        if constexpr (kCbRing<CODEBOOK> && kLead > 0)
+            row.bits[0] |= (is_row0 ? base[4 * R_BITS] : 0u) >> (32 - kLead);
+    }
+    __device__ __forceinline__ RowDecoder(const uint32_t* __restrict__ base, uint32_t shift, bool last_in, SmemRow1)
+        : row(base, shift, last_in, typename WindowRow::SmemR1{})
+    {}
     template <int J>
     __device__ __forceinline__ uint32_t quarter(const int8_t* __restrict__ lut256) const
     {
@@ -227,6 +240,19 @@ struct RowDecoder<8, CODEBOOK> {
         if constexpr (kCbRing<CODEBOOK>) wp |= (wb == 0) ? tile_u32[4 * 8 - 1] : 0u;
         w0 = tile_u32[wb];
         w1 = tile_u32[wb + 1];
+    }
+    __device__ __forceinline__ RowDecoder(const uint32_t* __restrict__ base, uint32_t, bool is_row0, SmemRow0)
+    {
+        wp = is_row0 ? 0u : base[-1];
+        if constexpr (kCbRing<CODEBOOK>) wp |= is_row0 ? base[31] : 0u;
+        w0 = base[0];
+        w1 = base[1];
+    }
+    __device__ __forceinline__ RowDecoder(const uint32_t* __restrict__ base, uint32_t, bool, SmemRow1)
+    {
+        wp = base[-1];
+        w0 = base[0];
+        w1 = base[1];
     }
     template <int J>
     __device__ __forceinline__ uint32_t quarter(const int8_t* __restrict__ lut256) const
