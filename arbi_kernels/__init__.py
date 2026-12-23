@@ -66,6 +66,8 @@ from arbi_kernels.sparse_lmhead import (
 )
 from arbi_kernels.wf_moe import bf16_moe_forward, fp8_moe_forward
 
+#: Supported ARBI trellis rates for ``torch.ops.arbi_kernels.dense_trellis_decode_prepped``.
+DENSE_TRELLIS_PREPPED_RATES: frozenset[int] = frozenset({7, 8, 9, 10})
 #: True when ``nvfp4_w4a16_moe_decode`` supports dense FP16 ``sh_w13_code``/``sh_w2_code`` fused shared experts.
 NVFP4_MOE_FUSED_SHARED_F16 = True
 #: True when ``nvfp4_w4a16_moe_decode`` supports dense FP8 E4M3FN ``sh_w13_code``/``sh_w2_code`` fused shared experts.
@@ -79,6 +81,7 @@ HAS_FUSED_NORM_SWIGLU_QUANT = True
 
 __all__ = [
     "DEFAULT_SPARSE_LMHEAD_MAX_ALLOWED",
+    "DENSE_TRELLIS_PREPPED_RATES",
     "FORMAT_VERSION",
     "GDN_CHUNK_SIZE",
     "HAS_FUSED_NORM_SWIGLU_QUANT",

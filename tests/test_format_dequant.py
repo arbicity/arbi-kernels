@@ -91,7 +91,10 @@ def test_linear_and_moe_forward_and_hooks() -> None:
 
 
 def test_build_arch_helpers() -> None:
-    assert arch_key("8.0;8.6;8.9;9.0;12.0+PTX") == "80_86_89_90_120+PTX"
+    assert arch_key("8.0;8.6;8.9;9.0+PTX;12.0a+PTX") == "80_86_89_90+PTX_120a+PTX"
     assert device_arch_covered((8, 9), "8.6;8.9;12.0+PTX")
+    assert device_arch_covered((10, 0), "8.0;8.6;8.9;9.0+PTX;12.0a")
+    assert not device_arch_covered((10, 0), "8.0;8.6;8.9;9.0;12.0a")
     assert device_arch_covered((12, 1), "12.0+PTX")
     assert not device_arch_covered((9, 0), "8.6;8.9")
+    assert ak.DENSE_TRELLIS_PREPPED_RATES == frozenset({7, 8, 9, 10})

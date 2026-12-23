@@ -9,7 +9,7 @@ import os
 import pathlib
 import re
 
-DEFAULT_ARCH_LIST = "8.0;8.6;8.9;9.0;12.0+PTX"
+DEFAULT_ARCH_LIST = "8.0;8.6;8.9;9.0+PTX;12.0a+PTX"
 _ARCH_RE = re.compile(r"^(\d+)\.(\d+)([a-z]?)(\+PTX)?$")
 
 
@@ -39,9 +39,11 @@ def arch_key(arch_list: str | None = None) -> str:
 
 
 def device_arch_covered(device_cc: tuple[int, int], baked_arch_list: str) -> bool:
-    """Return True if a cubin in ``baked_arch_list`` natively covers ``device_cc``."""
+    """Return True if a cubin or PTX entry in ``baked_arch_list`` covers ``device_cc``."""
     d_maj, d_min = int(device_cc[0]), int(device_cc[1])
-    for maj, min_, suf, _ptx in parse_arch_list(baked_arch_list):
+    for maj, min_, suf, ptx in parse_arch_list(baked_arch_list):
+        if ptx and suf != "a" and (d_maj, d_min) >= (maj, min_):
+            return True
         if maj != d_maj:
             continue
         if suf == "a":
